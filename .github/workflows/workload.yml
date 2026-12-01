@@ -1,0 +1,144 @@
+name: Workload measurements
+on:
+  workflow_dispatch:
+    inputs:
+      approval_rate:
+        description: Offered approval queue requests per second
+        default: '500'
+      approval_seconds:
+        description: Approval queue measurement seconds
+        default: '20'
+      analytics_streams:
+        description: Concurrent durable SSE analytics streams
+        default: '2000'
+      analytics_logical_rate:
+        description: Offered logical analytics events per second
+        default: '10000'
+      analytics_batch_size:
+        description: Logical events per bounded Db.ingest! batch
+        default: '250'
+      analytics_interactive_rate:
+        description: Offered interactive Db.command! writes per second
+        default: '20'
+      analytics_seconds:
+        description: Analytics workload measurement seconds
+        default: '15'
+      analytics_synchronous:
+        description: SQLite WAL durability for analytics workload (FULL or NORMAL)
+        default: 'FULL'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install pinned compilers
+        run: python tools/toolchain.py "${{ runner.temp }}/roc-web-tools"
+      - name: Build approval queue binary
+        run: python web build examples/approvals/main.roc --baseline -o .build/approvals
+      - name: Build analytics workload binary
+        run: python web build bench/analytics/main.roc --baseline -o .build/analytics
+      - uses: actions/upload-artifact@v4
+        with:
+          name: approvals-binary
+          path: .build/approvals
+      - uses: actions/upload-artifact@v4
+        with:
+          name: analytics-binary
+          path: .build/analytics
+
+  approvals-1vcpu:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        synchronous: [FULL, NORMAL]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: approvals-binary
+          path: .build
+      - name: Measure approval queue with owned server pinned to one available CPU (${{ matrix.synchronous }})
+        env:
+          RATE: ${{ inputs.approval_rate || '500' }}
+          SECONDS: ${{ inputs.approval_seconds || '20' }}
+          SYNCHRONOUS: ${{ matrix.synchronous }}
+        run: |
+          chmod +x .build/approvals
+          grep '^Cpus_allowed_list:' /proc/self/status || true
+          set -o pipefail
+          go run bench/approvals/main.go \
+            -server .build/approvals \
+            -rate "$RATE" \
+            -seconds "$SECONDS" \
+            -pin-cpu auto \
+            -synchronous "$SYNCHRONOUS" \
+            -output ".build/approvals-1vcpu-${SYNCHRONOUS}.json" \
+            2>&1 | tee ".build/approvals-1vcpu-${SYNCHRONOUS}.log"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: approvals-1vcpu-${{ matrix.synchronous }}
+          path: |
+            .build/approvals-1vcpu-${{ matrix.synchronous }}.json
+            .build/approvals-1vcpu-${{ matrix.synchronous }}.log
+
+  analytics-stretch:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: analytics-binary
+          path: .build
+      - name: Measure analytics stretch workload on loopback
+        env:
+          STREAMS: ${{ inputs.analytics_streams || '2000' }}
+          LOGICAL_RATE: ${{ inputs.analytics_logical_rate || '10000' }}
+          BATCH_SIZE: ${{ inputs.analytics_batch_size || '250' }}
+          INTERACTIVE_RATE: ${{ inputs.analytics_interactive_rate || '20' }}
+          SECONDS: ${{ inputs.analytics_seconds || '15' }}
+          SYNCHRONOUS: ${{ inputs.analytics_synchronous || 'FULL' }}
+        run: |
+          sudo prlimit --pid "$$" --nofile=65536:65536
+          chmod +x .build/analytics
+          set -o pipefail
+          go run bench/analytics/main.go \
+            -server .build/analytics \
+            -streams "$STREAMS" \
+            -sse-mode h2 \
+            -streams-per-conn 100 \
+            -logical-rate "$LOGICAL_RATE" \
+            -batch-size "$BATCH_SIZE" \
+            -interactive-rate "$INTERACTIVE_RATE" \
+            -seconds "$SECONDS" \
+            -drain-seconds 15 \
+            -jobs 64 \
+            -readers 16 \
+            -synchronous "$SYNCHRONOUS" \
+            -output .build/analytics-stretch.json \
+            2>&1 | tee .build/analytics-stretch.log
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: analytics-stretch
+          path: |
+            .build/analytics-stretch.json
+            .build/analytics-stretch.log

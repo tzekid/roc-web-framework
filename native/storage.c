@@ -1356,7 +1356,22 @@ static bool configure_writer_pragmas(sqlite3 *db, bool is_mem, char *err_out, si
     if (!exec_simple_sql(db, "PRAGMA temp_store = MEMORY;", err_out, err_cap)) return false;
     if (!is_mem) {
         if (!exec_simple_sql(db, "PRAGMA journal_mode = WAL;", err_out, err_cap)) return false;
-        if (!exec_simple_sql(db, "PRAGMA synchronous = FULL;", err_out, err_cap)) return false;
+        const char *durability = getenv("ROC_WEB_DB_SYNCHRONOUS");
+        bool normal = durability && strcmp(durability, "NORMAL") == 0;
+        if (durability && *durability && !normal && strcmp(durability, "FULL") != 0) {
+            snprintf(err_out, err_cap, "ROC_WEB_DB_SYNCHRONOUS must be FULL or NORMAL");
+            return false;
+        }
+        if (!exec_simple_sql(db, normal ? "PRAGMA synchronous = NORMAL;" : "PRAGMA synchronous = FULL;",
+                             err_out, err_cap)) return false;
+        sqlite3_stmt *check = NULL;
+        bool applied = sqlite3_prepare_v2(db, "PRAGMA synchronous", -1, &check, NULL) == SQLITE_OK &&
+                       sqlite3_step(check) == SQLITE_ROW && sqlite3_column_int(check, 0) == (normal ? 1 : 2);
+        sqlite3_finalize(check);
+        if (!applied) {
+            snprintf(err_out, err_cap, "SQLite did not accept the requested durability setting");
+            return false;
+        }
         if (!exec_simple_sql(db, "PRAGMA wal_autocheckpoint = 1000;", err_out, err_cap)) return false;
     }
     return true;
