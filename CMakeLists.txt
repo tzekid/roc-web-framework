@@ -26,11 +26,21 @@ if(NOT EXISTS "${RF_APP_ARCHIVE}")
 endif()
 find_program(ZIG zig REQUIRED)
 set(host "${CMAKE_CURRENT_BINARY_DIR}/roc-host${CMAKE_C_OUTPUT_EXTENSION}")
+set(rf_compiler_runtime -fcompiler-rt)
 if(MSVC)
   set(rf_zig_target -target x86_64-windows-msvc)
+  set(rf_compiler_runtime -fno-compiler-rt)
+  set(runtime_lib "${CMAKE_CURRENT_BINARY_DIR}/rf-compiler-runtime.lib")
+  add_custom_command(OUTPUT "${runtime_lib}"
+    COMMAND "${ZIG}" build-obj "${CMAKE_CURRENT_SOURCE_DIR}/native/windows_runtime.zig"
+            ${rf_zig_target} -O ReleaseSafe -lc -fcompiler-rt -fstrip -femit-bin=rf-compiler-runtime.obj
+    COMMAND "${ZIG}" ar rcsD rf-compiler-runtime.lib rf-compiler-runtime.obj
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    DEPENDS native/windows_runtime.zig VERBATIM)
+  add_custom_target(rf-windows-runtime DEPENDS "${runtime_lib}")
 endif()
 add_custom_command(OUTPUT "${host}"
-  COMMAND "${ZIG}" build-obj "${CMAKE_CURRENT_SOURCE_DIR}/native/host.zig" ${rf_zig_target} -O ReleaseSafe -lc -fPIC -fcompiler-rt -fstrip "-femit-bin=${host}"
+  COMMAND "${ZIG}" build-obj "${CMAKE_CURRENT_SOURCE_DIR}/native/host.zig" ${rf_zig_target} -O ReleaseSafe -lc -fPIC ${rf_compiler_runtime} -fstrip "-femit-bin=${host}"
   DEPENDS native/host.zig native/scheduler.zig native/roc_platform_abi.zig native/acme/client.zig native/acme/acme_crypto.zig native/acme/der.zig VERBATIM)
 set_source_files_properties("${host}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 file(GLOB rf_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/native/*.c")
@@ -54,6 +64,10 @@ if(RF_STATIC)
   target_link_options(roc-web-app PRIVATE -static)
 endif()
 target_link_libraries(roc-web-app PRIVATE "${RF_APP_ARCHIVE}")
+if(MSVC)
+  add_dependencies(roc-web-app rf-windows-runtime)
+  target_link_libraries(roc-web-app PRIVATE "${runtime_lib}")
+endif()
 if(RF_DEV_HOST)
   # Embed the local inspector only in development executables.
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS native/inspector.html)

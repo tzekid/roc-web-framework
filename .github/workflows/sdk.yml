@@ -22,63 +22,37 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            target: arm64mac
-            ext: tar.gz
-          - os: macos-15-intel
-            target: x64mac
-            ext: tar.gz
-          - os: ubuntu-24.04
-            target: x64musl
-            ext: tar.gz
-          - os: ubuntu-24.04
-            target: x64v1musl
-            ext: tar.gz
-          - os: ubuntu-24.04
-            target: x64glibc
-            ext: tar.gz
-          - os: ubuntu-24.04-arm
-            target: arm64musl
-            ext: tar.gz
-          - os: ubuntu-24.04-arm
-            target: arm64glibc
-            ext: tar.gz
-          - os: windows-2025
-            target: x64win
-            ext: zip
-    runs-on: ${{ matrix.os }}
+        target: ${{ fromJSON(inputs.target && inputs.target != 'all' && format('["{0}"]', inputs.target) || '["arm64mac","x64mac","x64musl","x64v1musl","arm64musl","x64glibc","arm64glibc","x64win"]') }}
+    runs-on: >-
+      ${{ fromJSON('{"arm64mac":"macos-15","x64mac":"macos-15-intel","x64musl":"ubuntu-24.04","x64v1musl":"ubuntu-24.04","arm64musl":"ubuntu-24.04-arm","x64glibc":"ubuntu-24.04","arm64glibc":"ubuntu-24.04-arm","x64win":"windows-2025"}')[matrix.target] }}
+    env:
+      RF_SDK_VERSION: ${{ inputs.version || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || format('0.1.0-dev.{0}',github.sha) }}
+      SDK_EXT: ${{ matrix.target == 'x64win' && 'zip' || 'tar.gz' }}
     steps:
-      - if: inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - if: inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
 
-      - if: runner.os == 'Windows' && (inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target)
+      - if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
-      - if: inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target
-        name: Install pinned compilers
+      - name: Install pinned compilers
         run: python tools/toolchain.py "${{ runner.temp }}/roc-web-tools"
 
-      - if: inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target
-        name: Package locked SDK from staged Git checkout and verify clean install
+      - name: Package locked SDK from staged Git checkout and verify clean install
         run: >-
           python tools/package_sdk.py package
           --target "${{ matrix.target }}"
           --out-dir "${{ runner.temp }}/sdk-dist"
-          --version "${{ inputs.version || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || format('0.1.0-dev.{0}',github.sha) }}"
           --git-ref HEAD
           --verify
           --json
 
-      - if: inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target
-        name: Verify staged SDK archive integrity and binary qualification
+      - name: Verify staged SDK archive integrity and binary qualification
         run: >-
           python -c "import pathlib, subprocess, sys;
           dist = pathlib.Path(sys.argv[1]);
@@ -87,15 +61,14 @@ jobs:
           matches = sorted(dist.glob('*.' + ext));
           assert len(matches) == 1, f'Expected 1 archive, found {matches}';
           subprocess.run([sys.executable, 'tools/sdk.py', 'verify', str(matches[0]), '--target', target, '--json'], check=True)"
-          "${{ runner.temp }}/sdk-dist" "${{ matrix.ext }}" "${{ matrix.target }}"
+          "${{ runner.temp }}/sdk-dist" "${{ env.SDK_EXT }}" "${{ matrix.target }}"
 
-      - if: inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target
-        name: Stage SDK archive and checksum as CI artifact
+      - name: Stage SDK archive and checksum as CI artifact
         uses: actions/upload-artifact@v4
         with:
           name: roc-web-sdk-${{ matrix.target }}
           path: |
-            ${{ runner.temp }}/sdk-dist/*.${{ matrix.ext }}
-            ${{ runner.temp }}/sdk-dist/*.${{ matrix.ext }}.sha256
+            ${{ runner.temp }}/sdk-dist/*.${{ env.SDK_EXT }}
+            ${{ runner.temp }}/sdk-dist/*.${{ env.SDK_EXT }}.sha256
           if-no-files-found: error
           retention-days: 14

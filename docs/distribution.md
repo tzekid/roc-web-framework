@@ -181,3 +181,5 @@ An application built against an installed SDK points its platform header at `<in
 
 
 On Windows, run the installer and build commands in an x64 Visual Studio Native Tools prompt with the Windows SDK installed. The linker resolves the Roc and Zig COFF runtime aliases using MSVC semantics. On macOS, install the Xcode command-line tools. The glibc SDKs target Linux distributions with glibc 2.39 or newer. The Linux musl SDKs produce static executables.
+
+Windows SDKs carry the Zig compiler runtime as a separate static archive. Optimized Roc applications can resolve runtime builtins from that archive. Dev-mode Roc archives already provide them. Both modes link against the same host object.

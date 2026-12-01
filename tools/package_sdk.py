@@ -245,6 +245,11 @@ def _find_static_archives(
 
     result.append(("openssl_ssl", "libssl.lib" if spec.os_family == "windows" else "libssl.a", ssl_path))
     result.append(("openssl_crypto", "libcrypto.lib" if spec.os_family == "windows" else "libcrypto.a", crypto_path))
+    if spec.os_family == "windows":
+        runtime = build_dir / "rf-compiler-runtime.lib"
+        if not runtime.is_file():
+            raise SdkError("Missing separately linked Windows compiler runtime")
+        result.append(("zig_runtime", runtime.name, runtime))
     return result
 
 
@@ -557,7 +562,7 @@ def package_sdk(
 
     cpu_jobs = jobs or min(8, os.cpu_count() or 1)
     src_root = source_root.resolve()
-    sdk_ver = version or default_sdk_version(src_root)
+    sdk_ver = version or os.getenv("RF_SDK_VERSION") or default_sdk_version(src_root)
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.+-]{0,80}", sdk_ver):
         raise SdkError("Use a version composed of letters, digits, dots, plus or minus signs")
     if not re.fullmatch(r"[A-Za-z0-9._+-]+", sdk_ver):
