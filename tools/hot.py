@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -65,6 +66,12 @@ def serve(root, app, server, target, generate, sdk):
             new.replace(info)
         report(0)
         env={**os.environ,"ROC_WEB_ADDRESS":"127.0.0.1","ROC_WEB_DEV_MANIFEST":str(manifest),"ROC_WEB_DEV_INFO":str(info),"ROC_WEB_VIEW_DEV_DIR":str(view_dir)}
+        if os.name=="nt":
+            # The PE import table in each app DLL names the executable that
+            # provided its import library. Keep that module name at runtime.
+            named_host=directory/"roc-web-app.exe"
+            shutil.copyfile(server,named_host)
+            server=named_host
         proc=subprocess.Popen([server],env=env,creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name=="nt" else 0)
         running=True
         def stop(*_):

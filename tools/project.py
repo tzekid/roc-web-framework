@@ -5,8 +5,26 @@ import sys
 import tempfile
 import re
 import hashlib
+import os
+import shutil
 import json
 from .sqlmeta import catalog
+
+
+def dependency_path(platform, project):
+    """Use a relocatable Roc import when both paths share a filesystem drive."""
+    if platform.drive.casefold() == project.drive.casefold():
+        return Path(os.path.relpath(platform, project)).as_posix()
+    # Roc rejects absolute platform imports. A project on another Windows
+    # volume gets a private copy of the exact selected platform modules.
+    dest = project / ".roc-web-platform"
+    if dest.exists():
+        raise FileExistsError(f"Platform destination already exists: {dest}")
+    with tempfile.TemporaryDirectory(dir=project) as tmp:
+        staged = Path(tmp) / "platform"
+        shutil.copytree(platform.parent, staged, ignore=shutil.ignore_patterns(".roc", ".build"))
+        staged.rename(dest)
+    return (dest.relative_to(project) / platform.name).as_posix()
 
 
 def generate(app, root):

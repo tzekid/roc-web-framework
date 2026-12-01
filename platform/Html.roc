@@ -1,5 +1,6 @@
 import Host
 import Web
+import Sse
 
 ## Checked, escaped HTML construction and serialization.
 ##
@@ -173,6 +174,14 @@ Html :: [Html(Str)].{
 	is_empty : Html -> Bool
 	is_empty = |Html(markup)| Str.is_empty(markup)
 
+	## Encode a typed fragment as a Datastar patch, preserving each HTML line.
+	patch : Html, Sse.EventOptions -> Sse.Event
+	patch = |fragment, options| {
+		markup = Str.join_with(Str.split_on(Str.join_with(to_str(fragment).split_on("\r\n"), "\n"), "\r"), "\n")
+		elements = markup.split_on("\n").map(|line| "elements ${line}")
+		Sse.Event.named_with("datastar-patch-elements", elements, options)
+	}
+
 	## Build a `Web.Response` with `content-type: text/html; charset=utf-8`.
 	response : U16, Html -> Web.Response
 	response = |status, doc| Web.html(status, to_str(doc))
@@ -196,7 +205,11 @@ Html :: [Html(Str)].{
 	## Conditional or inverted branch slot.
 	slot_branch : Bool, List(Slot) -> Slot
 	slot_branch = |cond, children| {
-		flag = if cond { "true" } else { "false" }
+		flag = if cond {
+			"true"
+		} else {
+			"false"
+		}
 		Slot("{\"t\":\"branch\",\"c\":${flag},\"s\":${encode_slots(children)}}")
 	}
 

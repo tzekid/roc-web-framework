@@ -1,6 +1,8 @@
 """Rebuild a running Roc application and keep the last working generation."""
 import argparse
 import http.client
+import json
+import sqlite3
 import os
 from pathlib import Path
 import queue
@@ -18,7 +20,11 @@ def main(system_libs):
         subprocess.run([sys.executable,ROOT/"web","new",app],check=True)
         cmd=[sys.executable,ROOT/"web","dev",app/"main.roc","-o",Path(work)/"server"]
         if system_libs:cmd.append("--system-libs")
-        p=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name=="nt" else 0,env={**os.environ,"ROC_WEB_PORT":"0"})
+        db=Path(work)/"private.db"
+        with sqlite3.connect(db) as store:
+            store.execute("CREATE TABLE example (id INTEGER PRIMARY KEY, title TEXT NOT NULL) STRICT")
+            store.execute("INSERT INTO example VALUES (1,'private sample value')")
+        p=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name=="nt" else 0,env={**os.environ,"ROC_WEB_PORT":"0","ROC_WEB_DB":str(db)})
         lines=queue.Queue();tail=[]
         def read():
             for line in p.stdout:
@@ -35,9 +41,15 @@ def main(system_libs):
             raise AssertionError((prefix,tail))
         try:
             port=int(until("LISTEN ",300).split()[1])
-            def get():
-                c=http.client.HTTPConnection("127.0.0.1",port,timeout=5);c.request("GET","/")
+            def get(path="/"):
+                c=http.client.HTTPConnection("127.0.0.1",port,timeout=5);c.request("GET",path)
                 r=c.getresponse();data=r.read();c.close();assert r.status==200;return data
+            assert b"Database schema" in get("/_dev")
+            data=get("/_dev/data")
+            assert b"private sample value" not in data
+            schema=json.loads(data)
+            assert schema["state"]=="open" and schema["tables"][0]["columns"][0]["name"]=="id",schema
+            assert b"streams_active" in get("/_dev/metrics")
             original=(app/"main.roc").read_text()
             assert get()==b"Hello from Roc!"
             (app/"main.roc").write_text(original.replace("Hello from Roc!","Another generation"))

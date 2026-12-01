@@ -3,6 +3,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <uv.h>
+#ifdef RF_DEV_HOST
+extern char *rf_inspect_database(void);
+static const char inspector_html[] = {
+#include "inspector.inc"
+};
+#endif
 
 static int ascii_fold(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 int rf_name_is(rf_slice field, const char *name) {
@@ -193,7 +199,7 @@ int rf_public_request(const rf_request *req, rf_response *r) {
 #ifdef RF_DEV_HOST
   const rf_slice path = {req->target.ptr, n};
   if (rf_name_is(path, "/_dev") || rf_name_is(path, "/_dev/status") ||
-      rf_name_is(path, "/_dev/metrics")) {
+      rf_name_is(path, "/_dev/data") || rf_name_is(path, "/_dev/metrics")) {
     memset(r, 0, sizeof(*r));
     r->status = 200;
     if (!read_method(req)) {
@@ -205,7 +211,15 @@ int rf_public_request(const rf_request *req, rf_response *r) {
       metrics(r);
       return 1;
     }
-    if (rf_name_is(path, "/_dev/status")) {
+    if (rf_name_is(path, "/_dev/data")) {
+      char *json = rf_inspect_database();
+      if (!json) {
+        rf_error_response(r, 500);
+        return 1;
+      }
+      r->body = (rf_slice){(const uint8_t *)json, strlen(json)};
+      rf_set_header(r, "content-type", "application/json");
+    } else if (rf_name_is(path, "/_dev/status")) {
       const char *name = getenv("ROC_WEB_DEV_INFO");
       FILE *f = name ? fopen(name, "rb") : NULL;
       if (!f) {
@@ -230,11 +244,7 @@ int rf_public_request(const rf_request *req, rf_response *r) {
       r->body = (rf_slice){bytes, used};
       rf_set_header(r, "content-type", "application/json");
     } else {
-      r->body = dup_string(
-          "<!doctype html><meta charset=utf-8><title>Development "
-          "inspector</title><h1>Development inspector</h1><p><a "
-          "href=/_dev/status>Build status, routes and templates</a></p><p><a "
-          "href=/_dev/metrics>Runtime counters</a></p>");
+      r->body = dup_string(inspector_html);
       rf_set_header(r, "content-type", "text/html; charset=utf-8");
     }
     rf_set_header(r, "cache-control", "no-store");

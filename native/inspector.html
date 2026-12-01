@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Application inspector</title>
+<style>
+:root{color-scheme:light dark;font:100%/1.55 ui-sans-serif,system-ui}body{max-width:70rem;margin:0 auto;padding:2rem clamp(1rem,5vw,4rem)}header{display:flex;align-items:baseline;gap:1rem;flex-wrap:wrap;border-bottom:1px solid GrayText}h1{font-size:clamp(2rem,4vw,3.8rem);letter-spacing:-.05em;line-height:1.04;margin:.4em 0}section{margin:2.5rem 0}pre{overflow:auto;padding:1rem;background:color-mix(in srgb,CanvasText 6%,Canvas);border-radius:.35rem}button{font:inherit;padding:.3rem .8rem;cursor:pointer}h2{font-size:1.25rem}a{color:LinkText}
+</style>
+<header><h1>Application inspector</h1><button id="refresh" type="button">Refresh</button></header>
+<section><h2>Build and route catalogs</h2><p id="build" role="status"></p><pre id="routes"></pre><a href="/_dev/status">Build JSON</a></section>
+<section><h2>Database schema</h2><pre id="schema"></pre><a href="/_dev/data">Schema JSON</a></section>
+<section><h2>Live streams and scheduler</h2><pre id="live"></pre><a href="/_dev/metrics">OpenMetrics</a></section>
+<script>
+const el=id=>document.getElementById(id);
+async function read(path,json=true){const r=await fetch('/_dev/'+path,{cache:'no-store'});if(!r.ok)throw Error(path+' returned '+r.status);return json?r.json():r.text()}
+async function refresh(){el('refresh').disabled=true;try{
+const [s,d,m]=await Promise.all([read('status'),read('data'),read('metrics',false)]);
+el('build').textContent='Serving generation '+s.generation+(s.error?' · '+s.error:'');
+el('routes').textContent=Object.keys(s.catalogs).length?JSON.stringify(s.catalogs,null,2):'No generated catalogs for this app.';
+el('schema').textContent=d.tables.length?d.tables.map(t=>t.name+'\n  '+t.columns.map(c=>c.name+' '+c.type+(c.primary_key?' [primary key]':'')).join('\n  ')).join('\n\n'):'Database '+d.state+'. No application tables to display.';
+el('live').textContent=m.split('\n').filter(l=>/^roc_web_|^rf_/.test(l)&&/stream|active|shed|queue|connection/.test(l)).join('\n');
+}catch(e){el('build').textContent=e.message}finally{el('refresh').disabled=false}}
+el('refresh').addEventListener('click',refresh);refresh();
+</script></html>

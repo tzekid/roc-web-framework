@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from tools.build_lock import locked
-from tools.project import generate
+from tools.project import dependency_path, generate
 
 ROOT = Path(__file__).resolve().parent
 
@@ -111,9 +111,10 @@ def main():
         dest = Path(opts.directory).resolve()
         dest.mkdir(parents=True, exist_ok=True)
         app = dest / "main.roc"
+        if app.exists(): raise SystemExit(f"Application already exists: {app}")
         platform_path=(opts.sdk.resolve() if opts.sdk else ROOT)/"platform/main.roc"
         if not platform_path.is_file():raise SystemExit(f"Platform file missing: {platform_path}")
-        source = (ROOT / "examples/hello/main.roc").read_text().replace("../../platform/main.roc", os.path.relpath(platform_path,dest).replace(os.sep, "/"))
+        source = (ROOT / "examples/hello/main.roc").read_text().replace("../../platform/main.roc", dependency_path(platform_path,dest))
         with app.open("x", encoding="utf-8") as file:
             file.write(source)
         print(app)

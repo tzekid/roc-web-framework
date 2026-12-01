@@ -18,7 +18,12 @@ Live := [].{
 	## Recheck the application access policy at each transition. The event data
 	## describes a revision, a history gap or a reset after restoring a backup.
 	revisions! : Str, Cursor, (() => Bool) => Sse.Source
-	revisions! = |topic, initial, allowed!| {
+	revisions! = |topic, initial, allowed!| revisions_with!(topic, initial, allowed!, |status, options|
+		Ok(Sse.Event.named_with("revision", [status], options)))
+
+	## Render an authorized revision, history gap or epoch reset as a custom event.
+	revisions_with! : Str, Cursor, (() => Bool), (Str, Sse.EventOptions => Try(Sse.Event, [FeedFailed])) => Sse.Source
+	revisions_with! = |topic, initial, allowed!, changed!| {
 		Sse.unfold!(
 			initial,
 			|cursor| {
@@ -34,7 +39,7 @@ Live := [].{
 					Ok(Wait({ state: next, wake: OnRevision(15000) }))
 				} else {
 					id = Sse.event_id("${next.epoch}:${next.revision.to_str()}") ? |_| FeedFailed
-					event = Sse.Event.named_with("revision", [batch.ok.status], { id, retry: Sse.retry_after(300) })
+					event = changed!(batch.ok.status, { id, retry: Sse.retry_after(300) })?
 					Ok(Emit({ state: next, event, wake: Immediately }))
 				}
 			},

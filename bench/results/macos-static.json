@@ -1,0 +1,206 @@
+{
+  "revision": "7c6fe7fb04cf02f620a2c2ffc6f2c1b6ed9cd44d",
+  "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "cpu": "arm64",
+  "cpu_model": "Apple M1",
+  "logical_cpus": 8,
+  "file_bytes": 8192,
+  "sha256": "12d884d47af83dbe896b1c7d40ea9ae0a9cb737a0a8905c8e288251a362d7af8",
+  "binary_bytes": 1603144,
+  "seconds_per_round": 3,
+  "concurrency": 32,
+  "warmup_per_process": 512,
+  "order": [
+    [
+      "Roc",
+      "Go",
+      "tower-http",
+      "Caddy"
+    ],
+    [
+      "Go",
+      "tower-http",
+      "Caddy",
+      "Roc"
+    ],
+    [
+      "tower-http",
+      "Caddy",
+      "Roc",
+      "Go"
+    ],
+    [
+      "Caddy",
+      "Roc",
+      "Go",
+      "tower-http"
+    ]
+  ],
+  "transport": "plaintext HTTP/1.1, identity",
+  "loader": "oha 1.17.0",
+  "go": "go version go1.27.4 darwin/arm64",
+  "caddy": "v2.11.9 h1:bhZtcRKQOq0fuLvEgCdPYvUxXyGn9kzjG4lh2332DTE=",
+  "rust": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)",
+  "results": {
+    "Roc": {
+      "range": 206,
+      "revalidation": 304,
+      "encoding_on_gzip_request": "gzip",
+      "rounds": [
+        {
+          "rps": 33895.5160704187,
+          "p99_ms": 1.585291,
+          "status": {
+            "200": 101809
+          },
+          "errors": {}
+        },
+        {
+          "rps": 29952.246505919582,
+          "p99_ms": 2.6739580000000003,
+          "status": {
+            "200": 89927
+          },
+          "errors": {}
+        },
+        {
+          "rps": 32956.26355568314,
+          "p99_ms": 1.963833,
+          "status": {
+            "200": 98947
+          },
+          "errors": {}
+        },
+        {
+          "rps": 30045.02257123578,
+          "p99_ms": 2.325584,
+          "status": {
+            "200": 90210
+          },
+          "errors": {}
+        }
+      ],
+      "median_rps": 31500.643063459458
+    },
+    "Go": {
+      "range": 206,
+      "revalidation": 304,
+      "encoding_on_gzip_request": "identity",
+      "rounds": [
+        {
+          "rps": 43683.99467020426,
+          "p99_ms": 4.526917,
+          "status": {
+            "200": 131155
+          },
+          "errors": {}
+        },
+        {
+          "rps": 49087.55578416074,
+          "p99_ms": 3.573708,
+          "status": {
+            "200": 147400
+          },
+          "errors": {}
+        },
+        {
+          "rps": 46758.09944800897,
+          "p99_ms": 4.0600000000000005,
+          "status": {
+            "200": 140378
+          },
+          "errors": {}
+        },
+        {
+          "rps": 47051.00148148575,
+          "p99_ms": 4.184708,
+          "status": {
+            "200": 141274
+          },
+          "errors": {}
+        }
+      ],
+      "median_rps": 46904.55046474736
+    },
+    "tower-http": {
+      "range": 206,
+      "revalidation": 304,
+      "encoding_on_gzip_request": "identity",
+      "rounds": [
+        {
+          "rps": 19652.153028691995,
+          "p99_ms": 4.2025,
+          "status": {
+            "200": 59017
+          },
+          "errors": {}
+        },
+        {
+          "rps": 19754.837172760057,
+          "p99_ms": 3.4738339999999996,
+          "status": {
+            "200": 59325
+          },
+          "errors": {}
+        },
+        {
+          "rps": 20704.470990751277,
+          "p99_ms": 3.332959,
+          "status": {
+            "200": 62176
+          },
+          "errors": {}
+        },
+        {
+          "rps": 19562.307531372993,
+          "p99_ms": 3.353584,
+          "status": {
+            "200": 58753
+          },
+          "errors": {}
+        }
+      ],
+      "median_rps": 19703.495100726024
+    },
+    "Caddy": {
+      "range": 206,
+      "revalidation": 304,
+      "encoding_on_gzip_request": "identity",
+      "rounds": [
+        {
+          "rps": 31987.24281213112,
+          "p99_ms": 5.646833,
+          "status": {
+            "200": 96023
+          },
+          "errors": {}
+        },
+        {
+          "rps": 33145.7276907707,
+          "p99_ms": 4.589791,
+          "status": {
+            "200": 99511
+          },
+          "errors": {}
+        },
+        {
+          "rps": 30187.115610545825,
+          "p99_ms": 5.532792,
+          "status": {
+            "200": 90725
+          },
+          "errors": {}
+        },
+        {
+          "rps": 32477.141859587107,
+          "p99_ms": 4.8765,
+          "status": {
+            "200": 97511
+          },
+          "errors": {}
+        }
+      ],
+      "median_rps": 32232.192335859116
+    }
+  }
+}

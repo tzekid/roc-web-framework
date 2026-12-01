@@ -10,12 +10,14 @@ const {chromium, webkit} = require("playwright");
 async function journey(engine, executablePath, base, label) {
   const browser = await engine.launch({executablePath, headless: true});
   try {
-    const editor = await browser.newContext({httpCredentials:{username:"editor",password:"browser-fixture-editor"}});
+    const editor = await browser.newContext({javaScriptEnabled:false,httpCredentials:{username:"editor",password:"browser-fixture-editor"}});
     const reader = await browser.newContext({httpCredentials:{username:"reader",password:"browser-fixture-reader"},viewport:{width:390,height:844}});
     const form = await editor.newPage(), live = await reader.newPage();
     await Promise.all([form.goto(base),live.goto(base)]);
     await live.getByRole("heading",{name:"Requests"}).waitFor();
     assert.equal(await live.getByRole("button",{name:"Create request"}).count(),0);
+    let extraReads=0;
+    live.on("request",r=>{if(new URL(r.url()).pathname==="/")extraReads++;});
     const title = "Review "+label;
     const bytes=Buffer.from([0,47,255,1,16,128]);
     await form.getByLabel("Title").fill(title);
@@ -23,6 +25,7 @@ async function journey(engine, executablePath, base, label) {
     await form.getByRole("button",{name:"Create request"}).click();
     await form.locator("#queue").getByText(title,{exact:true}).waitFor();
     await live.locator("#queue").getByText(title,{exact:true}).waitFor({timeout:10000});
+    assert.equal(extraReads,0,"live fragment should arrive in the event stream");
     const target=await form.getByRole("listitem").filter({hasText:title}).getByRole("link").getAttribute("href");
     const allowed=await editor.request.get(base+target), denied=await reader.request.get(base+target);
     assert.deepEqual(await allowed.body(),bytes);assert.equal(denied.status(),403);

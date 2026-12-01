@@ -62,20 +62,39 @@ def main(opts):
         subprocess.run(["cargo","build","--locked","--release","--manifest-path",ROOT/"bench/static/rust/Cargo.toml","--target-dir",cargo],check=True)
         programs={"Roc":str(opts.server.resolve()),"Go":str(go),"tower-http":str(cargo/"release/static-comparator"),"Caddy":str(opts.caddy.resolve())}
         results={}
-        for name,exe in programs.items():
-            with serve(name,assets,exe,programs["Caddy"]) as port:
-                status,headers,body=get(port,{"Accept-Encoding":"identity"})
-                assert status==200 and body==data,name
-                range_status,_,partial=get(port,{"Range":"bytes=11-53","Accept-Encoding":"identity"});assert range_status==206 and partial==data[11:54],name
-                fresh=get(port,{"If-Modified-Since":headers["last-modified"]})[0];assert fresh==304,(name,fresh)
-                enc=get(port,{"Accept-Encoding":"gzip"})[1].get("content-encoding","identity")
-                url=f"http://127.0.0.1:{port}/assets/item.txt"
-                rounds=[]
-                for _ in range(opts.rounds):
-                    output=subprocess.check_output(["oha","-w","--no-tui","--output-format","json","--disable-compression","-c","32","-z",f"{opts.seconds}s","-H","Accept-Encoding: identity",url])
-                    report=json.loads(output);rounds.append({"rps":report["summary"]["requestsPerSec"],"p99_ms":1000*report["latencyPercentiles"]["p99"],"status":report["statusCodeDistribution"],"errors":report.get("errorDistribution",{})})
-                results[name]={"range":range_status,"revalidation":fresh,"encoding_on_gzip_request":enc,"rounds":rounds,"median_rps":statistics.median(r["rps"] for r in rounds)}
-        payload={"os":platform.platform(),"cpu":platform.machine(),"file_bytes":len(data),"sha256":hashlib.sha256(data).hexdigest(),"seconds_per_round":opts.seconds,"concurrency":32,"loader":"oha","results":results}
+        names=list(programs)
+        order=[]
+        for repetition in range(opts.rounds):
+            sequence=names[repetition % len(names):]+names[:repetition % len(names)]
+            order.append(sequence)
+            for name in sequence:
+                with serve(name,assets,programs[name],programs["Caddy"]) as port:
+                    status,headers,body=get(port,{"Accept-Encoding":"identity"})
+                    assert status==200 and body==data,name
+                    range_status,_,partial=get(port,{"Range":"bytes=11-53","Accept-Encoding":"identity"})
+                    assert range_status==206 and partial==data[11:54],name
+                    fresh=get(port,{"If-Modified-Since":headers["last-modified"]})[0]
+                    assert fresh==304,(name,fresh)
+                    enc=get(port,{"Accept-Encoding":"gzip"})[1].get("content-encoding","identity")
+                    url=f"http://127.0.0.1:{port}/assets/item.txt"
+                    common=["oha","-w","--no-tui","--output-format","json","--disable-compression","-c","32","-H","Accept-Encoding: identity"]
+                    subprocess.run([*common,"-n","512",url],stdout=subprocess.DEVNULL,check=True)
+                    report=json.loads(subprocess.check_output([*common,"-z",f"{opts.seconds}s",url]))
+                    codes=report["statusCodeDistribution"]
+                    errors=report.get("errorDistribution",{})
+                    assert set(codes)=={"200"} and not any(errors.values()),(name,codes,errors)
+                    entry=results.setdefault(name,{"range":range_status,"revalidation":fresh,"encoding_on_gzip_request":enc,"rounds":[]})
+                    entry["rounds"].append({"rps":report["summary"]["requestsPerSec"],"p99_ms":1000*report["latencyPercentiles"]["p99"],"status":codes,"errors":errors})
+        for result in results.values():
+            result["median_rps"]=statistics.median(r["rps"] for r in result["rounds"])
+        def version(*command):
+            return subprocess.check_output(command,text=True).strip().splitlines()[0]
+        cpu_model=(version("sysctl","-n","machdep.cpu.brand_string") if platform.system()=="Darwin" else platform.processor())
+        payload={"revision":version("git","rev-parse","HEAD"),"os":platform.platform(),"cpu":platform.machine(),
+                 "cpu_model":cpu_model,"logical_cpus":os.cpu_count(),"file_bytes":len(data),"sha256":hashlib.sha256(data).hexdigest(),
+                 "binary_bytes":opts.server.stat().st_size,"seconds_per_round":opts.seconds,"concurrency":32,
+                 "warmup_per_process":512,"order":order,"transport":"plaintext HTTP/1.1, identity","loader":version("oha","--version"),
+                 "go":version("go","version"),"caddy":version(opts.caddy.resolve(),"version"),"rust":version("rustc","--version"),"results":results}
         opts.output.parent.mkdir(exist_ok=True,parents=True);opts.output.write_text(json.dumps(payload,indent=2)+"\n")
         print(json.dumps({k:round(v["median_rps"]) for k,v in results.items()}))
 if __name__=="__main__":

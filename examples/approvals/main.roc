@@ -77,7 +77,8 @@ respond! = |req, ctx| {
 		} else {
 			Web.text(403, "Editor access required")
 		}
-		("GET", "/events") => changes!(req)?
+		("GET", "/events") => changes!(req, editor, Bool.False)?
+		("GET", "/patches") => changes!(req, editor, Bool.True)?
 		("GET", _) => if path.starts_with("/attachments/") {
 			if editor {
 				attachment!(path.drop_prefix("/attachments/"))?
@@ -101,6 +102,23 @@ rows! = || {
 page! : Bool, Context, Str, Str, U16 => Try(Web.Response, [RequestFailed(Str)])
 page! = |editor, ctx, title, message, status| {
 	snapshot = rows!()?
+	queue = queue_fragment(snapshot, editor)
+	form = if editor {
+		key = Security.token!()
+		"<form action=\"/approvals\" method=\"post\" enctype=\"multipart/form-data\"><h2>New request</h2><input type=\"hidden\" name=\"csrf\" value=\"${ctx.csrf}\"><input type=\"hidden\" name=\"key\" value=\"${key}\"><label>Title<input name=\"title\" value=\"${Html.escape_attr(title)}\" maxlength=\"160\" required></label><label>Attachment<input type=\"file\" name=\"attachment\" required></label><button>Create request</button></form>"
+	} else {
+		""
+	}
+	warning = if message.is_empty() {
+		""
+	} else {
+		"<p role=\"alert\">${Html.escape(message)}</p>"
+	}
+	Ok(Web.html(status, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Approval queue</title><link rel=\"stylesheet\" href=\"/style.css\"><script src=\"/live.js\" defer></script></head><body><main><h1>Approval queue</h1>${warning}${form}${Html.to_str(queue)}</main></body></html>"))
+}
+
+queue_fragment : ListResult, Bool -> Html
+queue_fragment = |snapshot, editor| {
 	cursor = "${snapshot.ok.cursor.epoch}:${snapshot.ok.cursor.revision.to_str()}"
 	entries = snapshot.ok.rows.map(
 		|row| {
@@ -117,18 +135,7 @@ page! = |editor, ctx, title, message, status| {
 	} else {
 		"<ul>${Str.join_with(entries, "")}</ul>"
 	}
-	form = if editor {
-		key = Security.token!()
-		"<form action=\"/approvals\" method=\"post\" enctype=\"multipart/form-data\"><h2>New request</h2><input type=\"hidden\" name=\"csrf\" value=\"${ctx.csrf}\"><input type=\"hidden\" name=\"key\" value=\"${key}\"><label>Title<input name=\"title\" value=\"${Html.escape_attr(title)}\" maxlength=\"160\" required></label><label>Attachment<input type=\"file\" name=\"attachment\" required></label><button>Create request</button></form>"
-	} else {
-		""
-	}
-	warning = if message.is_empty() {
-		""
-	} else {
-		"<p role=\"alert\">${Html.escape(message)}</p>"
-	}
-	Ok(Web.html(status, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Approval queue</title><link rel=\"stylesheet\" href=\"/style.css\"><script src=\"/live.js\" defer></script></head><body><main><h1>Approval queue</h1>${warning}${form}<section id=\"queue\" data-cursor=\"${Html.escape_attr(cursor)}\"><h2>Requests</h2>${list}</section></main></body></html>"))
+	Html.raw("<section id=\"queue\" data-cursor=\"${Html.escape_attr(cursor)}\"><h2>Requests</h2>${list}</section>")
 }
 
 part : List(MultipartFormData.FormData), Str -> List(U8)
@@ -189,8 +196,8 @@ attachment! = |id| {
 	}
 }
 
-changes! : Web.Request => Try(Web.Response, [RequestFailed(Str)])
-changes! = |req| {
+changes! : Web.Request, Bool, Bool => Try(Web.Response, [RequestFailed(Str)])
+changes! = |req, editor, patches| {
 	raw = Web.header(req, "last-event-id") ?? match req.target.split_first("?after=") {
 		Ok({ after, .. }) => after
 		Err(NotFound) => ""
@@ -199,5 +206,21 @@ changes! = |req| {
 		Ok({ before, after }) => { epoch: before, revision: I64.from_str(after) ?? 0 }
 		Err(NotFound) => { epoch: "", revision: 0.I64 }
 	}
-	Ok(Web.stream(Live.revisions!("approvals", cur, || Bool.True)))
+	if patches {
+		Ok(
+			Web.stream(
+				Live.revisions_with!(
+					"approvals",
+					cur,
+					|| Bool.True,
+					|_status, options| {
+						rows = rows!().map_err(|_| FeedFailed)?
+						Ok(Html.patch(queue_fragment(rows, editor), options))
+					},
+				),
+			),
+		)
+	} else {
+		Ok(Web.stream(Live.revisions!("approvals", cur, || Bool.True)))
+	}
 }

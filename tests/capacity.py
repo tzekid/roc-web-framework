@@ -136,6 +136,43 @@ def sample_process_open_fds(pid: int) -> int:
         return -1
 
 
+def process_cpu_seconds(pid: int) -> float | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    # comm is parenthesized and can contain whitespace or a closing parenthesis.
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def memory_snapshot(pid: int) -> dict:
+    if not sys.platform.startswith("linux"):
+        return {}
+    def selected(path, keys):
+        try:
+            rows = (line.replace(":", " ").split() for line in Path(path).read_text().splitlines())
+            return {r[0]: int(r[1]) for r in rows if len(r) >= 2 and r[0] in keys}
+        except OSError:
+            return {}
+    return {
+        "server_kib": selected(f"/proc/{pid}/smaps_rollup", {"Pss", "Rss", "Private_Dirty", "Private_Clean"}),
+        "server_status_kib": selected(f"/proc/{pid}/status", {"VmHWM", "VmSize", "VmStk"}),
+        "host_kib_includes_load_generator": selected("/proc/meminfo", {"MemAvailable", "Slab", "SReclaimable", "SUnreclaim", "KernelStack"}),
+        "cgroup_bytes_includes_load_generator": selected("/sys/fs/cgroup/memory.stat", {"sock", "slab", "kernel_stack", "kernel"}),
+    }
+
+
+def idle_sample(pid: int, duration: float) -> dict:
+    before = process_cpu_seconds(pid)
+    start = time.monotonic()
+    time.sleep(duration)
+    elapsed = time.monotonic() - start
+    after = process_cpu_seconds(pid)
+    return {
+        "seconds": round(elapsed, 4),
+        "server_cpu_percent_one_core": None if before is None else round((after-before)/elapsed*100, 2),
+    }
+
+
 def percentile_ms(samples: list[float], p: float) -> float:
     if not samples:
         return 0.0
@@ -580,13 +617,15 @@ def run_keepalive_phase(
         assert ok0 == 1, "Baseline probe failed"
         base_rss = sample_process_rss_kib(srv.proc.pid)
         base_fds = sample_process_open_fds(srv.proc.pid)
+        base_memory = memory_snapshot(srv.proc.pid)
 
         req = f"GET {probe_path} HTTP/1.1\r\nHost: {LOOPBACK_ADDR}\r\n\r\n".encode("ascii")
         sockets, failed, ramp_s = _establish_h1_sockets(
             srv.port, budget, req, _h1_keepalive_complete, batch_size=32, timeout_s=max(90.,budget/1250)
         )
         achieved = len(sockets)
-        time.sleep(hold_seconds)
+        hold = idle_sample(srv.proc.pid, hold_seconds)
+        peak_memory = memory_snapshot(srv.proc.pid)
 
         peak_rss = sample_process_rss_kib(srv.proc.pid)
         peak_fds = sample_process_open_fds(srv.proc.pid)
@@ -604,9 +643,12 @@ def run_keepalive_phase(
             except OSError:
                 pass
 
+        close_started = time.monotonic()
         _close_sockets(sockets, fast_reset=fast_close)
         rec_fds, rec_rss = _wait_fd_recovery(srv.proc.pid, base_fds)
-        rec_probe_ok, _ = probe_http(srv.proc.pid if False else srv.port, probe_path, count=3)
+        drain_seconds = time.monotonic() - close_started
+        recovered_memory = memory_snapshot(srv.proc.pid)
+        rec_probe_ok, reconnect = probe_http(srv.port, probe_path, count=3)
     finally:
         _close_sockets(sockets, fast_reset=True)
         exit_rc = srv.stop()
@@ -618,6 +660,10 @@ def run_keepalive_phase(
         "still_alive_after_hold": still_alive,
         "failed": failed,
         "ramp_seconds": round(ramp_s, 3),
+        "idle_hold": hold,
+        "drain_and_quiet_seconds": round(drain_seconds, 3),
+        "fresh_connection_probe_ms": [round(x*1000,3) for x in reconnect],
+        "memory": {"baseline": base_memory, "peak": peak_memory, "after_close": recovered_memory},
         "baseline_rss_kib": base_rss,
         "peak_rss_kib": peak_rss,
         "recovered_rss_kib": rec_rss,
@@ -680,6 +726,7 @@ def run_sse_phase(
         assert ok0 == 1, "Baseline probe failed"
         base_rss = sample_process_rss_kib(srv.proc.pid)
         base_fds = sample_process_open_fds(srv.proc.pid)
+        base_memory = memory_snapshot(srv.proc.pid)
 
         if sse_mode == "h1":
             req = f"GET {sse_path} HTTP/1.1\r\nHost: {LOOPBACK_ADDR}\r\n\r\n".encode("ascii")
@@ -693,7 +740,8 @@ def run_sse_phase(
             )
             failed = budget - achieved
 
-        time.sleep(hold_seconds)
+        hold = idle_sample(srv.proc.pid, hold_seconds)
+        peak_memory = memory_snapshot(srv.proc.pid)
         peak_rss = sample_process_rss_kib(srv.proc.pid)
         peak_fds = sample_process_open_fds(srv.proc.pid)
         probe_ok, probe_lats = probe_http(srv.port, probe_path, count=20)
@@ -769,9 +817,13 @@ def run_sse_phase(
             log(f"Publication fan-out ({sse_mode}): {woken}/{achieved} streams woken in {fanout_ms}ms")
             assert woken == achieved, f"Only {woken}/{achieved} parked SSE streams woke on publish!"
 
+        actual_sockets = len(sockets)
+        close_started = time.monotonic()
         _close_sockets(sockets, fast_reset=fast_close)
         rec_fds, rec_rss = _wait_fd_recovery(srv.proc.pid, base_fds)
-        rec_probe_ok, _ = probe_http(srv.port, probe_path, count=3)
+        drain_seconds = time.monotonic() - close_started
+        recovered_memory = memory_snapshot(srv.proc.pid)
+        rec_probe_ok, reconnect = probe_http(srv.port, probe_path, count=3)
     finally:
         _close_sockets(sockets, fast_reset=True)
         exit_rc = srv.stop()
@@ -781,9 +833,13 @@ def run_sse_phase(
         "mode": sse_mode,
         "budget": budget,
         "achieved": achieved,
-        "tcp_connections": len(sockets) if sockets else (budget if sse_mode == "h1" else (budget + 99) // 100),
+        "tcp_connections": actual_sockets,
         "failed": failed,
         "ramp_seconds": round(ramp_s, 3),
+        "idle_hold": hold,
+        "drain_and_quiet_seconds": round(drain_seconds, 3),
+        "fresh_connection_probe_ms": [round(x*1000,3) for x in reconnect],
+        "memory": {"baseline": base_memory, "peak": peak_memory, "after_close": recovered_memory},
         "baseline_rss_kib": base_rss,
         "peak_rss_kib": peak_rss,
         "recovered_rss_kib": rec_rss,
@@ -857,7 +913,8 @@ def main() -> int:
     fast_close = total_h1_sockets >= 2000 or total_h1_sockets > int(ephemeral * 0.5)
 
     receipt: dict[str, Any] = {
-        "binary": str(binary),
+        "binary": binary.name,
+        "binary_bytes": binary.stat().st_size,
         "loopback_only": LOOPBACK_ADDR,
         "host_limits": host_limits,
         "declared_budgets": {
