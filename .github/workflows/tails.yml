@@ -1,0 +1,64 @@
+name: Paired FULL durability workloads
+on:
+  workflow_dispatch:
+  push:
+    branches: [perf/durable-tail-study]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [release, candidate]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.variant == 'release' && 'v0.1.0' || github.sha }}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.13'}
+      - run: python tools/toolchain.py "${{ runner.temp }}/roc-web-tools"
+      - name: Build the same applications with pinned native dependencies
+        run: |
+          python web build examples/approvals/main.roc --baseline -o .build/approvals
+          python web build bench/analytics/main.roc --baseline -o .build/analytics
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.variant }}
+          path: |
+            .build/approvals
+            .build/analytics
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        workload: [approvals, analytics]
+        runner: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: '1.24', cache: false}
+      - uses: actions/download-artifact@v4
+        with: {name: binaries-release, path: .build/paired/release}
+      - uses: actions/download-artifact@v4
+        with: {name: binaries-candidate, path: .build/paired/candidate}
+      - name: Compare three pairs sequentially on the same runner
+        env:
+          WORKLOAD: ${{ matrix.workload }}
+          RUNNER_ID: ${{ matrix.runner }}
+        run: |
+          ulimit -n 65536
+          chmod +x .build/paired/{candidate,release}/{approvals,analytics}
+          go build -o ".build/paired/$WORKLOAD-meter" "bench/$WORKLOAD/main.go"
+          cc -O2 -shared -fPIC -o .build/paired/sync_trace.so bench/tails/sync_trace.c -ldl -pthread
+          python3 bench/tails/paired.py "$WORKLOAD" --runner "$RUNNER_ID" --root .build/paired --output .build/observations
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: receipts-${{ matrix.workload }}-${{ matrix.runner }}
+          path: .build/observations

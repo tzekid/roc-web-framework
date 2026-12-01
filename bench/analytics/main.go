@@ -61,12 +61,13 @@ type writeResp struct {
 }
 
 type commitRecord struct {
-	Revision      int64
-	Kind          string // "ingest" or "interactive"
-	AcceptedNs    int64
-	CommitUnixNs  int64
-	CreatedAt     string
-	LogicalEvents int64
+	ScheduledNs, RequestNs int64
+	Revision               int64
+	Kind                   string // "ingest" or "interactive"
+	AcceptedNs             int64
+	CommitUnixNs           int64
+	CreatedAt              string
+	LogicalEvents          int64
 }
 
 type writeSample struct {
@@ -465,9 +466,9 @@ func scrapeTransportMetrics(client *http.Client, baseURL string) map[string]floa
 			continue
 		}
 		key := fields[0]
-		if wanted[key] || strings.HasPrefix(key, "roc_web_transport_drops_total{") {
+		if wanted[key] || strings.HasPrefix(key, "roc_web_writer_") || strings.HasPrefix(key, "roc_web_transport_drops_total{") {
 			if val, err := strconv.ParseFloat(fields[1], 64); err == nil {
-				if wanted[key] || val > 0 {
+				if wanted[key] || val > 0 || strings.HasPrefix(key, "roc_web_writer_") {
 					out[key] = val
 				}
 			}
@@ -767,6 +768,9 @@ func main() {
 		"ROC_WEB_DB_MAX_READ_WAITERS":  "256",
 		"ROC_WEB_DB_MAX_WRITE_WAITERS": "128",
 	})
+	if preload := os.Getenv("RF_BENCH_PRELOAD"); preload != "" {
+		child.Env = overrideEnv(child.Env, map[string]string{"LD_PRELOAD": preload})
+	}
 	outPipe, err := child.StdoutPipe()
 	if err != nil {
 		panic(err)
@@ -1005,6 +1009,7 @@ func main() {
 				body := buildBatchBody(batchID, startSeq, *batchSize, time.Now().UnixNano())
 				req, _ := http.NewRequest("POST", baseURL+"/ingest", bytes.NewReader(body))
 				req.Header.Set("Content-Type", "application/json")
+				requestNs := time.Now().UnixNano()
 				resp, err := ingestClient.Do(req)
 				status := 0
 				if err == nil {
@@ -1016,6 +1021,7 @@ func main() {
 							var wr writeResp
 							if jerr := json.Unmarshal(raw, &wr); jerr == nil && wr.OK && wr.Revision > 0 {
 								recordCommit(commitRecord{
+									ScheduledNs: sched.UnixNano(), RequestNs: requestNs,
 									Revision:      wr.Revision,
 									Kind:          "ingest",
 									AcceptedNs:    wr.AcceptedNs,
@@ -1057,6 +1063,7 @@ func main() {
 					payload := fmt.Sprintf(`{"id":"cmd-%06d","action":"set_threshold","target":"cpu","value":%d}`, idx+1, (idx%100)+1)
 					req, _ := http.NewRequest("POST", baseURL+"/commands", strings.NewReader(payload))
 					req.Header.Set("Content-Type", "application/json")
+					requestNs := time.Now().UnixNano()
 					resp, err := cmdClient.Do(req)
 					status := 0
 					if err == nil {
@@ -1068,6 +1075,7 @@ func main() {
 								var wr writeResp
 								if jerr := json.Unmarshal(raw, &wr); jerr == nil && wr.OK && wr.Revision > 0 {
 									recordCommit(commitRecord{
+										ScheduledNs: sched.UnixNano(), RequestNs: requestNs,
 										Revision:      wr.Revision,
 										Kind:          "interactive",
 										AcceptedNs:    wr.AcceptedNs,
@@ -1242,6 +1250,12 @@ func main() {
 	oldestCreatedAll := make([]float64, 0, totalCreatedSamples)
 	newestCreatedAll := make([]float64, 0, totalCreatedSamples)
 
+	type arrivalSpan struct {
+		first, last int64
+		count       int
+	}
+	byRevision := make(map[int64]arrivalSpan, len(commitMap))
+	negativeReceipts := 0
 	for _, tr := range trackers {
 		oldestCreatedAll = append(oldestCreatedAll, tr.oldestCreatedMs...)
 		newestCreatedAll = append(newestCreatedAll, tr.newestCreatedMs...)
@@ -1253,8 +1267,18 @@ func main() {
 				}
 				continue
 			}
+			span := byRevision[sample.Rev]
+			if span.count == 0 || sample.RecvUnixNs < span.first {
+				span.first = sample.RecvUnixNs
+			}
+			if sample.RecvUnixNs > span.last {
+				span.last = sample.RecvUnixNs
+			}
+			span.count++
+			byRevision[sample.Rev] = span
 			diffNs := sample.RecvUnixNs - rec.CommitUnixNs
 			if diffNs < 0 {
+				negativeReceipts++
 				diffNs = 0
 			}
 			ms := float64(diffNs) / 1e6
@@ -1267,6 +1291,30 @@ func main() {
 		}
 	}
 
+	firstReceipt, lastReceipt, spread := []float64{}, []float64{}, []float64{}
+	acceptedToCommit := map[string][]float64{}
+	dispatchToAccepted := map[string][]float64{}
+	scheduledToDispatch := map[string][]float64{}
+	incompleteRevisions := 0
+	for revision, rec := range commitMap {
+		ms := func(end, begin int64) float64 { return float64(end-begin) / 1e6 }
+		acceptedToCommit[rec.Kind] = append(acceptedToCommit[rec.Kind], ms(rec.CommitUnixNs, rec.AcceptedNs))
+		dispatchToAccepted[rec.Kind] = append(dispatchToAccepted[rec.Kind], ms(rec.AcceptedNs, rec.RequestNs))
+		scheduledToDispatch[rec.Kind] = append(scheduledToDispatch[rec.Kind], ms(rec.RequestNs, rec.ScheduledNs))
+		span := byRevision[revision]
+		if span.count != *streams {
+			incompleteRevisions++
+			continue
+		}
+		firstReceipt = append(firstReceipt, ms(span.first, rec.CommitUnixNs))
+		lastReceipt = append(lastReceipt, ms(span.last, rec.CommitUnixNs))
+		spread = append(spread, ms(span.last, span.first))
+	}
+	stageMetrics := map[string]any{}
+	for _, kind := range []string{"ingest", "interactive"} {
+		stageMetrics[kind] = map[string]any{"scheduled_to_http_start_ms": quantiles(scheduledToDispatch[kind]),
+			"http_start_to_app_accepted_ms": quantiles(dispatchToAccepted[kind]), "app_accepted_to_commit_return_ms": quantiles(acceptedToCommit[kind])}
+	}
 	expectedStoredEvents := int64(warmupBatches*warmupBatchSize) + committedLogicalEvents
 	expectedStoredBatches := int64(warmupBatches) + committedIngestBatches
 	expectedStoredCommands := int64(warmupCmds) + committedInteractive
@@ -1341,7 +1389,11 @@ func main() {
 	}
 
 	receipt := map[string]any{
-		"profile":                               fmt.Sprintf("analytics stretch workload: bounded batch Db.ingest! + interactive Db.command! + durable SSE console fan-out (%s SQLite durability, %s)", syncMode, projectionMode),
+		"profile":              fmt.Sprintf("analytics stretch workload: bounded batch Db.ingest! + interactive Db.command! + durable SSE console fan-out (%s SQLite durability, %s)", syncMode, projectionMode),
+		"window_start_unix_ns": start.UnixNano(), "window_end_unix_ns": start.Add(writeElapsed).UnixNano(),
+		"write_stages": stageMetrics,
+		"per_revision_fanout": map[string]any{"first_subscriber_ms": quantiles(firstReceipt), "last_subscriber_ms": quantiles(lastReceipt),
+			"first_to_last_ms": quantiles(spread), "incomplete_revisions": incompleteRevisions, "receipts_before_postcommit_stamp": negativeReceipts},
 		"projection_mode":                       projectionMode,
 		"shared_projection_requested":           *shared,
 		"loopback_only":                         "127.0.0.1",
@@ -1489,7 +1541,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "unrealized targets: %s\n", strings.Join(unrealized, "; "))
 	}
 
-	if !durabilityOK || sseParseErrors > 0 || sseUnexplainedGaps > 0 || connectedCount == 0 {
+	if !durabilityOK || sseParseErrors > 0 || sseUnexplainedGaps > 0 || sseDupOrOutOfOrder > 0 || unmatchedRevisions > 0 || incompleteRevisions > 0 || connectedCount == 0 {
 		os.Exit(1)
 	}
 	if *failOnErrors && (ingestErrors > 0 || cmdErrors > 0 || incompleteStreams > 0 || sseConnectErrors > 0 || sseStreamErrors > 0 || sseGapEvents > 0) {
