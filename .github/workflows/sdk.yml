@@ -1,0 +1,85 @@
+name: Prebuilt native host SDKs
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package-sdk:
+    name: SDK (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: arm64mac
+            ext: tar.gz
+          - os: macos-15-intel
+            target: x64mac
+            ext: tar.gz
+          - os: ubuntu-24.04
+            target: x64musl
+            ext: tar.gz
+          - os: ubuntu-24.04
+            target: x64v1musl
+            ext: tar.gz
+          - os: ubuntu-24.04
+            target: x64glibc
+            ext: tar.gz
+          - os: ubuntu-24.04-arm
+            target: arm64musl
+            ext: tar.gz
+          - os: ubuntu-24.04-arm
+            target: arm64glibc
+            ext: tar.gz
+          - os: windows-2025
+            target: x64win
+            ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install pinned compilers
+        run: python tools/toolchain.py "${{ runner.temp }}/roc-web-tools"
+
+      - name: Package locked SDK from staged Git checkout and verify clean install
+        run: >-
+          python tools/package_sdk.py package
+          --target "${{ matrix.target }}"
+          --out-dir "${{ runner.temp }}/sdk-dist"
+          --git-ref HEAD
+          --verify
+          --json
+
+      - name: Verify staged SDK archive integrity and binary qualification
+        run: >-
+          python -c "import pathlib, subprocess, sys;
+          dist = pathlib.Path(sys.argv[1]);
+          ext = sys.argv[2];
+          target = sys.argv[3];
+          matches = sorted(dist.glob('*.' + ext));
+          assert len(matches) == 1, f'Expected 1 archive, found {matches}';
+          subprocess.run([sys.executable, 'tools/sdk.py', 'verify', str(matches[0]), '--target', target, '--json'], check=True)"
+          "${{ runner.temp }}/sdk-dist" "${{ matrix.ext }}" "${{ matrix.target }}"
+
+      - name: Stage SDK archive and checksum as CI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: roc-web-sdk-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/sdk-dist/*.${{ matrix.ext }}
+            ${{ runner.temp }}/sdk-dist/*.${{ matrix.ext }}.sha256
+          if-no-files-found: error
+          retention-days: 14
