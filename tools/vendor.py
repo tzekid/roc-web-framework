@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -31,8 +32,7 @@ def sources():
         marker = dest / ".rf-source"
         if marker.is_file() and marker.read_text() == spec["sha256"]:
             continue
-        if dest.exists():
-            raise SystemExit(f"{dest} does not match the source lock. Move it before rebuilding.")
+
         archive = downloads / name
         with tempfile.TemporaryDirectory(dir=source_root) as tmp:
             tmp = Path(tmp)
@@ -52,6 +52,9 @@ def sources():
                     tar.extractall(contents, filter="data")
             (unpacked,) = contents.iterdir()
             (unpacked / ".rf-source").write_text(spec["sha256"])
+            if dest.exists():
+                previous = tmp / "previous"
+                dest.rename(previous)
             try:
                 unpacked.rename(dest)
             except OSError:

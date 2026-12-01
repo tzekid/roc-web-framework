@@ -1,0 +1,6 @@
+:root{color-scheme:light dark;font:16px/1.5 system-ui,sans-serif}
+body{margin:0}main{max-width:48rem;margin:auto;padding:clamp(1rem,5vw,4rem)}
+h1{font-size:clamp(2rem,7vw,4rem);line-height:1.04;letter-spacing:-.05em}
+h2{font-size:1.25rem}form{border-block:1px solid GrayText;padding-block:1rem;margin:2rem 0}
+label{display:block;margin:1rem 0}input:not([type=hidden]){display:block;font:inherit;max-width:100%;margin-top:.25rem}
+button{font:inherit;padding:.45rem 1rem}ul{padding:0;list-style:none}li{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap;border-bottom:1px solid GrayText;padding:.75rem 0}a{color:LinkText}

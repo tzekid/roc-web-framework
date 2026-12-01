@@ -1168,11 +1168,26 @@ comptime {
     }
 }
 
+/// Arguments for Host.secret_matches!
+/// Roc signature: Str, Str => Bool
+/// Refcounted fields are owned by the hosted function.
+pub const HostSecret_matchesArgs = extern struct {
+    arg0: RocStr,
+    arg1: RocStr,
+};
+
 /// Arguments for Host.file!
 /// Roc signature: Str => {}
 /// Refcounted fields are owned by the hosted function.
 pub const HostFileArgs = extern struct {
     arg0: RocStr,
+};
+
+/// Arguments for Host.hex!
+/// Roc signature: List(U8) => Str
+/// Refcounted fields are owned by the hosted function.
+pub const HostHexArgs = extern struct {
+    arg0: RocListWith(u8, false),
 };
 
 /// Arguments for Host.log!
@@ -1195,6 +1210,13 @@ pub const HostPerformArgs = extern struct {
 /// Refcounted fields are owned by the hosted function.
 pub const HostStreamArgs = extern struct {
     arg0: RocErasedCallable,
+};
+
+/// Arguments for Host.unhex!
+/// Roc signature: Str => List(U8)
+/// Refcounted fields are owned by the hosted function.
+pub const HostUnhexArgs = extern struct {
+    arg0: RocStr,
 };
 
 // Platform Type Aliases
@@ -1331,12 +1353,28 @@ pub extern fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void;
 // The platform host must export these symbols with the exact direct C ABI signatures.
 // Refcounted arguments are owned by the hosted function.
 
+/// Hosted symbol for Host.secret_matches!
+/// Roc signature: Str, Str => Bool
+/// Owned arguments. Release each exactly once before returning, unless it is
+/// moved into storage or into the result:
+///     arg0.decref(roc_host);
+///     arg1.decref(roc_host);
+pub extern fn rf_roc_equal(arg0: RocStr, arg1: RocStr) callconv(.c) bool;
+
 /// Hosted symbol for Host.file!
 /// Roc signature: Str => {}
 /// Owned arguments. Release each exactly once before returning, unless it is
 /// moved into storage or into the result:
 ///     arg0.decref(roc_host);
 pub extern fn rf_roc_file(arg0: RocStr) callconv(.c) void;
+
+/// Hosted symbol for Host.hex!
+/// Roc signature: List(U8) => Str
+/// Owned arguments. Release each exactly once before returning, unless it is
+/// moved into storage or into the result:
+///     arg0.decref(roc_host);
+/// The result is owned by Roc: return exactly one owned reference.
+pub extern fn rf_roc_hex(arg0: RocListWith(u8, false)) callconv(.c) RocStr;
 
 /// Hosted symbol for Host.log!
 /// Roc signature: Str => {}
@@ -1360,6 +1398,19 @@ pub extern fn rf_roc_perform(arg0: RocStr, arg1: RocStr) callconv(.c) RocStr;
 /// moved into storage or into the result:
 ///     decrefErasedCallable(arg0, roc_host);
 pub extern fn rf_roc_stream(arg0: RocErasedCallable) callconv(.c) void;
+
+/// Hosted symbol for Host.token!
+/// Roc signature: {} => Str
+/// The result is owned by Roc: return exactly one owned reference.
+pub extern fn rf_roc_token() callconv(.c) RocStr;
+
+/// Hosted symbol for Host.unhex!
+/// Roc signature: Str => List(U8)
+/// Owned arguments. Release each exactly once before returning, unless it is
+/// moved into storage or into the result:
+///     arg0.decref(roc_host);
+/// The result is owned by Roc: return exactly one owned reference.
+pub extern fn rf_roc_unhex(arg0: RocStr) callconv(.c) RocListWith(u8, false);
 
 
 /// Default memory management functions for Roc platforms.

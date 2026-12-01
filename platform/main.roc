@@ -6,7 +6,7 @@ platform "roc-web-framework"
 			shutdown! : context => {},
 		}
 	}
-	exposes [Host, Html, MultipartFormData, Sse, Url, Web]
+	exposes [Host, Html, MultipartFormData, Security, Sse, Url, Web]
 	packages {}
 	provides {
 		"rf_roc_advance": advance!,
@@ -16,10 +16,15 @@ platform "roc-web-framework"
 		"rf_roc_shutdown": shutdown_for_host!,
 	}
 	hosted {
+		"rf_roc_equal": Host.secret_matches!,
+
 		"rf_roc_file": Host.file!,
+		"rf_roc_hex": Host.hex!,
 		"rf_roc_log": Host.log!,
 		"rf_roc_perform": Host.perform!,
 		"rf_roc_stream": Host.stream!,
+		"rf_roc_token": Host.token!,
+		"rf_roc_unhex": Host.unhex!,
 	}
 	targets: {
 		inputs_dir: "targets/",
@@ -57,6 +62,7 @@ platform "roc-web-framework"
 		},
 	}
 
+import Security
 import Sse
 import Url
 import MultipartFormData

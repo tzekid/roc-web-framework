@@ -1,4 +1,5 @@
 const std = @import("std");
+const acme = @import("acme/client.zig");
 const abi = @import("roc_platform_abi.zig");
 
 pub const std_options: std.Options = .{ .allow_stack_tracing = false };
@@ -48,13 +49,54 @@ const Config = extern struct {
     max_connections: c_uint,
     max_jobs: c_uint,
     observe: ?*const fn (c_uint, u64, c_uint) callconv(.c) void = null,
+    configure_tls: ?*const fn (*anyopaque) callconv(.c) void = null,
 };
 
 const AppRequest = @typeInfo(@TypeOf(abi.rf_roc_respond)).@"fn".param_types[0].?;
 const AppResponse = @typeInfo(@TypeOf(abi.rf_roc_respond)).@"fn".return_type.?;
 var env: abi.RocEnv = .{ .allocator = std.heap.smp_allocator, .roc_io = .default() };
 var host: abi.RocHost = undefined;
-var context: abi.RocBox = null;
+const Api = struct {
+    init: @TypeOf(&abi.rf_roc_init) = &abi.rf_roc_init,
+    respond: @TypeOf(&abi.rf_roc_respond) = &abi.rf_roc_respond,
+    shutdown: @TypeOf(&abi.rf_roc_shutdown) = &abi.rf_roc_shutdown,
+    advance: @TypeOf(&abi.rf_roc_advance) = &abi.rf_roc_advance,
+    drop: @TypeOf(&abi.rf_roc_drop_source) = &abi.rf_roc_drop_source,
+};
+const App = struct { api: Api, context: abi.RocBox };
+const Generation = opaque {};
+extern fn rf_generation_acquire() ?*Generation;
+extern fn rf_generation_ref(*Generation) void;
+extern fn rf_generation_unref(*Generation) void;
+extern fn rf_generation_state(*Generation) *App;
+extern fn rf_generation_start() c_int;
+extern fn rf_generation_stop() void;
+threadlocal var active: ?*Generation = null;
+
+export fn rf_create_app(symbols: ?[*]*anyopaque) callconv(.c) ?*App {
+    const api: Api = if (symbols) |v| .{
+        .init = @ptrCast(@alignCast(v[0])),
+        .respond = @ptrCast(@alignCast(v[1])),
+        .shutdown = @ptrCast(@alignCast(v[2])),
+        .advance = @ptrCast(@alignCast(v[3])),
+        .drop = @ptrCast(@alignCast(v[4])),
+    } else .{};
+    const state = std.heap.c_allocator.create(App) catch return null;
+    const init = api.init();
+    if (init.tag == .Err) {
+        const message = init.payload_err();
+        defer message.decref(&host);
+        std.debug.print("init failed: {s}\n", .{message.asSlice()});
+        std.heap.c_allocator.destroy(state);
+        return null;
+    }
+    state.* = .{ .api = api, .context = init.payload_ok() };
+    return state;
+}
+export fn rf_destroy_app(app: *App) callconv(.c) void {
+    app.api.shutdown(app.context);
+    std.heap.c_allocator.destroy(app);
+}
 
 extern fn rf_serve(*const Config, *const fn (*const Request, *Response) callconv(.c) void) c_int;
 extern fn rf_response_free(*Response) void;
@@ -149,6 +191,7 @@ fn copyResponse(app: AppResponse) !Response {
 
 const EventStream = struct {
     source: abi.RocErasedCallable,
+    owner: *Generation,
     has_source: bool = true,
     event: abi.RocListWith(u8, false) = .empty(),
     offset: usize = 0,
@@ -158,7 +201,7 @@ const EventStream = struct {
     fn advance(self: *EventStream) !void {
         self.has_source = false;
         self.generation +%= 1;
-        const step = abi.rf_roc_advance(self.source, self.generation);
+        const step = rf_generation_state(self.owner).api.advance(self.source, self.generation);
         switch (step.tag) {
             .EndToHost => {},
             .ErrorToHost => {
@@ -216,17 +259,19 @@ const EventStream = struct {
 
     fn close(raw: *anyopaque) callconv(.c) void {
         const self: *EventStream = @ptrCast(@alignCast(raw));
-        if (self.has_source) abi.rf_roc_drop_source(self.source);
+        if (self.has_source) rf_generation_state(self.owner).api.drop(self.source);
         self.event.decref(&host);
+        rf_generation_unref(self.owner);
         std.heap.c_allocator.destroy(self);
     }
 
     fn create(source: abi.RocErasedCallable) !*Producer {
         const self = std.heap.c_allocator.create(EventStream) catch |err| {
-            abi.rf_roc_drop_source(source);
+            rf_generation_state(active.?).api.drop(source);
             return err;
         };
-        self.* = .{ .source = source };
+        rf_generation_ref(active.?);
+        self.* = .{ .source = source, .owner = active.? };
         errdefer close(self);
         try self.advance();
         const prod: *Producer = @ptrCast(@alignCast(malloc(@sizeOf(Producer)) orelse return error.OutOfMemory));
@@ -241,7 +286,7 @@ threadlocal var response_plan: Plan = .buffer;
 fn discardPlan() void {
     switch (response_plan) {
         .buffer => {},
-        .events => |source| abi.rf_roc_drop_source(source),
+        .events => |source| rf_generation_state(active.?).api.drop(source),
         .file => |path| path.decref(&host),
     }
     response_plan = .buffer;
@@ -268,9 +313,19 @@ fn dispatch(req: *const Request, res: *Response) callconv(.c) void {
     }
     defer rf_prepare_response(req, res);
     if (rf_public_request(req, res) != 0) return;
+    const gen = rf_generation_acquire() orelse {
+        res.* = .{ .status = 503 };
+        return;
+    };
+    active = gen;
+    defer {
+        active = null;
+        rf_generation_unref(gen);
+    }
     defer discardPlan();
-    abi.increfBox(context, 1);
-    const reply = abi.rf_roc_respond(toApp(req), context);
+    const app = rf_generation_state(gen);
+    abi.increfBox(app.context, 1);
+    const reply = app.api.respond(toApp(req), app.context);
     defer reply.decref(&host);
     res.* = copyResponse(reply) catch {
         res.* = .{};
@@ -295,8 +350,32 @@ fn number(comptime T: type, key: [*:0]const u8, default: T) !T {
     return std.fmt.parseInt(T, std.mem.span(raw), 10);
 }
 
+extern fn rf_cert_start([*:0]const u8, [*:0]const u8, c_int) c_int;
+extern fn rf_cert_stop() void;
+extern fn rf_cert_attach(*anyopaque) callconv(.c) void;
+fn acmeOptions() !?acme.Options {
+    const directory = getenv("ROC_WEB_ACME_DIRECTORY") orelse return null;
+    const dns = getenv("ROC_WEB_ACME_DOMAIN") orelse return error.MissingAcmeName;
+    const state = getenv("ROC_WEB_ACME_STATE") orelse return error.MissingAcmeDirectory;
+    if (!std.mem.startsWith(u8, std.mem.span(directory), "https://")) return error.AcmeRequiresHttps;
+    return .{ .directory_url = std.mem.span(directory), .identifier = .{ .dns = std.mem.span(dns) }, .state_dir = std.mem.span(state), .http_port = try number(u16, "ROC_WEB_ACME_HTTP_PORT", 80), .ca_bundle_path = if (getenv("ROC_WEB_ACME_CA")) |v| std.mem.span(v) else null };
+}
+fn refresh() !void {
+    const options = (try acmeOptions()) orelse return;
+    var io: std.Io.Threaded = .init(std.heap.smp_allocator, .{});
+    defer io.deinit();
+    try acme.ensure(std.heap.smp_allocator, io.io(), options);
+}
+export fn rf_acme_refresh() callconv(.c) c_int {
+    refresh() catch |err| {
+        std.debug.print("certificate renewal: {t}\n", .{err});
+        return 1;
+    };
+    return 0;
+}
+
 fn run() !c_int {
-    const cfg: Config = .{
+    var cfg: Config = .{
         .observe = rf_observe,
         .address = getenv("ROC_WEB_ADDRESS") orelse "127.0.0.1",
         .port = try number(u16, "ROC_WEB_PORT", 8080),
@@ -307,16 +386,27 @@ fn run() !c_int {
         .max_jobs = try number(c_uint, "ROC_WEB_JOBS", 64),
     };
     if ((cfg.certificate == null) != (cfg.private_key == null) or cfg.max_connections == 0 or cfg.max_jobs == 0) return error.InvalidConfiguration;
-    host = abi.makeRocHost(&env);
-    const init = abi.rf_roc_init();
-    if (init.tag == .Err) {
-        const message = init.payload_err();
-        defer message.decref(&host);
-        std.debug.print("init failed: {s}\n", .{message.asSlice()});
-        return 1;
+    var cert_path: ?[:0]u8 = null;
+    var key_path: ?[:0]u8 = null;
+    defer if (cert_path) |p| std.heap.c_allocator.free(p);
+    defer if (key_path) |p| std.heap.c_allocator.free(p);
+    const options = try acmeOptions();
+    if (options) |opt| {
+        if (cfg.certificate != null) return error.ConflictingTlsConfiguration;
+        try refresh();
+        cert_path = try std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}/cert.pem", .{opt.state_dir}, 0);
+        key_path = try std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}/key.pem", .{opt.state_dir}, 0);
+        cfg.certificate = cert_path.?.ptr;
+        cfg.private_key = key_path.?.ptr;
     }
-    context = init.payload_ok();
-    defer abi.rf_roc_shutdown(context);
+    if (cfg.certificate) |cert| {
+        if (rf_cert_start(cert, cfg.private_key.?, @intFromBool(options != null)) != 0) return error.InvalidTlsKeyPair;
+        cfg.configure_tls = &rf_cert_attach;
+    }
+    defer if (cfg.certificate != null) rf_cert_stop();
+    host = abi.makeRocHost(&env);
+    if (rf_generation_start() != 0) return 1;
+    defer rf_generation_stop();
     return rf_serve(&cfg, dispatch);
 }
 
@@ -325,4 +415,49 @@ export fn main() callconv(.c) c_int {
         std.debug.print("server startup failed: {s}\n", .{@errorName(err)});
         return 1;
     };
+}
+
+extern fn RAND_bytes([*]u8, c_int) c_int;
+extern fn CRYPTO_memcmp([*]const u8, [*]const u8, usize) c_int;
+const Bytes = abi.RocListWith(u8, false);
+const hex_chars = "0123456789abcdef";
+
+export fn rf_roc_equal(a: abi.RocStr, b: abi.RocStr) callconv(.c) bool {
+    defer a.decref(&host);
+    defer b.decref(&host);
+    const x = a.asSlice();
+    const y = b.asSlice();
+    return x.len == y.len and (x.len == 0 or CRYPTO_memcmp(x.ptr, y.ptr, x.len) == 0);
+}
+export fn rf_roc_token() callconv(.c) abi.RocStr {
+    var random: [16]u8 = undefined;
+    if (RAND_bytes(&random, random.len) != 1) @panic("OS entropy unavailable");
+    var encoded: [32]u8 = undefined;
+    for (random, 0..) |b, i| {
+        encoded[2 * i] = hex_chars[b >> 4];
+        encoded[2 * i + 1] = hex_chars[b & 15];
+    }
+    return abi.RocStr.fromSlice(&encoded, &host);
+}
+export fn rf_roc_hex(data: Bytes) callconv(.c) abi.RocStr {
+    defer data.decref(&host);
+    const input = data.items();
+    const encoded = std.heap.c_allocator.alloc(u8, 2 * input.len) catch @panic("out of memory");
+    defer std.heap.c_allocator.free(encoded);
+    for (input, 0..) |b, i| {
+        encoded[2 * i] = hex_chars[b >> 4];
+        encoded[2 * i + 1] = hex_chars[b & 15];
+    }
+    return abi.RocStr.fromSlice(encoded, &host);
+}
+export fn rf_roc_unhex(text: abi.RocStr) callconv(.c) Bytes {
+    defer text.decref(&host);
+    const input = text.asSlice();
+    if (input.len % 2 != 0) return .empty();
+    const data = Bytes.allocate(input.len / 2, &host);
+    for (@constCast(data.items()), 0..) |*b, i| b.* = std.fmt.parseInt(u8, input[2 * i ..][0..2], 16) catch {
+        data.decref(&host);
+        return .empty();
+    };
+    return data;
 }

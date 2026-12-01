@@ -47,6 +47,7 @@ typedef struct {
   size_t max_body_bytes;
   unsigned max_connections, max_jobs;
   rf_observer observe;
+  void (*configure_tls)(void *ssl_ctx);
 } rf_config;
 typedef void (*rf_handler)(const rf_request *, rf_response *);
 int rf_serve(const rf_config *, rf_handler);

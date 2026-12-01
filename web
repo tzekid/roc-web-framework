@@ -34,7 +34,7 @@ def build(args):
     if output == app:
         raise SystemExit("Output would overwrite the Roc application")
     output.parent.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(os.fsencode(str(app)) + bytes([args.system_libs])).hexdigest()[:16]
+    key = hashlib.sha256(os.fsencode(str(app)) + bytes([args.system_libs, args.action == "dev"])).hexdigest()[:16]
     tmp = ROOT / ".build" / "apps" / f"{target}-{key}"
     tmp.mkdir(parents=True, exist_ok=True)
     with locked(tmp / "build.lock"):
@@ -43,7 +43,7 @@ def build(args):
         if not args.system_libs:
             run([sys.executable, ROOT / "tools/vendor.py"])
         run(["cmake", "-S", ROOT, "-B", tmp, "-DCMAKE_BUILD_TYPE=Release",
-             f"-DRF_APP_ARCHIVE={app_lib}", f"-DRF_SYSTEM_LIBS={'ON' if args.system_libs else 'OFF'}"])
+             f"-DRF_APP_ARCHIVE={app_lib}", f"-DRF_DEV_HOST={'ON' if args.action=='dev' else 'OFF'}", f"-DRF_SYSTEM_LIBS={'ON' if args.system_libs else 'OFF'}"])
         run(["cmake", "--build", tmp, "--config", "Release", "--target", "roc-web-app", "--parallel", min(8, os.cpu_count() or 1)])
         filename = "roc-web-app.exe" if os.name == "nt" else "roc-web-app"
         product = tmp / filename
@@ -63,7 +63,7 @@ def build(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="action", required=True)
-    for command in ["build", "run"]:
+    for command in ["build", "run", "dev"]:
         sub = subs.add_parser(command)
         sub.add_argument("app", nargs="?", default="main.roc")
         sub.add_argument("-o", "--output")
@@ -81,6 +81,9 @@ def main():
         print(app)
         return
     exe = build(opts)
+    if opts.action == "dev":
+        from tools.hot import serve
+        sys.exit(serve(ROOT,Path(opts.app).resolve(),exe,compiler_target(),lambda: None,exe.with_suffix(".lib")))
     if opts.action == "run":
         os.execv(exe, [str(exe)])
 
