@@ -1,0 +1,44 @@
+name: Loopback capacity
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  app:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.13'}
+      - run: python tools/toolchain.py "${{ runner.temp }}/roc-web-tools"
+      - run: python web build bench/idle/main.roc -o .build/idle
+      - uses: actions/upload-artifact@v4
+        with: {name: idle-binary, path: .build/idle}
+  measure:
+    needs: app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        size: [10000, 100000, 1000000]
+        kind: [keepalive, sse]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: idle-binary, path: .build}
+      - name: Measure a local child server within the runner memory budget
+        env:
+          SIZE: ${{ matrix.size }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          chmod +x .build/idle
+          if [ "$KIND" = sse ]; then opts="--keepalive 0 --sse $SIZE --sse-mode h2 --sse-path /events"; else opts="--keepalive $SIZE --sse 0"; fi
+          set -o pipefail
+          python3 tests/capacity.py .build/idle $opts --max-jobs 256 --hold-seconds 2 --json-out .build/receipt.json 2>&1 | tee .build/measurement.log
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.kind }}-${{ matrix.size }}
+          path: |
+            .build/receipt.json
+            .build/measurement.log
