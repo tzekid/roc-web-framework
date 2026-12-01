@@ -1,9 +1,6 @@
 name: Paired FULL durability workloads
 on:
   workflow_dispatch:
-  push:
-    branches: [perf/durable-tail-study]
-    paths-ignore: ["docs/**", "bench/results/**", "README.md"]
 permissions:
   contents: read
 

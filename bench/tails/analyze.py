@@ -53,7 +53,8 @@ def disk(trace, r):
         for a in worst:
             # Window from client HTTP start through body receipt. Avoid counting a late launch as a server wait.
             finish = start + int(1e6 * (a["offset_ms"] + a["total_ms"]))
-            begin = finish - int(1e6 * a["http_rtt_ms"])
+            finish = a.get("end_unix_ns", finish)
+            begin = a.get("start_unix_ns", finish - int(1e6 * a["http_rtt_ms"]))
             shared = [
                 max(
                     0,
@@ -161,9 +162,6 @@ def summarize(folder):
                     line.rsplit(" ", 1)[0]: float(line.rsplit(" ", 1)[1])
                     for line in metric_rows
                 }
-                counters.update(
-                    diag["runtime_correlation"].get("extra_storage_metrics", {})
-                )
             else:
                 counters = r["server"]["transport_metrics"]
             row["storage_counters"] = {
