@@ -1,0 +1,13 @@
+{{%
+Ctx : { gen : Str, token : Str, state_note : Str }
+%}}
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Generation {{ gen }}</title></head>
+<body>
+  <main data-gen="{{ gen }}" data-token="{{ token }}">
+    <h1>Generation {{ gen }}</h1>
+    <p id="note">{{ state_note }}</p>
+  </main>
+</body>
+</html>

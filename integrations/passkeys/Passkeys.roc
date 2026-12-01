@@ -1,16 +1,14 @@
-## Optional WebAuthn / passkey authentication package backed by uzyn/passcay.
+## Optional single-process WebAuthn / passkey authentication package backed by uzyn/passcay.
 ##
-## Kept outside the base host unless an application opts in via its `app` header:
-##   app [Context, program] {
-##       pf: platform ".../platform/main.roc",
-##       passkeys: ".../integrations/passkeys/main.roc",
-##   }
-##
-## Supports two verifier transports against the same Zig/passcay verification core:
-##   - `NativeEffect`: in-process host dispatch (`-DRF_ENABLE_PASSKEYS=ON` linking `libpasskeys.a`), or
-##   - `HelperBinary(path)`: bounded argv invocation of the compiled `passkeys-verify` Zig binary.
-##
-## Include `Passkeys.schema` alongside `Session.schema` in `Schema.apply!` during `init!`.
+## Kept outside the base host unless an application opts in:
+##   1. Import this package in the application header:
+##        app [Context, program] {
+##            pf: platform ".../platform/main.roc",
+##            passkeys: ".../integrations/passkeys/main.roc",
+##        }
+##   2. Include `Passkeys.schema` alongside `Session.schema` in `Schema.apply!` during `init!`.
+##   3. Build the application with `./web build --passkeys` (`-DRF_ENABLE_PASSKEYS=ON`),
+##      which links `rf_passkeys_effect` in-process via `integrations/passkeys/passkeys.cmake`.
 Passkeys := [].{
 
 	## STRICT SQLite schema for single-use WebAuthn challenges and persisted passkey credentials.
@@ -31,9 +29,6 @@ Passkeys := [].{
 		create_session! : Str, I64 => Try(SessionCreated, SessionError),
 	}
 
-	## Selects how `Passkeys` invokes the native `uzyn/passcay` verifier.
-	Verifier : [NativeEffect, HelperBinary(Str)]
-
 	## Per-relying-party passkey configuration.
 	Config : {
 		rp_id : Str,
@@ -43,7 +38,6 @@ Passkeys := [].{
 		session_ttl_seconds : I64,
 		require_user_verification : Bool,
 		strict_synced_sign_count : Bool,
-		verifier : Verifier,
 	}
 
 	RegistrationOptions : {
@@ -144,7 +138,7 @@ Passkeys := [].{
 		SessionFailed => "session_failed"
 	}
 
-	## Validate RP ID, allowed origins, challenge TTL, session TTL, and verifier settings.
+	## Validate RP ID, allowed origins, challenge TTL, and session TTL.
 	validate_config : Config -> Try({}, Error)
 	validate_config = |config| {
 		if config.rp_id.is_empty() {
@@ -170,14 +164,7 @@ Passkeys := [].{
 		if config.session_ttl_seconds <= 0 or config.session_ttl_seconds > 2592000 {
 			return Err(InvalidConfig("session_ttl_seconds must be in 1..2592000"))
 		}
-		match config.verifier {
-			NativeEffect => Ok({})
-			HelperBinary(path) => if path.is_empty() {
-				Err(InvalidConfig("helper binary path must not be empty"))
-			} else {
-				Ok({})
-			}
-		}
+		Ok({})
 	}
 
 	## Encode raw bytes to unpadded RFC 4648 base64url.
@@ -250,7 +237,7 @@ Passkeys := [].{
 			return Err(InvalidInput("actor must be 1..256 UTF-8 bytes"))
 		}
 		effective_display = if display_name.is_empty() { actor } else { display_name }
-		challenge = generate_challenge!(bridge, config.verifier)?
+		challenge = generate_challenge!(bridge)?
 		_ = prune_challenges!(bridge)
 
 		insert_reply = (bridge.perform!)(
@@ -288,8 +275,8 @@ Passkeys := [].{
 		})
 	}
 
-	## Verify a WebAuthn registration response, atomically consume its single-use challenge,
-	## and persist the verified COSE public key and backup/counter metadata.
+	## Verify a WebAuthn registration response in-process, atomically consume its single-use
+	## challenge, and persist the verified COSE public key and backup/counter metadata.
 	complete_registration! : Bridge, Config, RegistrationSubmission => Try(RegisteredCredential, Error)
 	complete_registration! = |bridge, config, submission| {
 		validate_config(config)?
@@ -307,7 +294,7 @@ Passkeys := [].{
 			rp_id: config.rp_id,
 			require_user_verification: config.require_user_verification,
 		})
-		raw_ok = invoke_verifier!(bridge, config.verifier, "passkeys.verify_registration", req_json)?
+		raw_ok = invoke_verifier!(bridge, "passkeys.verify_registration", req_json)?
 		decoded : Try({ ok : VerifyRegOk }, _)
 		decoded = Json.parse(raw_ok)
 		verified = (decoded ? |_| VerificationFailed("malformed registration verifier reply")).ok
@@ -359,7 +346,7 @@ Passkeys := [].{
 		if actor.count_utf8_bytes() > 256 {
 			return Err(InvalidInput("actor must be <= 256 UTF-8 bytes"))
 		}
-		challenge = generate_challenge!(bridge, config.verifier)?
+		challenge = generate_challenge!(bridge)?
 		_ = prune_challenges!(bridge)
 
 		insert_reply = (bridge.perform!)(
@@ -393,8 +380,8 @@ Passkeys := [].{
 		})
 	}
 
-	## Verify a WebAuthn assertion response, atomically consume its single-use challenge,
-	## update persisted counter/backup metadata, and issue a new `Session` cookie.
+	## Verify a WebAuthn assertion response in-process, atomically consume its single-use
+	## challenge, update persisted counter/backup metadata, and issue a new `Session` cookie.
 	complete_assertion! : Bridge, Config, AssertionSubmission => Try(AssertionVerified, Error)
 	complete_assertion! = |bridge, config, submission| {
 		validate_config(config)?
@@ -428,7 +415,7 @@ Passkeys := [].{
 			require_user_verification: config.require_user_verification,
 			strict_synced_sign_count: config.strict_synced_sign_count,
 		})
-		raw_ok = invoke_verifier!(bridge, config.verifier, "passkeys.verify_assertion", req_json)?
+		raw_ok = invoke_verifier!(bridge, "passkeys.verify_assertion", req_json)?
 		decoded : Try({ ok : VerifyAssertOk }, _)
 		decoded = Json.parse(raw_ok)
 		verified = (decoded ? |_| VerificationFailed("malformed assertion verifier reply")).ok
@@ -565,12 +552,6 @@ CredListRow : {
 	sign_count_regressions : I64,
 }
 
-CmdRunOk : {
-	exit_code : I64,
-	stdout : Str,
-	stderr : Str,
-}
-
 byte_at : List(U8), U64 -> U8
 byte_at = |bytes, idx| match bytes.get(idx) {
 	Ok(b) => b
@@ -635,54 +616,19 @@ classify_verifier_error = |raw| {
 	}
 }
 
-invoke_verifier! : Passkeys.Bridge, Passkeys.Verifier, Str, Str => Try(Str, Passkeys.Error)
-invoke_verifier! = |bridge, verifier, operation, payload| match verifier {
-	NativeEffect => {
-		raw = (bridge.perform!)(operation, payload)
-		if raw.starts_with("{\"ok\":") {
-			Ok(raw)
-		} else {
-			Err(classify_verifier_error(raw))
-		}
-	}
-	HelperBinary(bin_path) => {
-		if bin_path.is_empty() {
-			return Err(InvalidConfig("helper binary path must not be empty"))
-		}
-		cmd_payload = Json.to_str({
-			program: bin_path,
-			args: [operation],
-			inherit_env: Bool.False,
-			search_path: Bool.False,
-			stdin: payload,
-			timeout_ms: 5000.U64,
-			max_stdout_bytes: 131072.U64,
-			max_stderr_bytes: 16384.U64,
-			truncate_output: Bool.False,
-			encoding: "utf8",
-		})
-		cmd_raw = (bridge.perform!)("cmd.run", cmd_payload)
-		if !cmd_raw.starts_with("{\"ok\":") {
-			return Err(VerifierUnavailable(cmd_raw))
-		}
-		decoded : Try({ ok : CmdRunOk }, _)
-		decoded = Json.parse(cmd_raw)
-		res = (decoded ? |_| VerifierUnavailable("malformed cmd.run envelope")).ok
-		if res.exit_code != 0 {
-			return Err(VerifierUnavailable("passkeys helper exited with ${res.exit_code.to_str()}: ${res.stderr}"))
-		}
-		out = res.stdout.trim()
-		if out.starts_with("{\"ok\":") {
-			Ok(out)
-		} else {
-			Err(classify_verifier_error(out))
-		}
+invoke_verifier! : Passkeys.Bridge, Str, Str => Try(Str, Passkeys.Error)
+invoke_verifier! = |bridge, operation, payload| {
+	raw = (bridge.perform!)(operation, payload)
+	if raw.starts_with("{\"ok\":") {
+		Ok(raw)
+	} else {
+		Err(classify_verifier_error(raw))
 	}
 }
 
-generate_challenge! : Passkeys.Bridge, Passkeys.Verifier => Try(Str, Passkeys.Error)
-generate_challenge! = |bridge, verifier| {
-	raw = invoke_verifier!(bridge, verifier, "passkeys.generate_challenge", "{}")?
+generate_challenge! : Passkeys.Bridge => Try(Str, Passkeys.Error)
+generate_challenge! = |bridge| {
+	raw = invoke_verifier!(bridge, "passkeys.generate_challenge", "{}")?
 	decoded : Try({ ok : { challenge : Str } }, _)
 	decoded = Json.parse(raw)
 	data = decoded ? |_| VerifierUnavailable("malformed challenge response")
@@ -772,7 +718,6 @@ expect match Passkeys.validate_config({
 	session_ttl_seconds: 3600,
 	require_user_verification: Bool.True,
 	strict_synced_sign_count: Bool.False,
-	verifier: NativeEffect,
 }) {
 	Ok({}) => Bool.True
 	Err(_) => Bool.False
@@ -786,7 +731,6 @@ expect match Passkeys.validate_config({
 	session_ttl_seconds: 3600,
 	require_user_verification: Bool.True,
 	strict_synced_sign_count: Bool.False,
-	verifier: NativeEffect,
 }) {
 	Err(InvalidConfig(_)) => Bool.True
 	_ => Bool.False
@@ -800,7 +744,6 @@ expect match Passkeys.validate_config({
 	session_ttl_seconds: 3600,
 	require_user_verification: Bool.True,
 	strict_synced_sign_count: Bool.False,
-	verifier: NativeEffect,
 }) {
 	Err(InvalidConfig(_)) => Bool.True
 	_ => Bool.False
@@ -814,13 +757,12 @@ expect match Passkeys.validate_config({
 	session_ttl_seconds: 3600,
 	require_user_verification: Bool.True,
 	strict_synced_sign_count: Bool.False,
-	verifier: NativeEffect,
 }) {
 	Err(InvalidConfig(_)) => Bool.True
 	_ => Bool.False
 }
 
-expect match classify_verifier_error("{\"error\":\"unsupported_operation: unknown effect\"}") {
+expect match classify_verifier_error("{\"error\":\"unsupported_operation: build this application with --passkeys\"}") {
 	VerifierUnavailable(_) => Bool.True
 	_ => Bool.False
 }

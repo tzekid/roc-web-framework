@@ -1,0 +1,294 @@
+{
+  "run": "https://github.com/tzekid/roc-web-framework/actions/runs/46560160283",
+  "revision": "da26046",
+  "measurements": {
+    "analytics-stretch": {
+      "coalescing": {
+        "average_revisions_per_frame": 3.028,
+        "coalesced_frame_ratio": 0.993,
+        "coalesced_frames": 590210,
+        "description": "Stream-side coalescing when a woken SSE stream pulls multiple newly committed _rf_events rows in one db.events query and emits a single SSE update frame carrying all covered revision IDs.",
+        "max_revisions_per_frame": 6,
+        "uncoalesced_frames": 4189
+      },
+      "config": {
+        "batch_size": 250,
+        "drain_seconds": 15,
+        "offered_batch_rate": 40,
+        "offered_interactive_rps": 20,
+        "offered_logical_rate": 10000,
+        "seconds": 15,
+        "server_db_max_readers": 16,
+        "server_max_connections": 276,
+        "server_max_jobs": 64,
+        "server_max_streams": 2256,
+        "sse_mode": "h2",
+        "sse_tcp_connections": 20,
+        "streams": 2000,
+        "streams_per_conn": 100
+      },
+      "durable_events": {
+        "baseline_revision": 4,
+        "description": "Durable _rf_events rows committed atomically with ingest batches (1 durable rollup event per batch) and interactive commands (1 durable event per command).",
+        "durable_events_per_sec": 60,
+        "final_committed_revision": 904,
+        "logical_events_per_batch_event": 250,
+        "total_committed": 900
+      },
+      "errors_and_gaps": {
+        "ingest_errors": 0,
+        "interactive_errors": 0,
+        "sqlite_durability_verified": true,
+        "sse_connect_errors": 0,
+        "sse_duplicate_or_out_of_order": 0,
+        "sse_gap_events": 0,
+        "sse_incomplete_streams": 0,
+        "sse_parse_errors": 0,
+        "sse_reset_events": 0,
+        "sse_stream_errors": 0,
+        "sse_unexplained_revision_gaps": 0,
+        "unmatched_sse_revisions": 0
+      },
+      "fanout": {
+        "caught_up_streams": 2000,
+        "connected_streams": 2000,
+        "description": "Wire-level SSE fan-out across concurrent durable streams versus durable-event and logical-event fan-out represented by those frames.",
+        "durable_event_deliveries_per_sec": 119678.218,
+        "durable_event_deliveries_total": 1800000,
+        "incomplete_streams": 0,
+        "logical_event_fanout_per_sec": 19946369.59,
+        "logical_event_fanout_total": 300000000,
+        "sse_frames_delivered_total": 594399,
+        "sse_frames_per_sec": 39520.34,
+        "sse_mode": "h2",
+        "sse_tcp_connections": 20,
+        "sse_wire_bytes_total": 240400984,
+        "sse_wire_mb_per_sec": 15.243,
+        "survived_streams": 2000,
+        "target_streams": 2000
+      },
+      "host": {
+        "arch": "amd64",
+        "generator_cpu_pinned": false,
+        "generator_cpus_allowed_list": "0-3",
+        "os": "linux",
+        "runtime_cpus": 4,
+        "server_cpu_pin": {
+          "requested": "none",
+          "applied": false,
+          "cpu": null,
+          "cpus_allowed_list": "0-3",
+          "method": "unpinned"
+        }
+      },
+      "interactive_commands": {
+        "achieved_rps": 20,
+        "command_latency_ms": {
+          "count": 300,
+          "max_ms": 10.89,
+          "p50_ms": 2.484,
+          "p95_ms": 4.794,
+          "p999_ms": 10.33,
+          "p99_ms": 9.09
+        },
+        "committed_total": 300,
+        "description": "Interactive console mutations committed via higher-priority Db.command! urgent writer lane alongside Db.ingest!.",
+        "errors": 0,
+        "expected_sqlite_commands": 302,
+        "http_ok": 300,
+        "offered_rps": 20,
+        "offered_total": 300,
+        "status_counts": {
+          "200": 300
+        },
+        "verified_sqlite_commands": 302
+      },
+      "logical_throughput": {
+        "achieved_ingest_batches_per_sec": 40,
+        "achieved_logical_events_per_sec": 9999.985,
+        "batch_size": 250,
+        "description": "Logical analytics events durably inserted as individual SQLite rows via bounded batch Db.ingest! transactions.",
+        "expected_sqlite_event_rows": 150020,
+        "ingest_batch_latency_ms": {
+          "count": 600,
+          "max_ms": 25.416,
+          "p50_ms": 3.844,
+          "p95_ms": 6.584,
+          "p999_ms": 12.168,
+          "p99_ms": 10.161
+        },
+        "ingest_batches_committed": 600,
+        "ingest_batches_offered": 600,
+        "ingest_errors": 0,
+        "ingest_http_ok": 600,
+        "ingest_status_counts": {
+          "200": 600
+        },
+        "logical_events_committed": 150000,
+        "offered_ingest_batches_per_sec": 40,
+        "offered_logical_events_per_sec": 10000,
+        "sqlite_durability_verified": true,
+        "verified_sqlite_batches": 602,
+        "verified_sqlite_event_rows": 150020
+      },
+      "loopback_only": "127.0.0.1",
+      "profile": "analytics stretch workload: bounded batch Db.ingest! + interactive Db.command! + durable SSE console fan-out",
+      "receipt_latency": {
+        "commit_to_client_all_ms": {
+          "count": 1800000,
+          "max_ms": 70.53,
+          "p50_ms": 25.601,
+          "p95_ms": 47.964,
+          "p999_ms": 65.31,
+          "p99_ms": 55.082
+        },
+        "commit_to_client_ingest_ms": {
+          "count": 1200000,
+          "max_ms": 70.53,
+          "p50_ms": 25.5,
+          "p95_ms": 47.939,
+          "p999_ms": 65.174,
+          "p99_ms": 54.978
+        },
+        "commit_to_client_interactive_ms": {
+          "count": 600000,
+          "max_ms": 70.133,
+          "p50_ms": 25.81,
+          "p95_ms": 48.011,
+          "p999_ms": 65.476,
+          "p99_ms": 55.393
+        },
+        "description": "commit_to_client_* measures exact post-commit unix_nanos to client SSE frame receipt for EVERY (stream, revision) delivery even when coalesced; durable_created_to_client_* measures directly from _rf_events.created_at embedded in each SSE frame (oldest and newest event in frame).",
+        "durable_created_to_client_newest_ms": {
+          "count": 594399,
+          "max_ms": 50.147,
+          "p50_ms": 13.193,
+          "p95_ms": 24.454,
+          "p999_ms": 44.725,
+          "p99_ms": 26.945
+        },
+        "durable_created_to_client_oldest_ms": {
+          "count": 594399,
+          "max_ms": 72.164,
+          "p50_ms": 40.134,
+          "p95_ms": 52.548,
+          "p999_ms": 68.711,
+          "p99_ms": 62.235
+        }
+      },
+      "server": "bench/analytics/main.roc",
+      "sqlite_synchronous": "FULL",
+      "sqlite_synchronous_configurable": true,
+      "timing": {
+        "drain_elapsed_seconds": 0.04,
+        "sse_ramp_seconds": 0.084,
+        "total_stream_seconds": 15.04,
+        "write_elapsed_seconds": 15
+      },
+      "unrealized_targets": []
+    },
+    "approvals-1vcpu-NORMAL": {
+      "achieved_rps": 500.0410502949768,
+      "all": {
+        "p50_ms": 0.80499,
+        "p95_ms": 1.293655,
+        "p999_ms": 2.703348,
+        "p99_ms": 1.526749
+      },
+      "arch": "amd64",
+      "elapsed_seconds": 19.998358123,
+      "errors": 0,
+      "generator_cpu_pinned": false,
+      "generator_cpus_allowed_list": "0-3",
+      "loopback_only": "127.0.0.1",
+      "offered_rps": 500,
+      "os": "linux",
+      "profile": "approval queue, 90% HTML reads and 10% authenticated multipart writes, NORMAL SQLite durability, 100 warm rows",
+      "read_count": 9000,
+      "read_errors": 0,
+      "reads": {
+        "p50_ms": 0.790652,
+        "p95_ms": 1.277561,
+        "p999_ms": 1.641443,
+        "p99_ms": 1.525215
+      },
+      "requests": 10000,
+      "runtime_cpus": 4,
+      "seconds": 20,
+      "server": "examples/approvals/main.roc",
+      "server_cpu_pin": {
+        "requested": "auto",
+        "applied": true,
+        "cpu": 0,
+        "cpus_allowed_list": "0",
+        "method": "taskset"
+      },
+      "sqlite_synchronous": "NORMAL",
+      "sqlite_synchronous_configurable": true,
+      "status_counts": {
+        "200": 9000,
+        "303": 1000
+      },
+      "write_count": 1000,
+      "write_errors": 0,
+      "writes": {
+        "p50_ms": 0.879441,
+        "p95_ms": 1.370705,
+        "p999_ms": 4.2869,
+        "p99_ms": 2.488447
+      }
+    },
+    "approvals-1vcpu-FULL": {
+      "achieved_rps": 484.62693389302285,
+      "all": {
+        "p50_ms": 0.776136,
+        "p95_ms": 1.502884,
+        "p999_ms": 581.906056,
+        "p99_ms": 283.988231
+      },
+      "arch": "amd64",
+      "elapsed_seconds": 19.998888469,
+      "errors": 308,
+      "generator_cpu_pinned": false,
+      "generator_cpus_allowed_list": "0-3",
+      "loopback_only": "127.0.0.1",
+      "offered_rps": 500,
+      "os": "linux",
+      "profile": "approval queue, 90% HTML reads and 10% authenticated multipart writes, FULL SQLite durability, 100 warm rows",
+      "read_count": 9000,
+      "read_errors": 277,
+      "reads": {
+        "p50_ms": 0.742319,
+        "p95_ms": 1.246504,
+        "p999_ms": 550.222948,
+        "p99_ms": 281.977755
+      },
+      "requests": 10000,
+      "runtime_cpus": 4,
+      "seconds": 20,
+      "server": "examples/approvals/main.roc",
+      "server_cpu_pin": {
+        "requested": "auto",
+        "applied": true,
+        "cpu": 0,
+        "cpus_allowed_list": "0",
+        "method": "taskset"
+      },
+      "sqlite_synchronous": "FULL",
+      "sqlite_synchronous_configurable": true,
+      "status_counts": {
+        "200": 8723,
+        "303": 969,
+        "503": 308
+      },
+      "write_count": 1000,
+      "write_errors": 31,
+      "writes": {
+        "p50_ms": 1.150387,
+        "p95_ms": 3.396239,
+        "p999_ms": 645.076651,
+        "p99_ms": 356.476695
+      }
+    }
+  }
+}

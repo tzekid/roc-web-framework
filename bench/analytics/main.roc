@@ -3,13 +3,14 @@ app [Context, program] { pf: platform "../../platform/main.roc" }
 import pf.Web
 import pf.Db
 import pf.Effects
-import pf.Sse
 import pf.Host
+import pf.Security
 import generated/Database
+import pf.Feed
 
-Context : { max_batch : U64 }
+Context : { max_batch : U64, viewer_auth : Str }
 
-Cursor : { epoch : Str, revision : I64 }
+Cursor : Feed.Cursor
 
 LogicalEvent : {
 	seq : I64,
@@ -30,9 +31,21 @@ CommandPayload : {
 	value : I64,
 }
 
+TokenPayload : {
+	token : Str,
+	active : I64,
+}
+
+PrunePayload : {
+	before_revision : I64,
+}
+
+BackupPathPayload : {
+	path : Str,
+}
+
 DurablePayload : {
 	kind : Str,
-	batch_id : Str,
 	count : I64,
 	value_sum : I64,
 	accepted_ns : I64,
@@ -40,7 +53,6 @@ DurablePayload : {
 
 WireEvent : {
 	revision : I64,
-	type : Str,
 	created_at : Str,
 	payload : DurablePayload,
 }
@@ -70,19 +82,37 @@ SummaryQuery : {
 	},
 }
 
-StreamState : {
-	cursor : Cursor,
-	ready_sent : Bool,
-	replay_on_connect : Bool,
-	limit : I64,
+TokenActiveQuery : {
+	ok : {
+		rows : List({ active : I64 }),
+	},
+}
+
+EnvToken : {
+	ok : {
+		found : Bool,
+		value : Str,
+	},
 }
 
 program = { init!, respond!, shutdown! }
 
+opt_env! : Str => Str
+opt_env! = |name| {
+	raw = Host.perform!("env.get", Json.to_str({ name: name }))
+	decoded : Try(EnvToken, _)
+	decoded = Json.parse(raw)
+	match decoded {
+		Ok(v) if v.ok.found => v.ok.value
+		_ => ""
+	}
+}
+
 init! : () => Try(Context, [InitFailed(Str)])
 init! = || {
 	Database.open!()?
-	Ok({ max_batch: 1000.U64 })
+	viewer_auth = opt_env!("ANALYTICS_VIEWER_AUTH")
+	Ok({ max_batch: 1000.U64, viewer_auth })
 }
 
 shutdown! : Context => {}
@@ -97,9 +127,14 @@ respond! = |req, ctx| {
 	response = match (req.method, path) {
 		("GET", "/") => console_page!()?
 		("GET", "/summary") => summary!()?
+		("GET", "/feed-stats") => Ok(Web.json(200, Feed.stats!()))?
 		("POST", "/ingest") => ingest!(req, ctx)?
 		("POST", "/commands") => command!(req)?
-		("GET", "/events") => events_stream!(req)?
+		("POST", "/tokens") => set_token!(req)?
+		("POST", "/admin/prune") => admin_prune!(req)?
+		("POST", "/admin/backup") => admin_backup!(req)?
+		("POST", "/admin/restore") => admin_restore!(req)?
+		("GET", "/events") => events_stream!(req, ctx)?
 		_ => Web.text(404, "Not found")
 	}
 	Ok(Web.with_header(response, "cache-control", "no-store"))
@@ -337,6 +372,107 @@ command! = |req| {
 	}
 }
 
+set_token! : Web.Request => Try(Web.Response, [RequestFailed(Str)])
+set_token! = |req| {
+	body_str = match Str.from_utf8(req.body) {
+		Ok(s) => s
+		Err(_) => return Ok(Web.json(400, Json.to_str({ ok: Bool.False, error: "Invalid UTF-8 body" })))
+	}
+	parsed : Try(TokenPayload, _)
+	parsed = Json.parse(body_str)
+	item = match parsed {
+		Ok(v) => v
+		Err(_) => return Ok(Web.json(400, Json.to_str({ ok: Bool.False, error: "Expected JSON {token, active}" })))
+	}
+	if item.token.is_empty() or item.token.count_utf8_bytes() > 128 {
+		return Ok(Web.json(422, Json.to_str({ ok: Bool.False, error: "Invalid token" })))
+	}
+	cmd : Db.CommandRequest
+	cmd = {
+		statements: [
+			Db.stmt(
+				"INSERT INTO stream_tokens(token, active) VALUES(:token, :active) ON CONFLICT(token) DO UPDATE SET active = excluded.active",
+				[
+					("token", Db.Param.Text(item.token)),
+					("active", Db.Param.Int(item.active)),
+				],
+			),
+		],
+		events: [],
+		idempotency: None,
+		expected_revision: Db.NullI64.Null,
+	}
+	match Db.command!(cmd) {
+		Ok(_) => Ok(Web.json(200, Json.to_str({ ok: Bool.True })))
+		Err(e) => Ok(db_error_response(e))
+	}
+}
+
+admin_prune! : Web.Request => Try(Web.Response, [RequestFailed(Str)])
+admin_prune! = |req| {
+	body_str = Str.from_utf8(req.body) ? |_| RequestFailed("Invalid UTF-8")
+	parsed : Try(PrunePayload, _)
+	parsed = Json.parse(body_str)
+	item = match parsed {
+		Ok(v) => v
+		Err(_) => return Ok(Web.json(400, Json.to_str({ ok: Bool.False, error: "Expected {before_revision}" })))
+	}
+	match Db.prune_events!(BeforeRevision(item.before_revision)) {
+		Ok(res) => Ok(Web.json(200, Json.to_str({ ok: Bool.True, deleted: res.deleted, min_available_revision: res.min_available_revision, head_revision: res.head_revision, epoch: res.epoch })))
+		Err(e) => Ok(db_error_response(e))
+	}
+}
+
+admin_backup! : Web.Request => Try(Web.Response, [RequestFailed(Str)])
+admin_backup! = |req| {
+	body_str = Str.from_utf8(req.body) ? |_| RequestFailed("Invalid UTF-8")
+	parsed : Try(BackupPathPayload, _)
+	parsed = Json.parse(body_str)
+	item = match parsed {
+		Ok(v) => v
+		Err(_) => return Ok(Web.json(400, Json.to_str({ ok: Bool.False, error: "Expected {path}" })))
+	}
+	match Db.backup!({ path: item.path, verify: Bool.True }) {
+		Ok(res) => Ok(Web.json(200, Json.to_str({ ok: Bool.True, path: res.path, epoch: res.epoch, head_revision: res.head_revision, verified: res.verified })))
+		Err(e) => Ok(db_error_response(e))
+	}
+}
+
+admin_restore! : Web.Request => Try(Web.Response, [RequestFailed(Str)])
+admin_restore! = |req| {
+	body_str = Str.from_utf8(req.body) ? |_| RequestFailed("Invalid UTF-8")
+	parsed : Try(BackupPathPayload, _)
+	parsed = Json.parse(body_str)
+	item = match parsed {
+		Ok(v) => v
+		Err(_) => return Ok(Web.json(400, Json.to_str({ ok: Bool.False, error: "Expected {path}" })))
+	}
+	match Db.restore!({ path: item.path, verify: Bool.True, rotate_epoch: Bool.True }) {
+		Ok(res) => Ok(Web.json(200, Json.to_str({ ok: Bool.True, previous_epoch: res.previous_epoch, epoch: res.epoch, head_revision: res.head_revision, verified: res.verified })))
+		Err(e) => Ok(db_error_response(e))
+	}
+}
+
+token_is_active! : Str => Bool
+token_is_active! = |tok| {
+	raw = Host.perform!(
+		"db.query",
+		Json.to_str({
+			sql: "SELECT active FROM stream_tokens WHERE token = :tok",
+			params: { tok: tok },
+		}),
+	)
+	parsed : Try(TokenActiveQuery, _)
+	parsed = Json.parse(raw)
+	match parsed {
+		Ok(res) => match res.ok.rows.get(0) {
+			Ok(row) => row.active == 1
+			Err(_) => Bool.False
+		}
+		Err(_) => Bool.False
+	}
+}
+
 query_param : Str, Str -> Try(Str, [NotFound])
 query_param = |target, key| {
 	query = match target.split_first("?") {
@@ -358,72 +494,11 @@ parse_cursor = |raw| match raw.split_first(":") {
 	Err(NotFound) => { epoch: "", revision: 0.I64 }
 }
 
-events_stream! : Web.Request => Try(Web.Response, [RequestFailed(Str)])
-events_stream! = |req| {
-	raw_cursor = match Web.header(req, "last-event-id") {
-		Ok(v) if !v.is_empty() => v
-		_ => query_param(req.target, "after") ?? ""
-	}
-	has_cursor = !raw_cursor.is_empty()
-	from_zero = (query_param(req.target, "from") ?? "") == "0"
-	limit = match query_param(req.target, "limit") {
-		Ok(v) => {
-			n = I64.from_str(v) ?? 64.I64
-			if n < 1 {
-				1.I64
-			} else if n > 256 {
-				256.I64
-			} else {
-				n
-			}
-		}
-		Err(_) => 64.I64
-	}
-	initial : StreamState
-	initial = {
-		cursor: parse_cursor(raw_cursor),
-		ready_sent: Bool.False,
-		replay_on_connect: has_cursor or from_zero,
-		limit,
-	}
-	Ok(Web.stream(Sse.unfold!(initial, step_console!)))
-}
-
-step_console! : StreamState => Try(Sse.Step(StreamState), [FeedFailed])
-step_console! = |state| {
-	if !state.ready_sent {
-		start_cursor = if state.cursor.epoch.is_empty() {
-			info = Db.cursor!() ? |_| FeedFailed
-			if state.replay_on_connect {
-				{ epoch: info.epoch, revision: 0.I64 }
-			} else {
-				{ epoch: info.epoch, revision: info.revision }
-			}
-		} else {
-			state.cursor
-		}
-		id = Sse.event_id("${start_cursor.epoch}:${start_cursor.revision.to_str()}") ? |_| FeedFailed
-		data = Json.to_str({
-			status: "ready",
-			epoch: start_cursor.epoch,
-			revision: start_cursor.revision,
-		})
-		event = Sse.Event.named_with("ready", [data], { id, retry: Sse.retry_after(300) })
-		wake = if state.replay_on_connect {
-			Sse.Wake.Immediately
-		} else {
-			Sse.Wake.OnRevision(15000)
-		}
-		return Ok(Emit({
-			event,
-			state: { ..state, cursor: start_cursor, ready_sent: Bool.True },
-			wake,
-		}))
-	}
-
+project_analytics_batch! : I64, Cursor => Try(Feed.ProjectedBatch, [FeedFailed])
+project_analytics_batch! = |limit, cursor| {
 	raw = Host.perform!(
 		"db.events",
-		Json.to_str({ cursor: state.cursor, stream: "analytics", limit: state.limit }),
+		Json.to_str({ cursor, stream: "analytics", limit }),
 	)
 	parsed : Try(EventsReply, _)
 	parsed = Json.parse(raw)
@@ -432,7 +507,6 @@ step_console! = |state| {
 	next = body.next_cursor
 
 	if body.status == "gap" {
-		id = Sse.event_id("${next.epoch}:${next.revision.to_str()}") ? |_| FeedFailed
 		data = Json.to_str({
 			status: "gap",
 			epoch: body.epoch,
@@ -440,24 +514,42 @@ step_console! = |state| {
 			min_available_revision: body.min_available_revision,
 			next_revision: next.revision,
 		})
-		event = Sse.Event.named_with("gap", [data], { id, retry: Sse.retry_after(300) })
-		return Ok(Emit({ event, state: { ..state, cursor: next }, wake: OnRevision(15000) }))
+		return Ok({
+			status: "gap",
+			event: "gap",
+			next_cursor: next,
+			has_events: Bool.True,
+			has_more: Bool.False,
+			data,
+		})
 	}
 
 	if body.status == "reset" {
-		id = Sse.event_id("${next.epoch}:${next.revision.to_str()}") ? |_| FeedFailed
 		data = Json.to_str({
 			status: "reset",
 			epoch: body.epoch,
 			head_revision: body.head_revision,
 			next_revision: next.revision,
 		})
-		event = Sse.Event.named_with("reset", [data], { id, retry: Sse.retry_after(300) })
-		return Ok(Emit({ event, state: { ..state, cursor: next }, wake: OnRevision(15000) }))
+		return Ok({
+			status: "reset",
+			event: "reset",
+			next_cursor: next,
+			has_events: Bool.True,
+			has_more: Bool.False,
+			data,
+		})
 	}
 
 	if body.events.is_empty() {
-		return Ok(Wait({ state: { ..state, cursor: next }, wake: OnRevision(15000) }))
+		return Ok({
+			status: "ok",
+			event: "",
+			next_cursor: next,
+			has_events: Bool.False,
+			has_more: Bool.False,
+			data: "",
+		})
 	}
 
 	count_u64 = List.len(body.events)
@@ -481,7 +573,6 @@ step_console! = |state| {
 		}
 	}
 
-	id = Sse.event_id("${next.epoch}:${next.revision.to_str()}") ? |_| FeedFailed
 	data = Json.to_str({
 		status: "ok",
 		from_rev: first_ev.revision,
@@ -497,11 +588,80 @@ step_console! = |state| {
 		last_accepted_ns: last_ev.payload.accepted_ns,
 		revs: $revs,
 	})
-	event = Sse.Event.named_with("update", [data], { id, retry: Sse.retry_after(300) })
-	wake = if body.has_more {
-		Sse.Wake.Immediately
-	} else {
-		Sse.Wake.OnRevision(15000)
+	Ok({
+		status: "ok",
+		event: "update",
+		next_cursor: next,
+		has_events: Bool.True,
+		has_more: body.has_more,
+		data,
+	})
+}
+
+events_stream! : Web.Request, Context => Try(Web.Response, [RequestFailed(Str)])
+events_stream! = |req, ctx| {
+	auth_hdr = Web.header(req, "authorization") ?? ""
+	if !ctx.viewer_auth.is_empty() and !Security.matches!(ctx.viewer_auth, auth_hdr) {
+		return Ok(Web.text(401, "Unauthorized"))
 	}
-	Ok(Emit({ event, state: { ..state, cursor: next }, wake }))
+	sub_token = query_param(req.target, "sub_token") ?? ""
+	if !sub_token.is_empty() and !token_is_active!(sub_token) {
+		return Ok(Web.text(403, "Forbidden"))
+	}
+
+	raw_cursor = match Web.header(req, "last-event-id") {
+		Ok(v) if !v.is_empty() => v
+		_ => query_param(req.target, "after") ?? ""
+	}
+	has_cursor = !raw_cursor.is_empty()
+	from_zero = (query_param(req.target, "from") ?? "") == "0"
+	use_cache = (query_param(req.target, "shared") ?? "1") != "0"
+	limit = match query_param(req.target, "limit") {
+		Ok(v) => {
+			n = I64.from_str(v) ?? 64.I64
+			if n < 1 {
+				1.I64
+			} else if n > 256 {
+				256.I64
+			} else {
+				n
+			}
+		}
+		Err(_) => 64.I64
+	}
+
+	cfg : Feed.SharedTopic
+	cfg = {
+		topic: "analytics",
+		projection: "console-v1",
+		limit,
+		retry_ms: 300.U64,
+		heartbeat_ms: 15000.U64,
+		use_cache,
+	}
+
+	allowed! = || {
+		hdr_ok = if ctx.viewer_auth.is_empty() {
+			Bool.True
+		} else {
+			Security.matches!(ctx.viewer_auth, auth_hdr)
+		}
+		if !hdr_ok {
+			return Bool.False
+		}
+		if sub_token.is_empty() {
+			Bool.True
+		} else {
+			token_is_active!(sub_token)
+		}
+	}
+
+	source = Feed.subscribe_shared!(
+		cfg,
+		parse_cursor(raw_cursor),
+		has_cursor or from_zero,
+		allowed!,
+		|cur| project_analytics_batch!(limit, cur),
+	)
+	Ok(Web.stream(source))
 }

@@ -4,9 +4,12 @@ Incremental inbound request body staging streams large `POST` / `PUT` / `PATCH` 
 
 - Public C adapter API: [`native/upload.h`](../native/upload.h)
 - Implementation: [`native/upload.c`](../native/upload.c)
-- Tests: [`tests/upload_test.c`](../tests/upload_test.c), [`tests/upload_http_harness.c`](../tests/upload_http_harness.c), [`tests/upload_e2e.py`](../tests/upload_e2e.py)
+- Roc modules: [`platform/Upload.roc`](../platform/Upload.roc), [`platform/Body.roc`](../platform/Body.roc)
+- Tests: [`tests/upload_test.c`](../tests/upload_test.c), [`tests/upload_http_harness.c`](../tests/upload_http_harness.c), [`tests/upload_e2e.py`](../tests/upload_e2e.py), [`tests/staging.py`](../tests/staging.py), [`tests/basic_effects_e2e.py`](../tests/basic_effects_e2e.py)
 
 ## Design Overview
+
+> **Important timing semantics (receive-before-dispatch):** On routes matching `ROC_WEB_STAGE_PATH`, the native HTTP/1.1 or HTTP/2 transport streams the inbound body from the network into private temporary files on disk **before** dispatching the request to the Roc handler. `Upload.PartReader` reuses those already-staged temporary files (and bounded form fields) to give handlers bounded, request-scoped, one-shot sequential chunk reads without loading entire payloads into RAM or JSON — it does **not** introduce a second network stack or keep the client socket half-open for application-driven wire reads during handler execution.
 
 1. **Explicit operator opt-in:** Staging is disabled by default. It activates only when `ROC_WEB_STAGE_PATH` (an exact route path such as `/upload`) and `ROC_WEB_STAGE_ROOT` (a trusted local staging directory) are both configured.
 2. **Transport owns wire framing; `upload.c` owns bounded body staging:** HTTP/1.1 (`llhttp`) and HTTP/2 (`nghttp2`) continue owning TCP/TLS I/O, framing, chunked decoding, and stream lifecycle, and push decoded body bytes incrementally into `rf_upload_writer_feed()`.
@@ -169,8 +172,50 @@ Notes:
 | `upload.inspect` | `{"handle": "<32-hex>"}` | Metadata object above |
 | `upload.publish` | `{"handle": "<32-hex>", "part": 0, "root": "/trusted/dir", "path": "sub/file.bin", "expected_sha256": null, "overwrite": false, "create_dirs": true}` | `{"part": 0, "bytes": 1234, "sha256": "...", "path": "sub/file.bin"}` |
 | `upload.discard` | `{"handle": "<32-hex>", "part": 1}` | `{"discarded": true, "part": 1}` |
+| `upload.open_reader` | `{"handle": "<32-hex>", "part": 0}` | `{"part": 0, "bytes": 123456}` (claims the part exclusively for one-shot sequential reads; mutually exclusive with `upload.publish`, `upload.discard`, and any second `upload.open_reader`) |
+| `upload.read_chunk` | `{"handle": "<32-hex>", "part": 0, "max_chunk_bytes": 65536, "max_total_bytes": 1048576}` | `{"part": 0, "bytes": 65536, "offset": 65536, "eof": false, "chunk_base64": "..."}` (repeatable `eof: true` with `bytes: 0` after EOF; `max_total_bytes` is monotonically narrowed and can never widen) |
 | `upload.release` | `{"handle": "<32-hex>"}` | `{"released": true}` (revokes token & unlinks all remaining non-busy temp files early; transport's `rf_upload_release(handle)` still frees the struct cleanly at request end) |
 | `upload.stats` | `{}` | `{"active_writers": 0, "active_handles": 0, "active_sessions": 0, "staged_files": 0, "staged_disk_bytes": 0, "total_completed": ..., "total_aborted": ..., "total_published": ..., "total_discarded": ...}` |
+
+---
+
+## Request-Scoped One-Shot Chunk Reads (`Upload.PartReader`) & Ordinary Buffered Bodies (`Body`)
+
+### Staged Parts (`Upload.PartReader`)
+
+When a handler wants to inspect, hash, parse, or transform a staged raw body or multipart part incrementally instead of publishing it directly to disk, use `Upload.open_reader!`:
+
+- **One-shot exclusive claim:** `Upload.open_reader!(req, part_index)` claims the part exclusively. A second `open_reader!`, `publish!`, or `discard!` on the same part returns `AlreadyConsumed` (`409`).
+- **Narrow-only bounds:** `Upload.PartReader.with_limit(reader, max_total)` and `Upload.PartReader.with_chunk_bytes(reader, chunk_sz)` only ever narrow limits (capped at `1..1_048_576` bytes per chunk) and are enforced both in Roc and monotonically in native `rf_upload_reader_read()`. Exceeding the total cap returns `Err(TooLarge({ limit_bytes, received_at_least }))`.
+- **Mixed partial + remainder reads & repeatable `End`:** Callers may read one or more leading chunks with `PartReader.read!`, then drain the remaining bytes with `PartReader.read_all!` or `PartReader.fold_chunks!`. Once EOF is reached, `PartReader.read!` stably returns `Ok(End)` on every subsequent call.
+- **Request-scoped lifetime:** The underlying native file descriptor and handle token expire automatically when the request handler returns (`rf_upload_release(handle)`), closing any open reader FD and unlinking the staged temporary file.
+
+```roc
+reader0 = Upload.open_reader!(req, 0)?
+reader = reader0
+	.with_chunk_bytes(32768)
+	.with_limit(2 * 1024 * 1024)
+
+# Read a leading header chunk, then drain the remainder:
+match Upload.PartReader.read!(reader) {
+	Ok(Chunk(header_chunk)) => {
+		rest = Upload.PartReader.read_all!(reader)?
+		# Repeated read! after EOF stably returns Ok(End).
+		...
+	}
+	Ok(End) => ...
+	Err(TooLarge({ limit_bytes, received_at_least })) => ...
+}
+```
+
+### Ordinary Non-Staged Buffered Bodies (`platform/Body.roc` & `Upload.buffered_*`)
+
+For ordinary routes where `Web.Request.body` is already buffered in memory (within `Settings.body_bytes`), `platform/Body.roc` (also re-exported through `Upload.buffered_*` helpers) provides the matching pure explicit-cursor API:
+
+- `Upload.buffered_from_request(req)` / `Body.from_request(req)`
+- Narrow-only `buffered_with_limit` / `buffered_with_chunk_bytes`
+- Explicit-cursor `buffered_read` (`Ok(Chunk(bytes, next_body))` / `Ok(End(done_body))`, repeatable `End`), `buffered_read_all` (mixed remainder after partial `buffered_read`), and `buffered_fold_chunks!`
+- Exact `Err(TooLarge({ limit_bytes, received_at_least }))` error parity with `Upload.PartReader`.
 
 ---
 

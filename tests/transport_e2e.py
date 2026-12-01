@@ -28,6 +28,9 @@ NATIVE_SOURCES = [
     ROOT / "native" / "transport_h2.c",
     ROOT / "native" / "transport_tls.c",
     ROOT / "native" / "upload.c",
+    ROOT / "native" / "cancel.c",
+    ROOT / "native" / "inbound.c",
+    ROOT / "native" / "pressure.c",
 ]
 SCHEDULER_SOURCE = ROOT / "native" / "scheduler.zig"
 SCHEDULER_OBJ = BUILD_DIR / "scheduler.o"
@@ -863,6 +866,30 @@ def test_disconnect_and_lifetime_stress() -> None:
 def test_graceful_shutdown_suite() -> None:
     log("Suite 7: Graceful SIGINT/SIGTERM draining in-flight H1 & H2 requests and idle keep-alive sockets")
 
+    def wait_inflight_request(port: int, use_tls: bool = False, timeout: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if use_tls:
+                    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+                    c = http.client.HTTPSConnection("127.0.0.1", port, timeout=1, context=ctx)
+                else:
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                c.request("GET", "/stats", headers={"Connection": "close"})
+                r = c.getresponse()
+                b = r.read().decode("ascii", "replace")
+                c.close()
+                # /stats itself counts as 1 active request, so active >= 2 means /slow is in flight!
+                kv = dict(tok.split("=", 1) for tok in b.strip().split() if "=" in tok)
+                if int(kv.get("active", "0")) >= 2:
+                    return
+            except OSError:
+                pass
+            time.sleep(0.015)
+        raise AssertionError("Timed out waiting for /slow request to enter handler")
+
     # 7a. SIGINT while an H1 /slow request is in-flight + an idle keep-alive socket is open.
     srv1 = RunningServer(BIN_ASAN, "--port", "0", "--max-jobs", "8")
     idle_sock = socket.create_connection(("127.0.0.1", srv1.port), timeout=5)
@@ -873,13 +900,13 @@ def test_graceful_shutdown_suite() -> None:
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
         fut = ex.submit(
             curl_request,
-            f"http://127.0.0.1:{srv1.port}/slow?ms=250",
+            f"http://127.0.0.1:{srv1.port}/slow?ms=300",
             extra_args=["--http1.1"],
         )
-        time.sleep(0.05)
+        wait_inflight_request(srv1.port, use_tls=False)
         srv1.proc.send_signal(signal.SIGINT)
         code, ver, _, body = fut.result(timeout=5)
-        assert code == 200 and ver == "1.1" and b"slept=250" in body, (code, body)
+        assert code == 200 and ver == "1.1" and b"slept=300" in body, (code, body)
 
     idle_sock.close()
     srv1.stop(signal.SIGINT)
@@ -891,13 +918,13 @@ def test_graceful_shutdown_suite() -> None:
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
         fut = ex.submit(
             curl_request,
-            f"https://127.0.0.1:{srv2.port}/slow?ms=250",
+            f"https://127.0.0.1:{srv2.port}/slow?ms=300",
             extra_args=["-k", "--http2"],
         )
-        time.sleep(0.06)
+        wait_inflight_request(srv2.port, use_tls=True)
         srv2.proc.send_signal(signal.SIGTERM)
         code, ver, _, body = fut.result(timeout=5)
-        assert code == 200 and ver == "2" and b"slept=250" in body, (code, ver, body)
+        assert code == 200 and ver == "2" and b"slept=300" in body, (code, ver, body)
 
     srv2.stop(signal.SIGTERM)
 
@@ -2239,6 +2266,340 @@ def test_inbound_upload_staging_suite() -> None:
             srv_tsan.stop(signal.SIGTERM)
 
 
+def test_audit_pressure_drain_and_cert_rotation_suite() -> None:
+    log("Suite 16: High-capacity pressure peak, graceful drain (rf_request_stop/H2 reset), live cert rotation")
+
+    # 16a. rf_request_stop() from inside an H1 keep-alive handler -> full reply with Connection: close,
+    #      fast exit (<1.5s), and cfg->on_drain invoked exactly once.
+    srv_h1 = RunningServer(BIN_ASAN, "--port", "0", "--max-jobs", "4")
+    try:
+        t0 = time.monotonic()
+        c = http.client.HTTPConnection("127.0.0.1", srv_h1.port, timeout=5)
+        c.request("GET", "/stop", headers={"Connection": "keep-alive"})
+        r = c.getresponse()
+        body = r.read()
+        conn_hdr = (r.getheader("Connection") or "").lower()
+        c.close()
+        assert r.status == 200 and body == b"stopping\n", (r.status, body)
+        assert conn_hdr == "close", conn_hdr
+
+        rc = srv_h1.proc.wait(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        err = srv_h1.proc.stderr.read().decode("utf-8", "replace") if srv_h1.proc.stderr else ""
+        if srv_h1.proc.stdout:
+            srv_h1.proc.stdout.close()
+        if srv_h1.proc.stderr:
+            srv_h1.proc.stderr.close()
+        assert rc == 0 and elapsed < 1.5, (rc, elapsed, err)
+        assert "DRAIN_COUNT=1" in err, err
+        assert "ERROR: AddressSanitizer" not in err and "runtime error:" not in err, err
+    finally:
+        if srv_h1.proc.poll() is None:
+            srv_h1.stop(signal.SIGTERM)
+
+    # 16a (H2). rf_request_stop() from inside an H2 handler -> receives GOAWAY + full 200 body,
+    #           fast exit (<1.5s), cfg->on_drain invoked exactly once.
+    srv_h2 = RunningServer(BIN_ASAN, "--port", "0", "--max-jobs", "4")
+    try:
+        t0 = time.monotonic()
+        s = socket.create_connection(("127.0.0.1", srv_h2.port), timeout=5)
+        s.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, b""))
+        hdr_block = (
+            hpack_lit_never(b":method", b"GET")
+            + hpack_lit_never(b":path", b"/stop")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+        )
+        s.sendall(h2_frame(0x01, 0x05, 1, hdr_block))
+        saw_goaway = False
+        s1_data = bytearray()
+        s1_done = False
+        s.settimeout(3.0)
+        try:
+            while not (s1_done and saw_goaway):
+                ft, fl, sid, pl = h2_recv_frame(s)
+                if ft == 0x04 and not (fl & 0x01):
+                    s.sendall(h2_frame(0x04, 0x01, 0, b""))
+                elif ft == 0x07:
+                    saw_goaway = True
+                elif sid == 1 and ft == 0x00:
+                    s1_data.extend(pl)
+                if sid == 1 and ft in (0x00, 0x01) and (fl & 0x01):
+                    s1_done = True
+        except EOFError:
+            pass
+        s.close()
+        assert s1_done and bytes(s1_data) == b"stopping\n", (s1_done, s1_data)
+        assert saw_goaway, "Expected GOAWAY frame during H2 rf_request_stop() drain"
+
+        rc = srv_h2.proc.wait(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        err = srv_h2.proc.stderr.read().decode("utf-8", "replace") if srv_h2.proc.stderr else ""
+        if srv_h2.proc.stdout:
+            srv_h2.proc.stdout.close()
+        if srv_h2.proc.stderr:
+            srv_h2.proc.stderr.close()
+        assert rc == 0 and elapsed < 1.5, (rc, elapsed, err)
+        assert "DRAIN_COUNT=1" in err, err
+    finally:
+        if srv_h2.proc.poll() is None:
+            srv_h2.stop(signal.SIGTERM)
+
+    # 16b. H2 stream reset mid-handler-job during graceful drain must close immediately when the
+    #      orphaned job finishes (NOT hang for the 5s RF_SHUTDOWN_GRACE_MS timeout!).
+    srv_rst_job = RunningServer(BIN_ASAN, "--port", "0", "--max-jobs", "4")
+    try:
+        s = socket.create_connection(("127.0.0.1", srv_rst_job.port), timeout=5)
+        s.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, b""))
+        hdr_block = (
+            hpack_lit_never(b":method", b"GET")
+            + hpack_lit_never(b":path", b"/slow?ms=250")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+        )
+        s.sendall(h2_frame(0x01, 0x05, 1, hdr_block))
+        time.sleep(0.05)
+
+        t_sig = time.monotonic()
+        srv_rst_job.proc.send_signal(signal.SIGTERM)
+        # Wait for GOAWAY, then RST stream 1 while its 250ms handler job is still running!
+        s.settimeout(2.0)
+        saw_goaway = False
+        while not saw_goaway:
+            ft, fl, sid, pl = h2_recv_frame(s)
+            if ft == 0x04 and not (fl & 0x01):
+                s.sendall(h2_frame(0x04, 0x01, 0, b""))
+            elif ft == 0x07:
+                saw_goaway = True
+        s.sendall(h2_frame(0x03, 0, 1, struct.pack("!I", 8)))  # RST_STREAM CANCEL
+
+        # Keep socket open so the server itself must initiate close (proving no 5s hang).
+        rc = srv_rst_job.proc.wait(timeout=2.0)
+        elapsed = time.monotonic() - t_sig
+        err = srv_rst_job.proc.stderr.read().decode("utf-8", "replace") if srv_rst_job.proc.stderr else ""
+        if srv_rst_job.proc.stdout:
+            srv_rst_job.proc.stdout.close()
+        if srv_rst_job.proc.stderr:
+            srv_rst_job.proc.stderr.close()
+        s.close()
+        assert rc == 0 and elapsed < 1.8, f"H2 reset-mid-job drain hung! rc={rc}, elapsed={elapsed:.2f}s\n{err}"
+        assert "DRAIN_COUNT=1" in err, err
+    finally:
+        if srv_rst_job.proc.poll() is None:
+            srv_rst_job.stop(signal.SIGTERM)
+
+    # 16c. H2 stream reset mid-pull-job during graceful drain must also close promptly (<1.8s)
+    #      and release all producers (prod_open=0).
+    srv_rst_pull = RunningServer(BIN_ASAN, "--port", "0", "--max-jobs", "4")
+    try:
+        s = socket.create_connection(("127.0.0.1", srv_rst_pull.port), timeout=5)
+        s.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, b""))
+        hdr_block = (
+            hpack_lit_never(b":method", b"GET")
+            + hpack_lit_never(b":path", b"/stream-slow-pull?ms=250&events=4")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+        )
+        s.sendall(h2_frame(0x01, 0x05, 1, hdr_block))
+        # Read initial HEADERS so stream 1 enters active producer pull mode.
+        s.settimeout(2.0)
+        got_hdrs = False
+        while not got_hdrs:
+            ft, fl, sid, pl = h2_recv_frame(s)
+            if ft == 0x04 and not (fl & 0x01):
+                s.sendall(h2_frame(0x04, 0x01, 0, b""))
+            elif sid == 1 and ft == 0x01:
+                got_hdrs = True
+
+        t_sig = time.monotonic()
+        srv_rst_pull.proc.send_signal(signal.SIGTERM)
+        saw_goaway = False
+        while not saw_goaway:
+            ft, fl, sid, pl = h2_recv_frame(s)
+            if ft == 0x07:
+                saw_goaway = True
+        s.sendall(h2_frame(0x03, 0, 1, struct.pack("!I", 8)))  # RST_STREAM CANCEL
+
+        rc = srv_rst_pull.proc.wait(timeout=2.0)
+        elapsed = time.monotonic() - t_sig
+        err = srv_rst_pull.proc.stderr.read().decode("utf-8", "replace") if srv_rst_pull.proc.stderr else ""
+        if srv_rst_pull.proc.stdout:
+            srv_rst_pull.proc.stdout.close()
+        if srv_rst_pull.proc.stderr:
+            srv_rst_pull.proc.stderr.close()
+        s.close()
+        assert rc == 0 and elapsed < 1.8, f"H2 reset-mid-pull drain hung! rc={rc}, elapsed={elapsed:.2f}s\n{err}"
+        assert "DRAIN_COUNT=1" in err, err
+    finally:
+        if srv_rst_pull.proc.poll() is None:
+            srv_rst_pull.stop(signal.SIGTERM)
+
+    # 16d. Sub-second high-capacity burst captured by pressure_window_peak (even with 1000ms sweep).
+    srv_p = RunningServer(
+        BIN_ASAN, "--port", "0", "--max-conns", "256", "--max-jobs", "128",
+        env_extra={"RF_IDLE_TIMEOUT_MS": "60000", "RF_HEADER_TIMEOUT_MS": "15000"},
+    )
+    try:
+        # Wait briefly so server is ready, then burst 80 H2 SSE streams open & closed in <400ms.
+        time.sleep(0.15)
+        t_burst = time.monotonic()
+        conns = []
+        hdr_sse = (
+            hpack_lit_never(b":method", b"GET")
+            + hpack_lit_never(b":path", b"/stream-rev?hb=30000")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+        )
+        for _ in range(4):
+            sc = socket.create_connection(("127.0.0.1", srv_p.port), timeout=5)
+            sc.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, b""))
+            conns.append(sc)
+        # Send two 40-stream waves (< max_jobs=64) so all 80 SSE streams are admitted simultaneously.
+        for wave in range(2):
+            for sc in conns:
+                buf = bytearray()
+                for k in range(10):
+                    sid = 1 + 2 * (wave * 10 + k)
+                    buf.extend(h2_frame(0x01, 0x05, sid, hdr_sse))
+                sc.sendall(buf)
+            for sc in conns:
+                sc.settimeout(3.0)
+                hdrs_seen = 0
+                while hdrs_seen < 10:
+                    ft, fl, sid, pl = h2_recv_frame(sc)
+                    if ft == 0x04 and not (fl & 0x01):
+                        sc.sendall(h2_frame(0x04, 0x01, 0, b""))
+                    elif ft == 0x01 and sid > 0:
+                        hdrs_seen += 1
+        for sc in conns:
+            sc.close()
+        burst_dur = time.monotonic() - t_burst
+        assert burst_dur < 1.0, f"Burst took {burst_dur:.2f}s (expected sub-second)"
+
+        # Wait for the 1000ms sweep timer to tick after the burst has already subsided to 0.
+        time.sleep(1.2)
+        code, _, _, body = curl_request(f"http://127.0.0.1:{srv_p.port}/stats", extra_args=["--http1.1"])
+        assert code == 200, code
+        kv = dict(tok.split("=", 1) for tok in body.decode().strip().split() if "=" in tok)
+        assert int(kv["p_peak"]) >= 84, f"Sub-second burst missed by heap_pressure peak: {kv}"
+        assert int(kv["p_last"]) == 0, f"Expected settled p_last=0 after close: {kv}"
+        assert int(kv["prod_open"]) == 0, kv
+    finally:
+        srv_p.stop(signal.SIGTERM)
+
+    # 16e. Live certificate rotation via cfg->configure_tls (SSL_CTX_set_cert_cb) over TLS H1/H2
+    #      + fatal TLS record error while an H1 SSE stream is parked closes immediately (<0.5s).
+    with tempfile.TemporaryDirectory(prefix="rf-cert-rot-") as td:
+        td_path = Path(td)
+        cert_a, key_a = td_path / "a.crt", td_path / "a.key"
+        cert_b, key_b = td_path / "b.crt", td_path / "b.key"
+        for cn, cf, kf in (("cert-alpha.local", cert_a, key_a), ("cert-beta.local", cert_b, key_b)):
+            subprocess.check_call(
+                [
+                    "openssl", "req", "-x509", "-newkey", "ec",
+                    "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-keyout", str(kf), "-out", str(cf),
+                    "-days", "1", "-nodes", "-subj", f"/CN={cn}",
+                    "-addext", f"subjectAltName=DNS:{cn},DNS:localhost,IP:127.0.0.1",
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+
+        def fetch_peer_cn(port: int, ca_file: Path, alpn: list[str]) -> tuple[str, str | None]:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.load_verify_locations(cafile=str(ca_file))
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            ctx.set_alpn_protocols(alpn)
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+                with ctx.wrap_socket(raw, server_hostname="localhost") as ts:
+                    cert = ts.getpeercert()
+                    assert cert is not None
+                    cns = [v for rdn in cert.get("subject", ()) for k, v in rdn if k == "commonName"]
+                    return cns[0], ts.selected_alpn_protocol()
+
+        srv_tls = RunningServer(
+            BIN_ASAN, "--port", "0",
+            "--cert", str(cert_a), "--key", str(key_a),
+            "--cert2", str(cert_b), "--key2", str(key_b),
+            "--max-jobs", "8",
+        )
+        try:
+            # Verify initial cert A on both H1 and H2 ALPN.
+            cn1, alpn1 = fetch_peer_cn(srv_tls.port, cert_a, ["http/1.1"])
+            cn2, alpn2 = fetch_peer_cn(srv_tls.port, cert_a, ["h2"])
+            assert cn1 == "cert-alpha.local" and alpn1 == "http/1.1", (cn1, alpn1)
+            assert cn2 == "cert-alpha.local" and alpn2 == "h2", (cn2, alpn2)
+
+            # Open persistent keep-alive TLS H1 connection under cert A, rotate live to cert B,
+            # and verify the existing connection continues uninterrupted.
+            ctx_a = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx_a.load_verify_locations(cafile=str(cert_a))
+            ctx_a.check_hostname = False
+            ctx_a.verify_mode = ssl.CERT_REQUIRED
+            ctx_a.set_alpn_protocols(["http/1.1"])
+            ka = http.client.HTTPSConnection("127.0.0.1", srv_tls.port, timeout=5, context=ctx_a)
+            ka.request("POST", "/rotate-cert")
+            r_rot = ka.getresponse()
+            assert r_rot.status == 200 and r_rot.read() == b"active=1\n"
+
+            # Existing keep-alive connection stays alive across rotation!
+            ka.request("GET", "/stats")
+            r_ka = ka.getresponse()
+            ka_body = r_ka.read()
+            assert r_ka.status == 200 and b"tls_cfg=1 " in ka_body, ka_body
+            ka.close()
+
+            # New TLS H1 and TLS H2 clients immediately receive rotated cert B!
+            cn1b, alpn1b = fetch_peer_cn(srv_tls.port, cert_b, ["http/1.1"])
+            cn2b, alpn2b = fetch_peer_cn(srv_tls.port, cert_b, ["h2"])
+            assert cn1b == "cert-beta.local" and alpn1b == "http/1.1", (cn1b, alpn1b)
+            assert cn2b == "cert-beta.local" and alpn2b == "h2", (cn2b, alpn2b)
+
+            # Corrupt TLS record sent while H1 SSE stream is parked -> server closes & cleans up
+            # immediately (NOT stalled for 30s heartbeat!).
+            ctx_b = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx_b.load_verify_locations(cafile=str(cert_b))
+            ctx_b.check_hostname = False
+            ctx_b.verify_mode = ssl.CERT_REQUIRED
+            ctx_b.set_alpn_protocols(["http/1.1"])
+            raw_sse = socket.create_connection(("127.0.0.1", srv_tls.port), timeout=5)
+            tls_sse = ctx_b.wrap_socket(raw_sse, server_hostname="localhost")
+            try:
+                tls_sse.sendall(b"GET /stream-rev?hb=30000 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                chunk = tls_sse.recv(4096)
+                assert b"200 OK" in chunk, chunk
+                # Confirm producer is genuinely open & parked before injecting TLS corruption.
+                c_pre, _, _, b_pre = curl_request(
+                    f"https://127.0.0.1:{srv_tls.port}/stats",
+                    extra_args=["-k", "--http2"],
+                )
+                assert c_pre == 200
+                kv_pre = dict(tok.split("=", 1) for tok in b_pre.decode().strip().split() if "=" in tok)
+                assert int(kv_pre["prod_open"]) == 1, kv_pre
+                # Inject a corrupt TLS application_data record directly onto the underlying TCP fd!
+                os.write(tls_sse.fileno(), b"\x17\x03\x03\x00\x20" + b"\xff" * 32)
+                # Server must close immediately and release the parked producer.
+                deadline = time.monotonic() + 1.5
+                prod_zero = False
+                while time.monotonic() < deadline:
+                    c_st, _, _, b_st = curl_request(
+                        f"https://127.0.0.1:{srv_tls.port}/stats",
+                        extra_args=["-k", "--http2"],
+                    )
+                    assert c_st == 200
+                    kv = dict(tok.split("=", 1) for tok in b_st.decode().strip().split() if "=" in tok)
+                    if int(kv["prod_open"]) == 0:
+                        prod_zero = True
+                        break
+                    time.sleep(0.05)
+                assert prod_zero, "Parked H1 TLS SSE stream leaked after fatal TLS decryption error!"
+            finally:
+                tls_sse.close()
+        finally:
+            srv_tls.stop(signal.SIGTERM)
+
+
 def main() -> int:
     t_start = time.monotonic()
     build_binaries()
@@ -2258,7 +2619,8 @@ def main() -> int:
     test_wake_on_publication_suite()
     test_scheduler_sim_and_metrics_suite()
     test_inbound_upload_staging_suite()
-    log(f"ALL 15 E2E SUITES PASSED in {time.monotonic() - t_start:.2f}s!")
+    test_audit_pressure_drain_and_cert_rotation_suite()
+    log(f"ALL 16 E2E SUITES PASSED in {time.monotonic() - t_start:.2f}s!")
     return 0
 
 

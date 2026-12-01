@@ -12,6 +12,10 @@ const rf_header rf_empty_header = {{rf_empty_bytes, 0}, {rf_empty_bytes, 0}};
 _Static_assert(sizeof(rf_sched_config) == 24, "rf_sched_config ABI mismatch");
 _Static_assert(sizeof(rf_sched_pull_action) == 8, "rf_sched_pull_action ABI mismatch");
 _Static_assert(sizeof(rf_sched_close_result) == 4, "rf_sched_close_result ABI mismatch");
+_Static_assert(sizeof(rf_transport_metrics) ==
+                   (20u + RF_SCHED_DROP_REASON_COUNT + RF_SCHED_QUEUE_AGE_BUCKETS + 3u +
+                    RF_SCHED_REQ_DURATION_BUCKETS + 2u) * 8u,
+               "rf_transport_metrics ABI mismatch");
 _Static_assert(RF_DATA == 0 && RF_WAIT == 1 && RF_END == 2 && RF_ERROR == 3 && RF_WAIT_REVISION == 4,
                "rf_pull_result enum value mismatch with native/scheduler.zig");
 
@@ -23,6 +27,26 @@ void rf_producer_free(rf_producer *p) {
         p->close(p->context);
     }
     free(p);
+}
+
+void rf_response_release_headers(rf_response *res, bool release_body) {
+    if (!res) {
+        return;
+    }
+    if (res->headers) {
+        for (size_t i = 0; i < res->header_count; i++) {
+            free((void *)res->headers[i].name.ptr);
+            free((void *)res->headers[i].value.ptr);
+        }
+        free(res->headers);
+        res->headers = NULL;
+        res->header_count = 0;
+    }
+    if (release_body && res->body.ptr) {
+        free((void *)res->body.ptr);
+        res->body.ptr = NULL;
+        res->body.len = 0;
+    }
 }
 
 void rf_response_free(rf_response *res) {
@@ -317,6 +341,110 @@ const char *rf_status_reason(unsigned status) {
     }
 }
 
+uint8_t rf_classify_method(const uint8_t *p, size_t len) {
+    if (!p || len == 0) {
+        return RF_METHOD_OTHER;
+    }
+    if (len == 3 && memcmp(p, "GET", 3) == 0) return RF_METHOD_GET;
+    if (len == 4 && memcmp(p, "HEAD", 4) == 0) return RF_METHOD_HEAD;
+    if (len == 4 && memcmp(p, "POST", 4) == 0) return RF_METHOD_POST;
+    if (len == 3 && memcmp(p, "PUT", 3) == 0) return RF_METHOD_PUT;
+    if (len == 6 && memcmp(p, "DELETE", 6) == 0) return RF_METHOD_DELETE;
+    if (len == 5 && memcmp(p, "PATCH", 5) == 0) return RF_METHOD_PATCH;
+    if (len == 7 && memcmp(p, "OPTIONS", 7) == 0) return RF_METHOD_OPTIONS;
+    return RF_METHOD_OTHER;
+}
+
+uint8_t rf_classify_response_route(const rf_response *res) {
+    if (!res) {
+        return RF_ROUTE_APP;
+    }
+    if (res->route_class) return res->route_class;
+    bool has_content_encoding = false;
+    bool is_event_stream = false;
+    for (size_t i = 0; i < res->header_count; i++) {
+        rf_slice name = res->headers[i].name;
+        rf_slice val = res->headers[i].value;
+        if (rf_slice_eq_ci(name.ptr, name.len, "content-encoding")) {
+            has_content_encoding = true;
+        } else if (rf_slice_eq_ci(name.ptr, name.len, "content-type")) {
+            if (val.len >= 17 && val.ptr && rf_slice_eq_ci(val.ptr, 17, "text/event-stream")) {
+                is_event_stream = true;
+            }
+        }
+    }
+    if (res->producer != NULL && (is_event_stream || !has_content_encoding)) {
+        return RF_ROUTE_STREAM;
+    }
+    return RF_ROUTE_APP;
+}
+
+size_t rf_obs_sanitize_path(const uint8_t *src, size_t len, char *dst, size_t cap) {
+    if (!dst || cap == 0) {
+        return 0;
+    }
+    dst[0] = '\0';
+    if (!src || len == 0 || cap == 1) {
+        return 0;
+    }
+    size_t cut = 0;
+    while (cut < len && src[cut] != '?' && src[cut] != '#') {
+        cut++;
+    }
+    const uint8_t *p = src;
+    size_t n = cut;
+    if (n == 0) {
+        return 0;
+    }
+    if (p[0] != '/' && !(n == 1 && p[0] == '*')) {
+        size_t scheme = 0;
+        bool found = false;
+        while (scheme + 2u < n) {
+            if (p[scheme] == ':' && p[scheme + 1u] == '/' && p[scheme + 2u] == '/') {
+                found = true;
+                break;
+            }
+            scheme++;
+        }
+        if (!found) {
+            return 0;
+        }
+        size_t after = scheme + 3u;
+        const uint8_t *slash = after < n ? (const uint8_t *)memchr(p + after, '/', n - after) : NULL;
+        if (!slash) {
+            dst[0] = '/';
+            dst[1] = '\0';
+            return 1;
+        }
+        n -= (size_t)(slash - p);
+        p = slash;
+    }
+    size_t limit = cap - 1u;
+    if (n > limit) {
+        n = limit;
+    }
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = p[i];
+        dst[i] = (c >= 0x20u && c < 0x7fu) ? (char)c : '_';
+    }
+    dst[n] = '\0';
+    return n;
+}
+
+char *rf_obs_dup_sanitized_path(const uint8_t *src, size_t len) {
+    char tmp[RF_OBS_PATH_MAX + 1u];
+    size_t n = rf_obs_sanitize_path(src, len, tmp, sizeof(tmp));
+    if (n == 0) {
+        return NULL;
+    }
+    char *copy = (char *)malloc(n + 1u);
+    if (!copy) {
+        return NULL;
+    }
+    memcpy(copy, tmp, n + 1u);
+    return copy;
+}
+
 static void rf_worker_main(void *arg) {
     rf_job_pool *pool = (rf_job_pool *)arg;
     for (;;) {
@@ -338,18 +466,33 @@ static void rf_worker_main(void *arg) {
 
         /* Execute handler, producer pull, or inbound body staging completely off the event loop. */
         if (job->kind == RF_JOB_HANDLER) {
-            pool->server->handler(&job->request, &job->response);
+            if (!rf_cancel_is_canceled(job->cancel)) {
+                rf_cancel_token *prev_cancel = rf_cancel_set_current(job->cancel);
+                pool->server->handler(&job->request, &job->response);
+                (void)rf_cancel_set_current(prev_cancel);
+            }
             if (job->upload_handle) {
                 /* Immediately revoke token and unlink unpublished temp files off-loop. */
                 rf_upload_release(job->upload_handle);
                 job->upload_handle = NULL;
             }
+            if (job->inbound_stream) {
+                /* Immediately revoke token and free ring buffer when handler finishes. */
+                rf_inbound_handler_release(job->inbound_stream);
+                job->inbound_stream = NULL;
+            }
         } else if (job->kind == RF_JOB_PULL) {
             size_t written = 0;
             unsigned wait_ms = 0;
-            if (job->producer && job->producer->pull && job->pull_buf && job->pull_cap > 0) {
+            if (rf_cancel_is_canceled(job->cancel)) {
+                job->pull_result = RF_END;
+                job->pull_written = 0;
+                job->pull_wait_ms = 0;
+            } else if (job->producer && job->producer->pull && job->pull_buf && job->pull_cap > 0) {
+                rf_cancel_token *prev_cancel = rf_cancel_set_current(job->cancel);
                 job->pull_result = job->producer->pull(
                     job->producer->context, job->pull_buf, job->pull_cap, &written, &wait_ms);
+                (void)rf_cancel_set_current(prev_cancel);
                 job->pull_written = written;
                 job->pull_wait_ms = wait_ms;
             } else {
@@ -417,6 +560,7 @@ bool rf_job_pool_start(rf_server *server, unsigned worker_count) {
         return false;
     }
     pool->initialized = true;
+    rf_cancel_runtime_acquire();
 
     if (worker_count == 0) {
         worker_count = 1;
@@ -454,6 +598,7 @@ void rf_job_pool_stop(rf_server *server) {
     free(pool->threads);
     pool->threads = NULL;
     pool->thread_count = 0;
+    rf_cancel_runtime_release();
     rf_sched_set_pool_stopped(&server->sched);
 }
 
@@ -499,6 +644,9 @@ rf_job *rf_job_create(rf_server *server, rf_conn *conn, int32_t stream_id,
     job->conn = conn;
     job->stream_id = stream_id;
 
+    job->obs_method = rf_classify_method(method_buf->data, method_buf->len);
+    job->obs_protocol = stream_id > 0 ? (conn->use_tls ? RF_PROTOCOL_H2 : RF_PROTOCOL_H2C) :
+        (llhttp_get_http_minor(&conn->h1.parser) == 0 ? RF_PROTOCOL_HTTP10 : RF_PROTOCOL_HTTP11);
     rf_buf_move(&job->method_buf, method_buf);
     rf_buf_move(&job->target_buf, target_buf);
     rf_buf_move(&job->body_buf, body_buf);
@@ -582,6 +730,8 @@ void rf_job_free_request_data(rf_job *job) {
     job->pull_buf = NULL;
     job->pull_cap = 0;
     rf_buf_free(&job->stage_buf);
+    rf_cancel_unref(&job->cancel);
+    job->request.cancel = NULL;
 }
 
 void rf_job_destroy(rf_job *job) {
@@ -595,6 +745,10 @@ void rf_job_destroy(rf_job *job) {
     if (job->upload_handle) {
         rf_upload_release(job->upload_handle);
         job->upload_handle = NULL;
+    }
+    if (job->inbound_stream) {
+        rf_inbound_handler_release(job->inbound_stream);
+        job->inbound_stream = NULL;
     }
     if (job->stage_writer) {
         rf_upload_writer_abort(job->stage_writer);

@@ -556,14 +556,90 @@ Db :: [].{
         writer_waiters : I64,
         max_write_waiters : I64,
         write_wait_ms : I64,
+        max_lease_ms : I64,
+        active_write_lease : Bool,
+        active_read_leases : I64,
+        stmt_cache_capacity : I64,
+        stmt_cache_entries : I64,
+        stmt_cache_hits : I64,
+        stmt_cache_misses : I64,
+        stmt_cache_evictions : I64,
+        stmt_cache_invalidations : I64,
         max_stmt_ms : I64,
         max_rows : I64,
         max_result_bytes : I64,
     }
 
+    TxMode : [Read, Write]
+
+    TxOptions : {
+        mode : TxMode,
+        timeout_ms : NullI64,
+        wait_ms : NullI64,
+        expected_revision : NullI64,
+    }
+
+    Tx := [Tx({
+        lease : Str,
+        mode : TxMode,
+        epoch : Str,
+        revision : I64,
+        expires_in_ms : I64,
+    })].{
+        token : Tx -> Str
+        token = |Tx(inner)| inner.lease
+
+        mode : Tx -> TxMode
+        mode = |Tx(inner)| inner.mode
+
+        epoch : Tx -> Str
+        epoch = |Tx(inner)| inner.epoch
+
+        revision : Tx -> I64
+        revision = |Tx(inner)| inner.revision
+
+        expires_in_ms : Tx -> I64
+        expires_in_ms = |Tx(inner)| inner.expires_in_ms
+    }
+
+    TxCommitRequest : {
+        events : List(EventInput),
+        expected_revision : NullI64,
+    }
+
+    TxCommitResult : {
+        committed : Bool,
+        mode : Str,
+        epoch : Str,
+        revision : I64,
+        events : List(StoredEvent),
+    }
+
+    TxRollbackResult : {
+        rolled_back : Bool,
+        mode : Str,
+    }
+
+    TxOutcome(a) : {
+        value : a,
+        commit : TxCommitResult,
+    }
+
+    TxError(app_err) : [
+        DbErr(DbError),
+        AppErr(app_err),
+    ]
+
     # Internal JSON envelope shapes
     ErrorEnvelope : { error : Str }
     OkEnvelope(a) : { ok : a }
+    TxBeginWire : {
+        lease : Str,
+        mode : Str,
+        epoch : Str,
+        revision : I64,
+        expires_in_ms : I64,
+    }
     OneProbeBody : { found : Bool, cursor : Cursor }
     EventsStatusProbe : { status : Str }
     EventsOkWire : {
@@ -627,6 +703,38 @@ Db :: [].{
             digest: NullStr.Value(cfg.digest),
             ttl_seconds: cfg.ttl_seconds,
         })
+
+    tx_write : TxOptions
+    tx_write = {
+        mode: Write,
+        timeout_ms: NullI64.Null,
+        wait_ms: NullI64.Null,
+        expected_revision: NullI64.Null,
+    }
+
+    tx_read : TxOptions
+    tx_read = {
+        mode: Read,
+        timeout_ms: NullI64.Null,
+        wait_ms: NullI64.Null,
+        expected_revision: NullI64.Null,
+    }
+
+    tx_write_timeout : I64 -> TxOptions
+    tx_write_timeout = |ms| {
+        mode: Write,
+        timeout_ms: NullI64.Value(ms),
+        wait_ms: NullI64.Null,
+        expected_revision: NullI64.Null,
+    }
+
+    tx_read_timeout : I64 -> TxOptions
+    tx_read_timeout = |ms| {
+        mode: Read,
+        timeout_ms: NullI64.Value(ms),
+        wait_ms: NullI64.Null,
+        expected_revision: NullI64.Null,
+    }
 
     # ------------------------------------------------------------------------
     # Pure JSON Encoding Helpers
@@ -798,6 +906,35 @@ Db :: [].{
         "{\"migrations\":[${join_comma(parts)}]}"
     }
 
+    encode_tx_begin_json : TxOptions -> Str
+    encode_tx_begin_json = |opts| {
+        mode_json =
+            match opts.mode {
+                Read => "\"read\""
+                Write => "\"write\""
+            }
+        timeout_json = encode_null_i64(opts.timeout_ms)
+        wait_json = encode_null_i64(opts.wait_ms)
+        exp_json = encode_null_i64(opts.expected_revision)
+        "{\"mode\":${mode_json},\"timeout_ms\":${timeout_json},\"wait_ms\":${wait_json},\"expected_revision\":${exp_json}}"
+    }
+
+    encode_tx_statement_json : Tx, Statement -> Try(Str, DbError)
+    encode_tx_statement_json = |tx, st| {
+        lease_json = Encoding.Json.to_str(tx.token())
+        sql_json = Encoding.Json.to_str(st.sql)
+        params_json = encode_params_json(st.params)?
+        Ok("{\"lease\":${lease_json},\"sql\":${sql_json},\"params\":${params_json}}")
+    }
+
+    encode_tx_commit_json : Tx, TxCommitRequest -> Str
+    encode_tx_commit_json = |tx, req| {
+        lease_json = Encoding.Json.to_str(tx.token())
+        events_parts = req.events.map(encode_event_input_json)
+        exp_json = encode_null_i64(req.expected_revision)
+        "{\"lease\":${lease_json},\"events\":[${join_comma(events_parts)}],\"expected_revision\":${exp_json}}"
+    }
+
     # ------------------------------------------------------------------------
     # Pure Response Envelope Decoding Helpers
     # ------------------------------------------------------------------------
@@ -805,14 +942,17 @@ Db :: [].{
     classify_error : Str -> DbError
     classify_error = |msg|
         if msg.starts_with("idempotency_conflict:")
+            or msg.starts_with("lease_conflict:")
             Conflict(msg)
         else if msg.starts_with("revision_conflict:")
             RevisionConflict(msg)
         else if msg.starts_with("authorizer_denied:")
+            or msg.starts_with("lease_readonly:")
             AuthorizerDenied(msg)
         else if msg.starts_with("statement_timeout:")
             or msg.starts_with("read_queue_timeout:")
             or msg.starts_with("write_queue_timeout:")
+            or msg.starts_with("lease_timeout:")
             Timeout(msg)
         else if msg.starts_with("read_queue_full:")
             or msg.starts_with("write_queue_full:")
@@ -1084,4 +1224,201 @@ Db :: [].{
             Err(InvalidJson(msg)) => Err(DecodeError(msg))
         }
     }
+
+    # ------------------------------------------------------------------------
+    # Request-Scoped Interactive Read & Write Transaction Leases
+    # ------------------------------------------------------------------------
+
+    ## Lift a `Try(a, DbError)` into `Try(a, TxError(app_err))` for ergonomic `?`
+    ## propagation inside `with_transaction!` callbacks.
+    lift_db : Try(a, DbError) -> Try(a, TxError(app_err))
+    lift_db = |res|
+        match res {
+            Ok(v) => Ok(v)
+            Err(e) => Err(DbErr(e))
+        }
+
+    tx_begin! : TxOptions => Try(Tx, DbError)
+    tx_begin! = |opts| {
+        req_json = encode_tx_begin_json(opts)
+        ok_raw = perform_db!("db.tx_begin", req_json)?
+        parsed : Try(OkEnvelope(TxBeginWire), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => {
+                wire = env.ok
+                mode =
+                    if wire.mode == "read"
+                        Read
+                    else
+                        Write
+                Ok(Tx.Tx({
+                    lease: wire.lease,
+                    mode,
+                    epoch: wire.epoch,
+                    revision: wire.revision,
+                    expires_in_ms: wire.expires_in_ms,
+                }))
+            }
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    tx_query_raw! : Tx, Statement => Try(Str, DbError)
+    tx_query_raw! = |tx, statement| {
+        req_json = encode_tx_statement_json(tx, statement)?
+        perform_db!("db.tx_query", req_json)
+    }
+
+    tx_query_with! : Tx, Statement, (Str -> Try(QueryResult(row), DbError)) => Try(QueryResult(row), DbError)
+    tx_query_with! = |tx, statement, decode| {
+        ok_raw = tx_query_raw!(tx, statement)?
+        decode(ok_raw)
+    }
+
+    tx_query_one_raw! : Tx, Statement => Try(Str, DbError)
+    tx_query_one_raw! = |tx, statement| {
+        req_json = encode_tx_statement_json(tx, statement)?
+        perform_db!("db.tx_query_one", req_json)
+    }
+
+    tx_query_one_with! : Tx, Statement, (Str -> Try(OneResult(row), DbError)) => Try(OneResult(row), DbError)
+    tx_query_one_with! = |tx, statement, decode| {
+        ok_raw = tx_query_one_raw!(tx, statement)?
+        decode(ok_raw)
+    }
+
+    tx_exec_raw! : Tx, Statement => Try(Str, DbError)
+    tx_exec_raw! = |tx, statement| {
+        req_json = encode_tx_statement_json(tx, statement)?
+        perform_db!("db.tx_exec", req_json)
+    }
+
+    tx_exec! : Tx, Statement => Try(ExecResult, DbError)
+    tx_exec! = |tx, statement| {
+        ok_raw = tx_exec_raw!(tx, statement)?
+        parsed : Try(OkEnvelope(ExecResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    tx_exec_with_event! : Tx, Statement, EventInput => Try(ExecResult, DbError)
+    tx_exec_with_event! = |tx, statement, ev| {
+        lease_json = Encoding.Json.to_str(tx.token())
+        sql_json = Encoding.Json.to_str(statement.sql)
+        params_json = encode_params_json(statement.params)?
+        ev_json = encode_event_input_json(ev)
+        req_json = "{\"lease\":${lease_json},\"sql\":${sql_json},\"params\":${params_json},\"event\":${ev_json}}"
+        ok_raw = perform_db!("db.tx_exec", req_json)?
+        parsed : Try(OkEnvelope(ExecResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    tx_exec_returning_with! : Tx, Statement, (Str -> Try(ExecManyResult(row), DbError)) => Try(ExecManyResult(row), DbError)
+    tx_exec_returning_with! = |tx, statement, decode| {
+        ok_raw = tx_exec_raw!(tx, statement)?
+        decode(ok_raw)
+    }
+
+    tx_exec_returning_one_with! : Tx, Statement, (Str -> Try(ExecOneResult(row), DbError)) => Try(ExecOneResult(row), DbError)
+    tx_exec_returning_one_with! = |tx, statement, decode| {
+        ok_raw = tx_exec_raw!(tx, statement)?
+        decode(ok_raw)
+    }
+
+    tx_commit! : Tx => Try(TxCommitResult, DbError)
+    tx_commit! = |tx| {
+        lease_json = Encoding.Json.to_str(tx.token())
+        ok_raw = perform_db!("db.tx_commit", "{\"lease\":${lease_json}}")?
+        parsed : Try(OkEnvelope(TxCommitResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    tx_commit_with! : Tx, TxCommitRequest => Try(TxCommitResult, DbError)
+    tx_commit_with! = |tx, req| {
+        req_json = encode_tx_commit_json(tx, req)
+        ok_raw = perform_db!("db.tx_commit", req_json)?
+        parsed : Try(OkEnvelope(TxCommitResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    tx_rollback! : Tx => Try(TxRollbackResult, DbError)
+    tx_rollback! = |tx| {
+        lease_json = Encoding.Json.to_str(tx.token())
+        ok_raw = perform_db!("db.tx_rollback", "{\"lease\":${lease_json}}")?
+        parsed : Try(OkEnvelope(TxRollbackResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    ## Execute a multi-step interactive read or write transaction with a bounded
+    ## lease. Commits automatically when the callback returns `Ok`, and rolls
+    ## back automatically when the callback returns `Err`.
+    with_transaction! : TxOptions, (Tx => Try(a, TxError(app_err))) => Try(TxOutcome(a), TxError(app_err))
+    with_transaction! = |opts, run!| {
+        tx =
+            match tx_begin!(opts) {
+                Ok(t) => t
+                Err(e) => return Err(DbErr(e))
+            }
+        match run!(tx) {
+            Ok(val) =>
+                match tx_commit!(tx) {
+                    Ok(commit) => Ok({ value: val, commit })
+                    Err(e) => Err(DbErr(e))
+                }
+            Err(err) => {
+                _ = tx_rollback!(tx)
+                Err(err)
+            }
+        }
+    }
+
+    ## Like `with_transaction!`, but allows the callback to return commit-time
+    ## events to append atomically in the same transaction before `COMMIT`.
+    with_transaction_events! : TxOptions, (Tx => Try({ value : a, events : List(EventInput) }, TxError(app_err))) => Try(TxOutcome(a), TxError(app_err))
+    with_transaction_events! = |opts, run!| {
+        tx =
+            match tx_begin!(opts) {
+                Ok(t) => t
+                Err(e) => return Err(DbErr(e))
+            }
+        match run!(tx) {
+            Ok(out) =>
+                match tx_commit_with!(tx, { events: out.events, expected_revision: NullI64.Null }) {
+                    Ok(commit) => Ok({ value: out.value, commit })
+                    Err(e) => Err(DbErr(e))
+                }
+            Err(err) => {
+                _ = tx_rollback!(tx)
+                Err(err)
+            }
+        }
+    }
+
+    ## Convenience wrapper for an interactive write transaction with default bounds.
+    with_write_transaction! : (Tx => Try(a, TxError(app_err))) => Try(TxOutcome(a), TxError(app_err))
+    with_write_transaction! = |run!| with_transaction!(tx_write, run!)
+
+    ## Convenience wrapper for an interactive snapshot-isolated read transaction.
+    with_read_transaction! : (Tx => Try(a, TxError(app_err))) => Try(TxOutcome(a), TxError(app_err))
+    with_read_transaction! = |run!| with_transaction!(tx_read, run!)
 }

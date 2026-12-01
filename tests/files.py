@@ -1,6 +1,7 @@
 """Use the native asset path with range, validators, negotiated encoding and metrics."""
 import gzip
 import http.client
+import os
 from pathlib import Path
 import tempfile
 import sys
@@ -28,6 +29,20 @@ def verify(exe):
             assert fetch(Range="bytes=9999999-")[0]==416
             code,headers,b=fetch(**{"Accept-Encoding":"gzip"});assert code==200 and headers["content-encoding"]=="gzip" and gzip.decompress(b)==data
             assert "accept-encoding" in headers["vary"].lower()
+            precompressed=gzip.compress(data,compresslevel=9,mtime=123)
+            sibling=root/"sample.txt.gz"
+            sibling.write_bytes(precompressed)
+            code,encoded,b=fetch(**{"Accept-Encoding":"gzip"})
+            assert code==200 and b==precompressed and int(encoded["content-length"])==len(precompressed)
+            code,head,b=fetch(method="HEAD",**{"Accept-Encoding":"gzip"})
+            assert code==200 and not b and head["content-length"]==encoded["content-length"]
+            code,conditional,b=fetch(**{"If-None-Match":encoded["etag"],"Accept-Encoding":"gzip"})
+            assert code==304 and not b and "accept-encoding" in conditional["vary"].lower()
+            assert fetch(**{"If-None-Match":encoded["etag"],"Accept-Encoding":"identity"})[0]==200
+            assert fetch(Range="bytes=0-4",**{"Accept-Encoding":"gzip"})[2]==data[:5]
+            os.utime(sibling,(1,1))
+            _,_,streamed=fetch(**{"Accept-Encoding":"gzip"})
+            assert streamed!=precompressed and gzip.decompress(streamed)==data
             assert fetch(**{"Accept-Encoding":"identity;q=0,*;q=0"})[0]==406
             code,_,b=fetch("/metrics");assert code==200 and b"roc_web_terminations_total" in b and b"roc_web_transport_connections_high_water" in b and b.count(b"# EOF")==1
         finally:stop(proc)

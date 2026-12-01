@@ -32,17 +32,63 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 MIGRATION_FILE_RE = re.compile(r"^(\d+)_([A-Za-z0-9][A-Za-z0-9_-]*)\.sql$")
 ROC_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 ROC_TYPE_NAME_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*$")
-QUERY_NAME_RE = re.compile(r"^--\s*name:\s*([a-z][a-z0-9_]*)\s+:([a-z_]+)\s*$")
+QUERY_NAME_RE = re.compile(r"^--\s*name:\s*([a-z][a-z0-9_]*)\s+:([a-z_]+)(?:\(([^)]*)\))?\s*$")
 PARAM_ANNOT_RE = re.compile(r"^--\s*param:\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+([A-Za-z0-9_]+(?:\([A-Z][A-Za-z0-9_]*\))?)\s*$")
 COL_ANNOT_RE = re.compile(r"^--\s*col:\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+([A-Za-z0-9_]+(?:\([A-Z][A-Za-z0-9_]*\))?)\s*$")
+ROW_ANNOT_RE = re.compile(r"^--\s*row:\s*([A-Za-z0-9_]+\([A-Z][A-Za-z0-9_]*\))\s*$")
 TYPE_ANNOT_RE = re.compile(r"^--\s*type:\s*([A-Z][A-Za-z0-9_]*)\s*=\s*(.+?)\s*$")
+UNION_HEADER_RE = re.compile(
+    r"^--\s*union:\s*([A-Z][A-Za-z0-9_]*)(?:\s+on\s+([A-Za-z_][A-Za-z0-9_]*))?\s+by\s+([a-z][a-z0-9_]*)\s*$"
+)
+UNION_VARIANT_RE = re.compile(
+    r'^--\s*\|\s*([A-Z][A-Za-z0-9_]*)\s*=\s*"((?:[^"\\]|\\.)*)"\s*(?:(\(\))|\{(.*)\})?\s*$'
+)
 TYPED_JSON_RE = re.compile(r"^(Json|NullJson)\(([A-Z][A-Za-z0-9_]*)\)$")
+TYPED_UNION_RE = re.compile(r"^(Union|NullUnion)\(([A-Z][A-Za-z0-9_]*)\)$")
 DOC_ANNOT_RE = re.compile(r"^--\s*doc:\s*(.*)$")
 
 VALID_QUERY_KINDS = {"one", "many", "exec", "one_exec", "many_exec"}
 READ_KINDS = {"one", "many"}
 WRITE_KINDS = {"exec", "one_exec", "many_exec"}
 ROW_RETURNING_KINDS = {"one", "many", "one_exec", "many_exec"}
+CAPPABLE_KINDS = {"many", "many_exec"}
+MAX_QUERY_ROW_CAP = 1_000_000
+
+ROC_KEYWORDS = {
+    "and",
+    "app",
+    "as",
+    "break",
+    "crash",
+    "dbg",
+    "else",
+    "expect",
+    "exposes",
+    "exposing",
+    "for",
+    "hosted",
+    "if",
+    "import",
+    "in",
+    "interface",
+    "is",
+    "match",
+    "module",
+    "or",
+    "package",
+    "packages",
+    "platform",
+    "provides",
+    "requires",
+    "return",
+    "targets",
+    "then",
+    "try",
+    "var",
+    "when",
+    "where",
+    "while",
+}
 
 WRITE_OPCODES = {
     "OpenWrite",
@@ -199,6 +245,51 @@ class RocTypeDef:
 
 
 @dataclass(frozen=True)
+class UnionVariantField:
+    field_name: str
+    column_name: str
+    type_name: str
+
+
+@dataclass(frozen=True)
+class UnionVariant:
+    tag_name: str
+    tag_value: str
+    fields: Tuple[UnionVariantField, ...]
+    line_no: int
+
+
+@dataclass(frozen=True)
+class TableUnionDef:
+    name: str
+    table_name: Optional[str]
+    discriminator_col: str
+    variants: Tuple[UnionVariant, ...]
+    source_file: str
+    line_no: int
+
+    def payload_columns(self) -> Tuple[str, ...]:
+        cols: List[str] = []
+        seen: Set[str] = set()
+        for v in self.variants:
+            for f in v.fields:
+                if f.column_name not in seen:
+                    seen.add(f.column_name)
+                    cols.append(f.column_name)
+        return tuple(cols)
+
+    def all_columns(self) -> Tuple[str, ...]:
+        return (self.discriminator_col,) + self.payload_columns()
+
+    def column_wire_types(self) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        for v in self.variants:
+            for f in v.fields:
+                out[f.column_name] = union_col_wire_type(f.type_name)
+        return out
+
+
+@dataclass(frozen=True)
 class QueryParam:
     name: str
     type_name: str
@@ -212,6 +303,23 @@ class QueryColumn:
 
 
 @dataclass(frozen=True)
+class QueryUnionColumn:
+    field_name: str
+    wrapper: str
+    union_name: str
+    col_mapping: Tuple[Tuple[str, str], ...] = ()
+    is_row_union: bool = False
+
+
+@dataclass(frozen=True)
+class QueryUnionParamBinding:
+    param_name: str
+    wrapper: str
+    union_name: str
+    param_mapping: Tuple[Tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
 class NamedQuery:
     name: str
     kind: str
@@ -221,12 +329,17 @@ class NamedQuery:
     docs: Tuple[str, ...] = ()
     params: Tuple[QueryParam, ...] = ()
     columns: Tuple[QueryColumn, ...] = ()
+    max_rows: Optional[int] = None
+    row_union: Optional[Tuple[str, str]] = None
+    union_cols: Tuple[QueryUnionColumn, ...] = ()
+    union_param_bindings: Tuple[QueryUnionParamBinding, ...] = ()
 
 
 @dataclass(frozen=True)
 class QuerySuite:
     types: Tuple[RocTypeDef, ...]
     queries: Tuple[NamedQuery, ...]
+    unions: Tuple[TableUnionDef, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -838,6 +951,13 @@ def parse_typed_json_spec(type_name: str) -> Optional[Tuple[str, str]]:
     return None
 
 
+def parse_typed_union_spec(type_name: str) -> Optional[Tuple[str, str]]:
+    m = TYPED_UNION_RE.match(type_name)
+    if m:
+        return (m.group(1), m.group(2))
+    return None
+
+
 def base_scalar_type(type_name: str) -> str:
     spec = parse_typed_json_spec(type_name)
     if spec:
@@ -845,9 +965,124 @@ def base_scalar_type(type_name: str) -> str:
     return type_name
 
 
+def union_col_wire_type(type_name: str) -> str:
+    """Nullable wire type used to read any table-union payload column."""
+    base = base_scalar_type(type_name)
+    if base in ("I64", "NullI64"):
+        return "NullI64"
+    if base in ("F64", "NullF64"):
+        return "NullF64"
+    if base in ("Bool", "NullBool"):
+        return "NullBool"
+    if base in ("Blob", "NullBlob"):
+        return "NullBlob"
+    if base in ("Str", "NullStr", "Json", "NullJson"):
+        return "NullStr"
+    raise DbToolError(f"Unsupported union field type: {type_name}")
+
+
+def union_field_is_nullable(type_name: str) -> bool:
+    return base_scalar_type(type_name).startswith("Null")
+
+
+def union_field_roc_type_str(type_name: str) -> str:
+    """Unified Roc type for a union variant field (symmetric for reads and writes)."""
+    spec = parse_typed_json_spec(type_name)
+    if spec:
+        wrapper, target = spec
+        if wrapper == "Json":
+            return target
+        return f"[Null, Value({target})]"
+    return ROC_PARAM_TYPE[type_name]
+
+
+def sqlite_affinity_group(sql_type: str) -> Optional[str]:
+    t = (sql_type or "").strip().upper()
+    if not t:
+        return None
+    if "BOOL" in t or "INT" in t:
+        return "INT"
+    if any(k in t for k in ("REAL", "FLOA", "DOUB")):
+        return "REAL"
+    if "BLOB" in t:
+        return "BLOB"
+    if any(k in t for k in ("CHAR", "CLOB", "TEXT", "JSON")):
+        return "TEXT"
+    return None
+
+
+def roc_type_affinity_group(type_name: str) -> str:
+    base = base_scalar_type(type_name)
+    if base in ("I64", "NullI64", "Bool", "NullBool"):
+        return "INT"
+    if base in ("F64", "NullF64"):
+        return "REAL"
+    if base in ("Blob", "NullBlob"):
+        return "BLOB"
+    return "TEXT"
+
+
+def check_sqlite_type_compatible(declared_type: str, sql_type: str, where: str) -> None:
+    actual = sqlite_affinity_group(sql_type)
+    if actual is None:
+        return
+    expected = roc_type_affinity_group(declared_type)
+    if actual != expected:
+        raise DbToolError(
+            f"{where}: declared type '{declared_type}' (expects SQLite {expected}) "
+            f"is incompatible with SQLite column type '{sql_type}' ({actual})"
+        )
+
+
+def _unescape_quoted_str(raw: str, where: str) -> str:
+    out: List[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                raise DbToolError(f"{where}: trailing backslash in string literal")
+            nxt = raw[i + 1]
+            if nxt == '"':
+                out.append('"')
+            elif nxt == "\\":
+                out.append("\\")
+            elif nxt == "n":
+                out.append("\n")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt == "t":
+                out.append("\t")
+            else:
+                raise DbToolError(f"{where}: unsupported escape '\\{nxt}' in discriminator tag string")
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def normalize_type_name(
-    raw_type: str, where: str, declared_types: Optional[Set[str]] = None
+    raw_type: str,
+    where: str,
+    declared_types: Optional[Set[str]] = None,
+    declared_unions: Optional[Set[str]] = None,
+    allow_union: bool = False,
 ) -> str:
+    um = TYPED_UNION_RE.match(raw_type)
+    if um:
+        wrapper, target = um.group(1), um.group(2)
+        if not allow_union:
+            raise DbToolError(
+                f"{where}: table union type '{raw_type}' is not allowed in this position"
+            )
+        if declared_unions is not None and target not in declared_unions:
+            raise DbToolError(
+                f"{where}: '{raw_type}' references undeclared table union '{target}'; "
+                f"add '-- union: {target} [on <table>] by <discriminator_col>' above the query"
+            )
+        return f"{wrapper}({target})"
     tm = TYPED_JSON_RE.match(raw_type)
     if tm:
         wrapper, target = tm.group(1), tm.group(2)
@@ -860,8 +1095,68 @@ def normalize_type_name(
     canonical = TYPE_ALIASES.get(raw_type)
     if not canonical:
         valid = ", ".join(sorted(ROC_ROW_TYPE.keys())) + ", Json(<Type>), NullJson(<Type>)"
+        if allow_union:
+            valid += ", Union(<UnionName>), NullUnion(<UnionName>)"
         raise DbToolError(f"{where}: unknown type '{raw_type}' (valid types: {valid})")
     return canonical
+
+
+def _parse_union_fields(
+    raw_fields: str,
+    disc_col: str,
+    where: str,
+    declared_types: Set[str],
+) -> Tuple[UnionVariantField, ...]:
+    body = raw_fields.strip()
+    if not body:
+        raise DbToolError(
+            f"{where}: empty '{{}}' in union variant; omit '{{}}' or use '()' for a unit variant"
+        )
+    parts = [p.strip() for p in body.split(",")]
+    fields: List[UnionVariantField] = []
+    seen_field_names: Set[str] = set()
+    seen_col_names: Set[str] = set()
+    for part in parts:
+        if not part:
+            continue
+        m_explicit = re.match(
+            r"^([a-z][a-z0-9_]*)\s*:\s*([a-z][a-z0-9_]*)\s+([A-Za-z0-9_]+(?:\([A-Z][A-Za-z0-9_]*\))?)$",
+            part,
+        )
+        m_short = re.match(
+            r"^([a-z][a-z0-9_]*)\s+([A-Za-z0-9_]+(?:\([A-Z][A-Za-z0-9_]*\))?)$",
+            part,
+        )
+        if m_explicit:
+            fname, cname, raw_t = m_explicit.group(1), m_explicit.group(2), m_explicit.group(3)
+        elif m_short:
+            fname = m_short.group(1)
+            cname = fname
+            raw_t = m_short.group(2)
+        else:
+            raise DbToolError(
+                f"{where}: malformed union variant field '{part}' "
+                f"(expected '<field>: <sql_col> <Type>' or '<sql_col> <Type>')"
+            )
+        if fname in ROC_KEYWORDS:
+            raise DbToolError(f"{where}: union field name '{fname}' is a reserved Roc keyword")
+        if cname in ROC_KEYWORDS:
+            raise DbToolError(f"{where}: union column name '{cname}' is a reserved Roc keyword")
+        if cname == disc_col:
+            raise DbToolError(
+                f"{where}: union variant field '{fname}' cannot map to discriminator column '{disc_col}'"
+            )
+        if fname in seen_field_names:
+            raise DbToolError(f"{where}: duplicate field name '{fname}' in union variant")
+        if cname in seen_col_names:
+            raise DbToolError(f"{where}: duplicate SQL column '{cname}' in union variant")
+        norm_t = normalize_type_name(raw_t, where, declared_types=declared_types, allow_union=False)
+        seen_field_names.add(fname)
+        seen_col_names.add(cname)
+        fields.append(UnionVariantField(field_name=fname, column_name=cname, type_name=norm_t))
+    if not fields:
+        raise DbToolError(f"{where}: union variant '{{...}}' declared zero fields")
+    return tuple(fields)
 
 
 def discover_query_files(queries_path: Path) -> List[Path]:
@@ -879,10 +1174,12 @@ def parse_query_suite(queries_path: Path) -> QuerySuite:
     files = discover_query_files(queries_path)
     type_defs: List[RocTypeDef] = []
     seen_types: Dict[str, str] = {}
+    union_defs: List[TableUnionDef] = []
+    seen_unions: Dict[str, str] = {}
     parsed: List[NamedQuery] = []
     seen_names: Dict[str, str] = {}
 
-    # First pass collects all '-- type: Name = Expr' declarations across query files
+    # Pass 1a: collect all '-- type: Name = Expr' declarations across query files
     for qfile in files:
         lines = qfile.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n")
         for idx, line in enumerate(lines, start=1):
@@ -905,10 +1202,127 @@ def parse_query_suite(queries_path: Path) -> QuerySuite:
 
     declared_type_names = set(seen_types.keys())
 
+    # Pass 1b: collect all '-- union: Name [on table] by disc_col' declarations and variants
+    for qfile in files:
+        lines = qfile.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n")
+        active_header: Optional[Tuple[str, Optional[str], str, int]] = None
+        active_variants: List[UnionVariant] = []
+        active_tag_names: Set[str] = set()
+        active_tag_values: Set[str] = set()
+        active_col_wire: Dict[str, Tuple[str, str]] = {}
+
+        def finish_union() -> None:
+            nonlocal active_header, active_variants, active_tag_names, active_tag_values, active_col_wire
+            if active_header is None:
+                return
+            uname, utable, udisc, uline = active_header
+            if not active_variants:
+                raise DbToolError(
+                    f"{qfile}:{uline}: union '{uname}' must declare at least one '-- | Tag = \"value\"' variant"
+                )
+            union_defs.append(
+                TableUnionDef(
+                    name=uname,
+                    table_name=utable,
+                    discriminator_col=udisc,
+                    variants=tuple(active_variants),
+                    source_file=str(qfile),
+                    line_no=uline,
+                )
+            )
+            active_header = None
+            active_variants = []
+            active_tag_names = set()
+            active_tag_values = set()
+            active_col_wire = {}
+
+        for idx, line in enumerate(lines, start=1):
+            stripped = line.strip()
+            if stripped.startswith("-- union:") or stripped.startswith("--union:"):
+                finish_union()
+                mu = UNION_HEADER_RE.match(stripped)
+                if not mu:
+                    raise DbToolError(
+                        f"{qfile}:{idx}: malformed '-- union:' declaration: '{stripped}' "
+                        f"(expected '-- union: PascalName [on table_name] by disc_col')"
+                    )
+                uname, utable, udisc = mu.group(1), mu.group(2), mu.group(3)
+                if udisc in ROC_KEYWORDS:
+                    raise DbToolError(
+                        f"{qfile}:{idx}: discriminator column '{udisc}' is a reserved Roc keyword"
+                    )
+                if uname in seen_types:
+                    raise DbToolError(
+                        f"{qfile}:{idx}: union name '{uname}' collides with '-- type:' declared at {seen_types[uname]}"
+                    )
+                if uname in seen_unions:
+                    raise DbToolError(
+                        f"{qfile}:{idx}: duplicate union declaration '{uname}' "
+                        f"(previously defined at {seen_unions[uname]})"
+                    )
+                seen_unions[uname] = f"{qfile}:{idx}"
+                active_header = (uname, utable, udisc, idx)
+                continue
+
+            if re.match(r"^--\s*\|", stripped):
+                if active_header is None:
+                    raise DbToolError(
+                        f"{qfile}:{idx}: union variant line '{stripped}' without preceding '-- union:' declaration"
+                    )
+                mv = UNION_VARIANT_RE.match(stripped)
+                if not mv:
+                    raise DbToolError(
+                        f"{qfile}:{idx}: malformed union variant: '{stripped}' "
+                        f"(expected '-- | TagName = \"tag_value\"' or '-- | TagName = \"tag_value\" {{ field: col Type }}')"
+                    )
+                tag_name = mv.group(1)
+                tag_value = _unescape_quoted_str(mv.group(2), f"{qfile}:{idx}")
+                raw_fields = mv.group(4)
+                if tag_name in active_tag_names:
+                    raise DbToolError(
+                        f"{qfile}:{idx}: duplicate variant tag '{tag_name}' in union '{active_header[0]}'"
+                    )
+                if tag_value in active_tag_values:
+                    raise DbToolError(
+                        f"{qfile}:{idx}: duplicate discriminator value '{tag_value}' in union '{active_header[0]}'"
+                    )
+                fields: Tuple[UnionVariantField, ...] = ()
+                if raw_fields is not None:
+                    fields = _parse_union_fields(
+                        raw_fields, active_header[2], f"{qfile}:{idx}", declared_type_names
+                    )
+                for f in fields:
+                    wtype = union_col_wire_type(f.type_name)
+                    if f.column_name in active_col_wire:
+                        prev_w, prev_t = active_col_wire[f.column_name]
+                        if prev_w != wtype:
+                            raise DbToolError(
+                                f"{qfile}:{idx}: union '{active_header[0]}' column '{f.column_name}' "
+                                f"has incompatible types across variants ('{prev_t}' -> {prev_w} vs '{f.type_name}' -> {wtype})"
+                            )
+                    else:
+                        active_col_wire[f.column_name] = (wtype, f.type_name)
+                active_tag_names.add(tag_name)
+                active_tag_values.add(tag_value)
+                active_variants.append(
+                    UnionVariant(tag_name=tag_name, tag_value=tag_value, fields=fields, line_no=idx)
+                )
+                continue
+
+            if active_header is not None:
+                finish_union()
+
+        finish_union()
+
+    declared_union_names = set(seen_unions.keys())
+
+    # Pass 2: parse named queries
     for qfile in files:
         lines = qfile.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n")
         current_name: Optional[str] = None
         current_kind: Optional[str] = None
+        current_max_rows: Optional[int] = None
+        current_row_union: Optional[Tuple[str, str]] = None
         current_line = 0
         current_docs: List[str] = []
         current_params: List[QueryParam] = []
@@ -916,9 +1330,10 @@ def parse_query_suite(queries_path: Path) -> QuerySuite:
         current_cols: List[QueryColumn] = []
         current_col_names: Set[str] = set()
         sql_lines: List[str] = []
+        in_union_block = False
 
         def finish_current() -> None:
-            nonlocal current_name, current_kind, current_line, current_docs
+            nonlocal current_name, current_kind, current_max_rows, current_row_union, current_line, current_docs
             nonlocal current_params, current_param_names, current_cols, current_col_names, sql_lines
             if current_name is None:
                 stray = normalize_sql_text("\n".join(sql_lines))
@@ -952,10 +1367,14 @@ def parse_query_suite(queries_path: Path) -> QuerySuite:
                     docs=tuple(current_docs),
                     params=tuple(current_params),
                     columns=tuple(current_cols),
+                    max_rows=current_max_rows,
+                    row_union=current_row_union,
                 )
             )
             current_name = None
             current_kind = None
+            current_max_rows = None
+            current_row_union = None
             current_line = 0
             current_docs = []
             current_params = []
@@ -966,7 +1385,18 @@ def parse_query_suite(queries_path: Path) -> QuerySuite:
 
         for idx, line in enumerate(lines, start=1):
             stripped = line.strip()
+            if in_union_block:
+                if re.match(r"^--\s*\|", stripped):
+                    continue
+                in_union_block = False
+
             if stripped.startswith("-- type:") or stripped.startswith("--type:"):
+                finish_current()
+                continue
+
+            if stripped.startswith("-- union:") or stripped.startswith("--union:"):
+                finish_current()
+                in_union_block = True
                 continue
 
             if stripped.startswith("-- name:") or stripped.startswith("--name:"):
@@ -975,14 +1405,35 @@ def parse_query_suite(queries_path: Path) -> QuerySuite:
                 if not m:
                     raise DbToolError(
                         f"{qfile}:{idx}: malformed '-- name:' header: '{stripped}' "
-                        f"(expected '-- name: <snake_case> :<one|many|exec|one_exec|many_exec>')"
+                        f"(expected '-- name: <snake_case> :<one|many|many(N)|exec|one_exec|many_exec|many_exec(N)>')"
                     )
-                qname, qkind = m.group(1), m.group(2)
+                qname, qkind, raw_cap = m.group(1), m.group(2), m.group(3)
+                if qname in ROC_KEYWORDS:
+                    raise DbToolError(f"{qfile}:{idx}: query name '{qname}' is a reserved Roc keyword")
                 if qkind not in VALID_QUERY_KINDS:
                     raise DbToolError(
                         f"{qfile}:{idx}: invalid query kind ':{qkind}' "
                         f"(expected one of {', '.join(sorted(VALID_QUERY_KINDS))})"
                     )
+                max_rows: Optional[int] = None
+                if raw_cap is not None:
+                    if qkind not in CAPPABLE_KINDS:
+                        raise DbToolError(
+                            f"{qfile}:{idx}: row cap '({raw_cap})' is only supported on ':many(N)' and ':many_exec(N)'"
+                        )
+                    cap_s = raw_cap.strip()
+                    if not cap_s.isdigit():
+                        raise DbToolError(
+                            f"{qfile}:{idx}: invalid row cap '({raw_cap})' on ':{qkind}'; "
+                            f"expected an integer between 1 and {MAX_QUERY_ROW_CAP}"
+                        )
+                    cap_val = int(cap_s)
+                    if cap_val < 1 or cap_val > MAX_QUERY_ROW_CAP:
+                        raise DbToolError(
+                            f"{qfile}:{idx}: row cap {cap_val} out of range on ':{qkind}'; "
+                            f"expected between 1 and {MAX_QUERY_ROW_CAP}"
+                        )
+                    max_rows = cap_val
                 if qname in seen_names:
                     raise DbToolError(
                         f"{qfile}:{idx}: duplicate query name '{qname}' (previously defined at {seen_names[qname]})"
@@ -990,6 +1441,8 @@ def parse_query_suite(queries_path: Path) -> QuerySuite:
                 seen_names[qname] = f"{qfile}:{idx}"
                 current_name = qname
                 current_kind = qkind
+                current_max_rows = max_rows
+                current_row_union = None
                 current_line = idx
                 continue
 
@@ -1001,9 +1454,19 @@ def parse_query_suite(queries_path: Path) -> QuerySuite:
                         raise DbToolError(
                             f"{qfile}:{idx}: parameter name '{pname}' must be snake_case"
                         )
+                    if pname in ROC_KEYWORDS:
+                        raise DbToolError(
+                            f"{qfile}:{idx}: parameter name '{pname}' is a reserved Roc keyword"
+                        )
                     if pname in current_param_names:
                         raise DbToolError(f"{qfile}:{idx}: duplicate '-- param: {pname}'")
-                    ptype = normalize_type_name(mp.group(2), f"{qfile}:{idx}", declared_type_names)
+                    ptype = normalize_type_name(
+                        mp.group(2),
+                        f"{qfile}:{idx}",
+                        declared_types=declared_type_names,
+                        declared_unions=declared_union_names,
+                        allow_union=True,
+                    )
                     current_param_names.add(pname)
                     current_params.append(QueryParam(name=pname, type_name=ptype))
                     continue
@@ -1015,11 +1478,40 @@ def parse_query_suite(queries_path: Path) -> QuerySuite:
                         raise DbToolError(
                             f"{qfile}:{idx}: column override name '{cname}' must be snake_case"
                         )
+                    if cname in ROC_KEYWORDS:
+                        raise DbToolError(
+                            f"{qfile}:{idx}: column override name '{cname}' is a reserved Roc keyword"
+                        )
                     if cname in current_col_names:
                         raise DbToolError(f"{qfile}:{idx}: duplicate '-- col: {cname}'")
-                    ctype = normalize_type_name(mc.group(2), f"{qfile}:{idx}", declared_type_names)
+                    ctype = normalize_type_name(
+                        mc.group(2),
+                        f"{qfile}:{idx}",
+                        declared_types=declared_type_names,
+                        declared_unions=declared_union_names,
+                        allow_union=True,
+                    )
                     current_col_names.add(cname)
                     current_cols.append(QueryColumn(name=cname, type_name=ctype, inferred=False))
+                    continue
+
+                mr = ROW_ANNOT_RE.match(stripped)
+                if mr:
+                    if current_row_union is not None:
+                        raise DbToolError(f"{qfile}:{idx}: duplicate '-- row:' annotation on query '{current_name}'")
+                    rtype = normalize_type_name(
+                        mr.group(1),
+                        f"{qfile}:{idx}",
+                        declared_types=declared_type_names,
+                        declared_unions=declared_union_names,
+                        allow_union=True,
+                    )
+                    uspec = parse_typed_union_spec(rtype)
+                    if not uspec:
+                        raise DbToolError(
+                            f"{qfile}:{idx}: '-- row:' requires Union(<UnionName>) or NullUnion(<UnionName>), got '{rtype}'"
+                        )
+                    current_row_union = uspec
                     continue
 
                 md = DOC_ANNOT_RE.match(stripped)
@@ -1027,7 +1519,11 @@ def parse_query_suite(queries_path: Path) -> QuerySuite:
                     current_docs.append(md.group(1).strip())
                     continue
 
-                if stripped.startswith("-- param:") or stripped.startswith("-- col:"):
+                if (
+                    stripped.startswith("-- param:")
+                    or stripped.startswith("-- col:")
+                    or stripped.startswith("-- row:")
+                ):
                     raise DbToolError(f"{qfile}:{idx}: malformed annotation: '{stripped}'")
 
             if stripped or sql_lines:
@@ -1036,7 +1532,7 @@ def parse_query_suite(queries_path: Path) -> QuerySuite:
 
         finish_current()
 
-    return QuerySuite(types=tuple(type_defs), queries=tuple(parsed))
+    return QuerySuite(types=tuple(type_defs), queries=tuple(parsed), unions=tuple(union_defs))
 
 
 def parse_named_queries(queries_path: Path) -> List[NamedQuery]:
@@ -1236,12 +1732,119 @@ def infer_column_type(
     return "Str"
 
 
+def resolve_result_column_info(
+    col_name: str,
+    sql: str,
+    schema_tables: Dict[str, Dict[str, TableColumnInfo]],
+    ref_tables: List[str],
+    aliases: Dict[str, str],
+) -> Optional[TableColumnInfo]:
+    cleaned = strip_sql_comments_and_strings(sql)
+    select_head = cleaned
+    m_sel = re.search(r"\bSELECT\b(.*?)\bFROM\b", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    if m_sel:
+        select_head = m_sel.group(1)
+
+    m_qual_alias = re.search(
+        rf"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s+AS\s+{re.escape(col_name)}\b",
+        select_head,
+        flags=re.IGNORECASE,
+    )
+    if m_qual_alias:
+        qual, src_col = m_qual_alias.group(1), m_qual_alias.group(2)
+        tname = aliases.get(qual)
+        if tname and src_col in schema_tables.get(tname, {}):
+            return schema_tables[tname][src_col]
+
+    m_qual_direct = re.search(
+        rf"\b([A-Za-z_][A-Za-z0-9_]*)\.{re.escape(col_name)}\b",
+        select_head,
+        flags=re.IGNORECASE,
+    )
+    if m_qual_direct:
+        qual = m_qual_direct.group(1)
+        tname = aliases.get(qual)
+        if tname and col_name in schema_tables.get(tname, {}):
+            return schema_tables[tname][col_name]
+
+    matches = [
+        schema_tables[tname][col_name]
+        for tname in ref_tables
+        if col_name in schema_tables.get(tname, {})
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def validate_table_unions_against_schema(
+    unions: Sequence[TableUnionDef],
+    schema_tables: Dict[str, Dict[str, TableColumnInfo]],
+) -> None:
+    """Validate every '-- union: Name on table by disc_col' declaration against migrated SQLite tables."""
+    for u in unions:
+        if not u.table_name:
+            continue
+        loc = f"{u.source_file}:{u.line_no} (union {u.name})"
+        if u.table_name not in schema_tables:
+            raise DbToolError(
+                f"{loc}: union '{u.name}' references unknown table '{u.table_name}'"
+            )
+        tcols = schema_tables[u.table_name]
+        if u.discriminator_col not in tcols:
+            raise DbToolError(
+                f"{loc}: discriminator column '{u.discriminator_col}' does not exist on table '{u.table_name}'"
+            )
+        check_sqlite_type_compatible(
+            "Str",
+            tcols[u.discriminator_col].sql_type,
+            f"{loc}: discriminator column '{u.discriminator_col}' on '{u.table_name}'",
+        )
+
+        # Count how many variants use each payload column
+        col_variant_count: Dict[str, int] = {}
+        for v in u.variants:
+            for f in v.fields:
+                col_variant_count[f.column_name] = col_variant_count.get(f.column_name, 0) + 1
+                if f.column_name not in tcols:
+                    raise DbToolError(
+                        f"{u.source_file}:{v.line_no}: union '{u.name}' variant '{v.tag_name}' "
+                        f"references unknown column '{f.column_name}' on table '{u.table_name}'"
+                    )
+                col_info = tcols[f.column_name]
+                check_sqlite_type_compatible(
+                    f.type_name,
+                    col_info.sql_type,
+                    f"{u.source_file}:{v.line_no}: union '{u.name}' variant '{v.tag_name}' "
+                    f"field '{f.field_name}' (column '{f.column_name}')",
+                )
+
+        num_variants = len(u.variants)
+        for col_name, used_by in col_variant_count.items():
+            if used_by < num_variants:
+                col_info = tcols[col_name]
+                if col_info.notnull:
+                    unused_tags = [
+                        v.tag_name
+                        for v in u.variants
+                        if all(f.column_name != col_name for f in v.fields)
+                    ]
+                    raise DbToolError(
+                        f"{loc}: column '{col_name}' on table '{u.table_name}' is NOT NULL, "
+                        f"but variant(s) {', '.join(unused_tags)} do not use it "
+                        f"(variant-specific columns must be nullable)"
+                    )
+
+
 def check_queries_against_db(
-    conn: sqlite3.Connection, queries: Sequence[NamedQuery]
+    conn: sqlite3.Connection,
+    queries: Sequence[NamedQuery],
+    unions: Sequence[TableUnionDef] = (),
 ) -> List[NamedQuery]:
     """
-    Validate every annotated named query against a live migrated SQLite database
-    via EXPLAIN + rolled-back SAVEPOINT execution, and resolve complete typed columns.
+    Validate every annotated named query (and any table-union definitions) against
+    a live migrated SQLite database via EXPLAIN + rolled-back SAVEPOINT execution,
+    and resolve complete typed columns and union mappings.
     """
     schema_raw = introspect_schema(conn)["tables"]
     schema_tables: Dict[str, Dict[str, TableColumnInfo]] = {}
@@ -1257,6 +1860,9 @@ def check_queries_against_db(
             for c in tinfo["columns"]
         }
 
+    unions_by_name: Dict[str, TableUnionDef] = {u.name: u for u in unions}
+    validate_table_unions_against_schema(unions, schema_tables)
+
     known_tables = set(schema_tables.keys())
     checked: List[NamedQuery] = []
 
@@ -1269,23 +1875,87 @@ def check_queries_against_db(
                 f"use named parameters like ':id'"
             )
 
-        declared_map = {p.name: p.type_name for p in q.params}
         sql_param_set = set(sql_params)
-        declared_set = set(declared_map.keys())
+        claimed_sql_params: Dict[str, str] = {}
+        union_param_bindings: List[QueryUnionParamBinding] = []
+        dummy_bindings: Dict[str, Any] = {}
 
-        missing_decls = [p for p in sql_params if p not in declared_set]
+        for p in q.params:
+            uspec = parse_typed_union_spec(p.type_name)
+            if uspec:
+                wrapper, uname = uspec
+                if uname not in unions_by_name:
+                    raise DbToolError(f"{loc}: parameter '{p.name}' references undeclared union '{uname}'")
+                u = unions_by_name[uname]
+                u_cols = u.all_columns()
+                prefixed = [(c, f"{p.name}_{c}") for c in u_cols]
+                bare = [(c, c) for c in u_cols]
+                prefixed_present = [ph for _, ph in prefixed if ph in sql_param_set]
+                bare_present = [ph for _, ph in bare if ph in sql_param_set]
+
+                if len(prefixed_present) == len(u_cols):
+                    chosen = prefixed
+                elif len(bare_present) == len(u_cols):
+                    chosen = bare
+                else:
+                    if prefixed_present:
+                        missing = [f":{ph}" for _, ph in prefixed if ph not in sql_param_set]
+                        raise DbToolError(
+                            f"{loc}: union parameter '{p.name}' ({uname}) is missing SQL parameter(s): "
+                            f"{', '.join(missing)}"
+                        )
+                    missing_bare = [f":{ph}" for _, ph in bare if ph not in sql_param_set]
+                    missing_pref = [f":{ph}" for _, ph in prefixed if ph not in sql_param_set]
+                    raise DbToolError(
+                        f"{loc}: union parameter '{p.name}' ({uname}) must bind every column of '{uname}' "
+                        f"in SQL; missing {', '.join(missing_bare)} (or prefixed {', '.join(missing_pref)})"
+                    )
+
+                for _ucol, ph in chosen:
+                    if ph in claimed_sql_params:
+                        raise DbToolError(
+                            f"{loc}: SQL parameter ':{ph}' is claimed by both '{claimed_sql_params[ph]}' "
+                            f"and union parameter '{p.name}'; use prefixed placeholders ':{p.name}_<col>'"
+                        )
+                    claimed_sql_params[ph] = p.name
+
+                union_param_bindings.append(
+                    QueryUnionParamBinding(
+                        param_name=p.name,
+                        wrapper=wrapper,
+                        union_name=uname,
+                        param_mapping=tuple(chosen),
+                    )
+                )
+
+                # Build valid typed dummy bindings using variant 0 (active fields typed, others NULL)
+                v0 = u.variants[0]
+                v0_fields = {f.column_name: f.type_name for f in v0.fields}
+                for ucol, ph in chosen:
+                    if ucol == u.discriminator_col:
+                        dummy_bindings[ph] = v0.tag_value
+                    elif ucol in v0_fields:
+                        dummy_bindings[ph] = DUMMY_SQLITE_VALUE[base_scalar_type(v0_fields[ucol])]
+                    else:
+                        dummy_bindings[ph] = None
+            else:
+                if p.name not in sql_param_set:
+                    raise DbToolError(
+                        f"{loc}: declared parameter(s) not referenced in SQL: {p.name}"
+                    )
+                if p.name in claimed_sql_params:
+                    raise DbToolError(
+                        f"{loc}: SQL parameter ':{p.name}' collides with union parameter '{claimed_sql_params[p.name]}'"
+                    )
+                claimed_sql_params[p.name] = p.name
+                dummy_bindings[p.name] = DUMMY_SQLITE_VALUE[base_scalar_type(p.type_name)]
+
+        missing_decls = [p for p in sql_params if p not in claimed_sql_params]
         if missing_decls:
             raise DbToolError(
                 f"{loc}: SQL references undeclared parameter(s): {', '.join(missing_decls)}. "
                 f"Add '-- param: <name> <Type>' annotations."
             )
-        unused_decls = [p.name for p in q.params if p.name not in sql_param_set]
-        if unused_decls:
-            raise DbToolError(
-                f"{loc}: declared parameter(s) not referenced in SQL: {', '.join(unused_decls)}"
-            )
-
-        dummy_bindings = {p.name: DUMMY_SQLITE_VALUE[base_scalar_type(p.type_name)] for p in q.params}
 
         # Step 1: Compile & bytecode-inspect with EXPLAIN (zero side effects!)
         try:
@@ -1340,6 +2010,10 @@ def check_queries_against_db(
             raise DbToolError(
                 f"{loc}: ':{q.kind}' query returned 0 columns (missing SELECT or RETURNING clause)"
             )
+        if q.kind == "exec" and (q.row_union is not None or q.columns):
+            raise DbToolError(
+                f"{loc}: ':exec' statement cannot declare '-- row:' or '-- col:' result annotations"
+            )
 
         seen_cols: Set[str] = set()
         for cname in col_names:
@@ -1354,18 +2028,130 @@ def check_queries_against_db(
                 )
             seen_cols.add(cname)
 
-        override_map = {c.name: c.type_name for c in q.columns}
-        for cname in override_map:
+        ref_tables, left_joined, aliases = extract_referenced_tables(q.sql, known_tables)
+
+        # Partition '-- col:' annotations into scalar/JSON overrides vs table-union collapses
+        scalar_overrides: Dict[str, str] = {}
+        union_col_specs: List[Tuple[str, str, str]] = []
+        for c in q.columns:
+            uspec = parse_typed_union_spec(c.type_name)
+            if uspec:
+                union_col_specs.append((c.name, uspec[0], uspec[1]))
+            else:
+                scalar_overrides[c.name] = c.type_name
+
+        if q.row_union is not None and (scalar_overrides or union_col_specs):
+            raise DbToolError(
+                f"{loc}: '-- row: {q.row_union[0]}({q.row_union[1]})' cannot be combined with '-- col:' annotations"
+            )
+
+        resolved_union_cols: List[QueryUnionColumn] = []
+        consumed_by_union: Dict[str, Tuple[str, str]] = {}  # result_col -> (union_label, wire_type)
+
+        def bind_union_result_columns(
+            field_name: str, wrapper: str, uname: str, is_row_union: bool
+        ) -> QueryUnionColumn:
+            if uname not in unions_by_name:
+                raise DbToolError(f"{loc}: references undeclared union '{uname}'")
+            u = unions_by_name[uname]
+            u_cols = u.all_columns()
+            wire_map = u.column_wire_types()
+            label = f"-- row: {wrapper}({uname})" if is_row_union else f"-- col: {field_name} {wrapper}({uname})"
+
+            if not is_row_union and field_name:
+                prefixed = [(c, f"{field_name}_{c}") for c in u_cols]
+                bare = [(c, c) for c in u_cols]
+                if all(rc in seen_cols for _, rc in prefixed):
+                    chosen = prefixed
+                elif all(rc in seen_cols for _, rc in bare):
+                    chosen = bare
+                else:
+                    if any(rc in seen_cols for _, rc in prefixed):
+                        missing = [rc for _, rc in prefixed if rc not in seen_cols]
+                        raise DbToolError(
+                            f"{loc}: {label} is missing result column(s): {', '.join(missing)}"
+                        )
+                    missing_bare = [rc for _, rc in bare if rc not in seen_cols]
+                    raise DbToolError(
+                        f"{loc}: {label} requires result column(s) {', '.join(missing_bare)} "
+                        f"(returned: {col_names})"
+                    )
+            else:
+                bare = [(c, c) for c in u_cols]
+                missing = [rc for _, rc in bare if rc not in seen_cols]
+                if missing:
+                    raise DbToolError(
+                        f"{loc}: {label} requires result column(s) {', '.join(missing)} "
+                        f"(returned: {col_names})"
+                    )
+                extra = [c for c in col_names if c not in set(u_cols)]
+                if extra:
+                    raise DbToolError(
+                        f"{loc}: {label} returned unmapped extra column(s) {extra}; "
+                        f"select only {list(u_cols)} or use '-- col: <field> {wrapper}({uname})'"
+                    )
+                chosen = bare
+
+            for ucol, rcol in chosen:
+                if rcol in consumed_by_union:
+                    raise DbToolError(
+                        f"{loc}: result column '{rcol}' is claimed by both '{consumed_by_union[rcol][0]}' and '{label}'"
+                    )
+                if rcol in scalar_overrides:
+                    raise DbToolError(
+                        f"{loc}: result column '{rcol}' is part of '{label}' and cannot also have '-- col: {rcol}'"
+                    )
+                expected_wire = "NullStr" if ucol == u.discriminator_col else wire_map[ucol]
+                col_info = resolve_result_column_info(rcol, q.sql, schema_tables, ref_tables, aliases)
+                if col_info is not None:
+                    check_sqlite_type_compatible(
+                        expected_wire,
+                        col_info.sql_type,
+                        f"{loc}: {label} column '{rcol}'",
+                    )
+                consumed_by_union[rcol] = (label, expected_wire)
+
+            return QueryUnionColumn(
+                field_name=field_name,
+                wrapper=wrapper,
+                union_name=uname,
+                col_mapping=tuple(chosen),
+                is_row_union=is_row_union,
+            )
+
+        if q.row_union is not None:
+            resolved_union_cols.append(
+                bind_union_result_columns("", q.row_union[0], q.row_union[1], is_row_union=True)
+            )
+        else:
+            for fname, wrapper, uname in union_col_specs:
+                resolved_union_cols.append(
+                    bind_union_result_columns(fname, wrapper, uname, is_row_union=False)
+                )
+
+        remaining_non_union_cols = {c for c in col_names if c not in consumed_by_union}
+        for uc in resolved_union_cols:
+            if not uc.is_row_union and uc.field_name in remaining_non_union_cols:
+                raise DbToolError(
+                    f"{loc}: union field '{uc.field_name}' collides with returned non-union column '{uc.field_name}'"
+                )
+
+        for cname in scalar_overrides:
             if cname not in seen_cols:
                 raise DbToolError(
                     f"{loc}: '-- col: {cname}' does not match any returned column {col_names}"
                 )
 
-        ref_tables, left_joined, aliases = extract_referenced_tables(q.sql, known_tables)
         resolved_cols: List[QueryColumn] = []
         for cname in col_names:
-            if cname in override_map:
-                resolved_cols.append(QueryColumn(name=cname, type_name=override_map[cname], inferred=False))
+            if cname in consumed_by_union:
+                resolved_cols.append(
+                    QueryColumn(name=cname, type_name=consumed_by_union[cname][1], inferred=False)
+                )
+            elif cname in scalar_overrides:
+                resolved_cols.append(
+                    QueryColumn(name=cname, type_name=scalar_overrides[cname], inferred=False)
+                )
             else:
                 inferred_t = infer_column_type(cname, q.sql, schema_tables, ref_tables, left_joined, aliases)
                 resolved_cols.append(QueryColumn(name=cname, type_name=inferred_t, inferred=True))
@@ -1380,17 +2166,21 @@ def check_queries_against_db(
                 docs=q.docs,
                 params=q.params,
                 columns=tuple(resolved_cols),
+                max_rows=q.max_rows,
+                row_union=q.row_union,
+                union_cols=tuple(resolved_union_cols),
+                union_param_bindings=tuple(union_param_bindings),
             )
         )
 
     return checked
 
 
-def check_project(
+def check_project_full(
     migrations_dir: Path,
     queries_path: Optional[Path] = None,
     ledger_path: Optional[Path] = None,
-) -> Tuple[List[Migration], List[NamedQuery], Dict[str, Any], List[RocTypeDef]]:
+) -> Tuple[List[Migration], List[NamedQuery], Dict[str, Any], List[RocTypeDef], List[TableUnionDef]]:
     migrations = load_migrations(migrations_dir)
     if ledger_path is not None:
         ledger = verify_ledger_against_migrations(ledger_path, migrations)
@@ -1399,17 +2189,30 @@ def check_project(
 
     queries: List[NamedQuery] = []
     type_defs: List[RocTypeDef] = []
+    union_defs: List[TableUnionDef] = []
     if queries_path is not None:
         suite = parse_query_suite(queries_path)
         type_defs = list(suite.types)
+        union_defs = list(suite.unions)
         conn = sqlite3.connect(":memory:", isolation_level=None)
         try:
             ensure_internal_schema(conn, is_memory=True)
             apply_migrations(conn, migrations, verify_each_step=True)
-            queries = check_queries_against_db(conn, suite.queries)
+            queries = check_queries_against_db(conn, suite.queries, unions=suite.unions)
         finally:
             conn.close()
 
+    return migrations, queries, ledger, type_defs, union_defs
+
+
+def check_project(
+    migrations_dir: Path,
+    queries_path: Optional[Path] = None,
+    ledger_path: Optional[Path] = None,
+) -> Tuple[List[Migration], List[NamedQuery], Dict[str, Any], List[RocTypeDef]]:
+    migrations, queries, ledger, type_defs, _union_defs = check_project_full(
+        migrations_dir, queries_path, ledger_path
+    )
     return migrations, queries, ledger, type_defs
 
 
@@ -1420,6 +2223,12 @@ def check_project(
 
 def snake_to_pascal(name: str) -> str:
     return "".join(part.capitalize() for part in name.split("_") if part)
+
+
+def pascal_to_snake(name: str) -> str:
+    s1 = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    s2 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1)
+    return s2.lower()
 
 
 def roc_str_literal(s: str) -> str:
@@ -1435,6 +2244,12 @@ def roc_str_literal(s: str) -> str:
 
 
 def roc_param_type_str(ptype: str) -> str:
+    uspec = parse_typed_union_spec(ptype)
+    if uspec:
+        wrapper, target = uspec
+        if wrapper == "Union":
+            return target
+        return f"[Null, Value({target})]"
     spec = parse_typed_json_spec(ptype)
     if spec:
         wrapper, target = spec
@@ -1445,6 +2260,12 @@ def roc_param_type_str(ptype: str) -> str:
 
 
 def roc_row_type_str(ctype: str) -> str:
+    uspec = parse_typed_union_spec(ctype)
+    if uspec:
+        wrapper, target = uspec
+        if wrapper == "Union":
+            return target
+        return f"[Null, Value({target})]"
     spec = parse_typed_json_spec(ctype)
     if spec:
         wrapper, target = spec
@@ -1466,14 +2287,29 @@ def query_has_typed_json_columns(q: NamedQuery) -> bool:
     return any(parse_typed_json_spec(c.type_name) is not None for c in q.columns)
 
 
+def query_needs_row_conversion(q: NamedQuery) -> bool:
+    return q.kind in ROW_RETURNING_KINDS and (
+        query_has_typed_json_columns(q) or len(q.union_cols) > 0
+    )
+
+
 def roc_param_expr(pname: str, ptype: str) -> str:
     expr = f"params.{pname}"
+    return _roc_scalar_or_json_param_expr(expr, ptype, indent="                ")
+
+
+def _roc_scalar_or_json_param_expr(expr: str, ptype: str, indent: str) -> str:
     spec = parse_typed_json_spec(ptype)
     if spec:
         wrapper, _target = spec
         if wrapper == "Json":
             return f"Db.Param.Json(Encoding.Json.to_str({expr}))"
-        return f"match {expr} {{\n                    Null => Db.Param.Null\n                    Value(v) => Db.Param.Json(Encoding.Json.to_str(v))\n                }}"
+        return (
+            f"match {expr} {{\n"
+            f"{indent}    Null => Db.Param.Null\n"
+            f"{indent}    Value(v) => Db.Param.Json(Encoding.Json.to_str(v))\n"
+            f"{indent}}}"
+        )
     if ptype == "I64":
         return f"Db.Param.Int({expr})"
     if ptype == "F64":
@@ -1493,6 +2329,198 @@ def roc_param_expr(pname: str, ptype: str) -> str:
     raise DbToolError(f"Unsupported param type for Roc codegen: {ptype}")
 
 
+def _emit_table_union_roc(lines: List[str], u: TableUnionDef) -> None:
+    usnake = pascal_to_snake(u.name)
+    payload_cols = u.payload_columns()
+    wire_types = u.column_wire_types()
+
+    # 1. Domain tag union type
+    lines.append(f"    {u.name} : [")
+    for v in u.variants:
+        if not v.fields:
+            lines.append(f"        {v.tag_name},")
+        else:
+            lines.append(f"        {v.tag_name}({{")
+            for f in v.fields:
+                lines.append(f"            {f.field_name} : {union_field_roc_type_str(f.type_name)},")
+            lines.append("        }),")
+    lines.append("    ]")
+    lines.append("")
+
+    # 2. Wire record type (all columns nullable on the wire for uniform decoding & foreign-field guards)
+    lines.append(f"    {u.name}Wire : {{")
+    lines.append(f"        {u.discriminator_col} : Db.NullStr,")
+    for col in payload_cols:
+        lines.append(f"        {col} : {ROC_ROW_TYPE[wire_types[col]]},")
+    lines.append("    }")
+    lines.append("")
+
+    # 3. Encoded parameter record type (safe writes from any variant)
+    lines.append(f"    {u.name}Params : {{")
+    lines.append(f"        {u.discriminator_col} : Db.Param,")
+    for col in payload_cols:
+        lines.append(f"        {col} : Db.Param,")
+    lines.append("    }")
+    lines.append("")
+
+    # 4. Strict discriminator + foreign-field guarded decoder
+    lines.append(f"    decode_{usnake}_wire : {u.name}Wire -> Try({u.name}, Db.DbError)")
+    lines.append(f"    decode_{usnake}_wire = |wire| {{")
+    lines.append("        disc =")
+    lines.append(f"            match wire.{u.discriminator_col} {{")
+    lines.append(
+        f'                Null => return Err(DecodeError("union \'{u.name}\': discriminator column \'{u.discriminator_col}\' is NULL"))'
+    )
+    lines.append("                Value(tag) => tag")
+    lines.append("            }")
+    for v_idx, v in enumerate(u.variants):
+        cond_kw = "if" if v_idx == 0 else "} else if"
+        lines.append(f"        {cond_kw} disc == {roc_str_literal(v.tag_value)} {{")
+        used_cols = {f.column_name for f in v.fields}
+        for col in payload_cols:
+            if col not in used_cols:
+                lines.append(f"            if !wire.{col}.is_null() {{")
+                err_msg = (
+                    f"union '{u.name}' variant '{v.tag_name}' ('{v.tag_value}'): "
+                    f"unexpected non-NULL value in column '{col}'"
+                )
+                lines.append(f"                return Err(DecodeError({roc_str_literal(err_msg)}))")
+                lines.append("            }")
+        for f in v.fields:
+            jspec = parse_typed_json_spec(f.type_name)
+            if jspec:
+                jwrap, jtarget = jspec
+                if jwrap == "Json":
+                    null_msg = (
+                        f"union '{u.name}' variant '{v.tag_name}' ('{v.tag_value}'): "
+                        f"required column '{f.column_name}' (field '{f.field_name}') is NULL"
+                    )
+                    bad_prefix = (
+                        f"union '{u.name}' variant '{v.tag_name}' ('{v.tag_value}'): "
+                        f"column '{f.column_name}' (field '{f.field_name}'): "
+                    )
+                    lines.append(f"            val_{f.field_name} =")
+                    lines.append(f"                match wire.{f.column_name} {{")
+                    lines.append(f"                    Null => return Err(DecodeError({roc_str_literal(null_msg)}))")
+                    lines.append("                    Value(raw_col) => {")
+                    lines.append(f"                        parsed_{f.field_name} : Try({jtarget}, [InvalidJson(Str)])")
+                    lines.append(f"                        parsed_{f.field_name} = Encoding.Json.parse(raw_col)")
+                    lines.append(f"                        match parsed_{f.field_name} {{")
+                    lines.append("                            Ok(parsed_val) => parsed_val")
+                    lines.append(
+                        f"                            Err(InvalidJson(msg)) => return Err(DecodeError({roc_str_literal(bad_prefix)[:-1]}${{msg}}\"))"
+                    )
+                    lines.append("                        }")
+                    lines.append("                    }")
+                    lines.append("                }")
+                else:
+                    bad_prefix = (
+                        f"union '{u.name}' variant '{v.tag_name}' ('{v.tag_value}'): "
+                        f"column '{f.column_name}' (field '{f.field_name}'): "
+                    )
+                    lines.append(f"            val_{f.field_name} =")
+                    lines.append(f"                match wire.{f.column_name} {{")
+                    lines.append("                    Null => Null")
+                    lines.append("                    Value(raw_col) => {")
+                    lines.append(f"                        parsed_{f.field_name} : Try({jtarget}, [InvalidJson(Str)])")
+                    lines.append(f"                        parsed_{f.field_name} = Encoding.Json.parse(raw_col)")
+                    lines.append(f"                        match parsed_{f.field_name} {{")
+                    lines.append("                            Ok(parsed_val) => Value(parsed_val)")
+                    lines.append(
+                        f"                            Err(InvalidJson(msg)) => return Err(DecodeError({roc_str_literal(bad_prefix)[:-1]}${{msg}}\"))"
+                    )
+                    lines.append("                        }")
+                    lines.append("                    }")
+                    lines.append("                }")
+            elif union_field_is_nullable(f.type_name):
+                lines.append(f"            val_{f.field_name} = wire.{f.column_name}")
+            else:
+                null_msg = (
+                    f"union '{u.name}' variant '{v.tag_name}' ('{v.tag_value}'): "
+                    f"required column '{f.column_name}' (field '{f.field_name}') is NULL"
+                )
+                lines.append(f"            val_{f.field_name} =")
+                lines.append(f"                match wire.{f.column_name} {{")
+                lines.append(f"                    Null => return Err(DecodeError({roc_str_literal(null_msg)}))")
+                lines.append("                    Value(v) => v")
+                lines.append("                }")
+        if not v.fields:
+            lines.append(f"            Ok({v.tag_name})")
+        else:
+            lines.append(f"            Ok({v.tag_name}({{")
+            for f in v.fields:
+                lines.append(f"                {f.field_name}: val_{f.field_name},")
+            lines.append("            }))")
+    lines.append("        } else {")
+    lines.append(
+        f'            Err(DecodeError("union \'{u.name}\': unknown tag \'${{disc}}\' in column \'{u.discriminator_col}\'"))'
+    )
+    lines.append("        }")
+    lines.append("    }")
+    lines.append("")
+
+    # 5. Nullable union decoder (e.g. LEFT JOIN -> NullUnion(U))
+    lines.append(f"    decode_{usnake}_opt_wire : {u.name}Wire -> Try([Null, Value({u.name})], Db.DbError)")
+    lines.append(f"    decode_{usnake}_opt_wire = |wire|")
+    lines.append(f"        match wire.{u.discriminator_col} {{")
+    lines.append("            Null => {")
+    for col in payload_cols:
+        lines.append(f"                if !wire.{col}.is_null() {{")
+        err_msg = (
+            f"union '{u.name}': NULL discriminator column '{u.discriminator_col}' "
+            f"with non-NULL value in column '{col}'"
+        )
+        lines.append(f"                    return Err(DecodeError({roc_str_literal(err_msg)}))")
+        lines.append("                }")
+    lines.append("                Ok(Null)")
+    lines.append("            }")
+    lines.append("            Value(_) => {")
+    lines.append(f"                decoded = decode_{usnake}_wire(wire)?")
+    lines.append("                Ok(Value(decoded))")
+    lines.append("            }")
+    lines.append("        }")
+    lines.append("")
+
+    # 6. Safe exhaustive variant-to-params encoder (zeros/NULLs all inactive variant columns)
+    lines.append(f"    encode_{usnake}_params : {u.name} -> {u.name}Params")
+    lines.append(f"    encode_{usnake}_params = |u|")
+    lines.append("        match u {")
+    for v in u.variants:
+        pat = v.tag_name if not v.fields else f"{v.tag_name}(payload)"
+        lines.append(f"            {pat} => {{")
+        lines.append(f"                {u.discriminator_col}: Db.Param.Text({roc_str_literal(v.tag_value)}),")
+        col_to_field = {f.column_name: f for f in v.fields}
+        for col in payload_cols:
+            if col in col_to_field:
+                f = col_to_field[col]
+                pexpr = _roc_scalar_or_json_param_expr(
+                    f"payload.{f.field_name}", f.type_name, indent="                    "
+                )
+                if "\n" in pexpr:
+                    lines.append(f"                {col}:")
+                    lines.append(f"                    {pexpr},")
+                else:
+                    lines.append(f"                {col}: {pexpr},")
+            else:
+                lines.append(f"                {col}: Db.Param.Null,")
+        lines.append("            }")
+    lines.append("        }")
+    lines.append("")
+
+    # 7. Optional variant-to-params encoder (for NullUnion parameters)
+    lines.append(f"    encode_{usnake}_opt_params : [Null, Value({u.name})] -> {u.name}Params")
+    lines.append(f"    encode_{usnake}_opt_params = |opt|")
+    lines.append("        match opt {")
+    lines.append("            Null => {")
+    lines.append(f"                {u.discriminator_col}: Db.Param.Null,")
+    for col in payload_cols:
+        lines.append(f"                {col}: Db.Param.Null,")
+    lines.append("            }")
+    lines.append(f"            Value(u) => encode_{usnake}_params(u)")
+    lines.append("        }")
+    lines.append("")
+
+
 def generate_roc_module(
     module_name: str,
     db_import: str,
@@ -1500,6 +2528,7 @@ def generate_roc_module(
     queries: Sequence[NamedQuery],
     schema_sha256: str,
     type_defs: Sequence[RocTypeDef] = (),
+    union_defs: Sequence[TableUnionDef] = (),
 ) -> str:
     if not re.match(r"^[A-Z][A-Za-z0-9_]*$", module_name):
         raise DbToolError(f"Module name '{module_name}' must be PascalCase (e.g. TaskQueries)")
@@ -1513,11 +2542,30 @@ def generate_roc_module(
         f"{module_name} :: [].{{",
     ]
 
-    # 0. Declared Nested JSON / Tag-Union Domain Types
+    # 0a. Declared Nested JSON / Tag-Union Domain Types
     if type_defs:
         for td in type_defs:
             lines.append(f"    {td.name} : {td.expr}")
             lines.append("")
+
+    # 0b. Declared Discriminator-Backed Multi-Column Table Tag Unions
+    if union_defs:
+        for u in union_defs:
+            _emit_table_union_roc(lines, u)
+
+    # 0c. Helper for queries that enforce a native per-request max_rows cap
+    needs_capped_helper = any(
+        q.kind == "one_exec" or q.max_rows is not None for q in queries
+    )
+    if needs_capped_helper:
+        lines.append("    encode_capped_statement_json : Db.Statement, I64 -> Try(Str, Db.DbError)")
+        lines.append("    encode_capped_statement_json = |st, max_rows| {")
+        lines.append("        sql_json = Encoding.Json.to_str(st.sql)")
+        lines.append("        params_json = Db.encode_params_json(st.params)?")
+        lines.append("        max_json = Encoding.Json.to_str(max_rows)")
+        lines.append('        Ok("{\\"sql\\":${sql_json},\\"params\\":${params_json},\\"max_rows\\":${max_json}}")')
+        lines.append("    }")
+        lines.append("")
 
     # 1. Embedded Migration Specifications (usable with Db.migrate!)
     lines.append("    migrations : List(Db.MigrationSpec)")
@@ -1559,19 +2607,45 @@ def generate_roc_module(
         else:
             params_type = "()"
 
-        # Row type alias (and WireRow + converter when typed JSON columns are present)
+        # Row type alias (and WireRow + converter when typed JSON or table unions are present)
         row_type = f"{pascal}Row"
-        has_typed_json = q.kind in ROW_RETURNING_KINDS and query_has_typed_json_columns(q)
-        wire_row_type = f"{pascal}WireRow" if has_typed_json else row_type
+        needs_conv = query_needs_row_conversion(q)
+        wire_row_type = f"{pascal}WireRow" if needs_conv else row_type
 
         if q.kind in ROW_RETURNING_KINDS:
-            lines.append(f"    {row_type} : {{")
-            for c in q.columns:
-                lines.append(f"        {c.name} : {roc_row_type_str(c.type_name)},")
-            lines.append("    }")
-            lines.append("")
+            if q.row_union is not None:
+                rwrap, runion = q.row_union
+                rtype_expr = runion if rwrap == "Union" else f"[Null, Value({runion})]"
+                lines.append(f"    {row_type} : {rtype_expr}")
+                lines.append("")
+            elif q.union_cols:
+                consumed_cols: Set[str] = set()
+                disc_col_to_uc: Dict[str, QueryUnionColumn] = {}
+                for uc in q.union_cols:
+                    for idx_m, (_ucol, rcol) in enumerate(uc.col_mapping):
+                        consumed_cols.add(rcol)
+                        if idx_m == 0:
+                            disc_col_to_uc[rcol] = uc
+                lines.append(f"    {row_type} : {{")
+                for c in q.columns:
+                    if c.name in disc_col_to_uc:
+                        uc = disc_col_to_uc[c.name]
+                        utype = uc.union_name if uc.wrapper == "Union" else f"[Null, Value({uc.union_name})]"
+                        lines.append(f"        {uc.field_name} : {utype},")
+                    elif c.name in consumed_cols:
+                        continue
+                    else:
+                        lines.append(f"        {c.name} : {roc_row_type_str(c.type_name)},")
+                lines.append("    }")
+                lines.append("")
+            else:
+                lines.append(f"    {row_type} : {{")
+                for c in q.columns:
+                    lines.append(f"        {c.name} : {roc_row_type_str(c.type_name)},")
+                lines.append("    }")
+                lines.append("")
 
-            if has_typed_json:
+            if needs_conv:
                 lines.append(f"    {wire_row_type} : {{")
                 for c in q.columns:
                     lines.append(f"        {c.name} : {roc_wire_row_type_str(c.type_name)},")
@@ -1579,55 +2653,113 @@ def generate_roc_module(
                 lines.append("")
 
                 lines.append(f"    convert_{q.name}_row : {wire_row_type} -> Try({row_type}, Db.DbError)")
-                lines.append(f"    convert_{q.name}_row = |wire| {{")
-                for c in q.columns:
-                    spec = parse_typed_json_spec(c.type_name)
-                    if not spec:
-                        continue
-                    wrapper, target = spec
-                    if wrapper == "Json":
-                        lines.append(f"        parsed_{c.name} : Try({target}, [InvalidJson(Str)])")
-                        lines.append(f"        parsed_{c.name} = Encoding.Json.parse(wire.{c.name})")
-                        lines.append(f"        val_{c.name} =")
-                        lines.append(f"            match parsed_{c.name} {{")
-                        lines.append("                Ok(v) => v")
-                        lines.append(f"                Err(InvalidJson(msg)) => return Err(DecodeError(\"column '{c.name}': ${{msg}}\"))")
-                        lines.append("            }")
-                    else:
-                        lines.append(f"        val_{c.name} =")
-                        lines.append(f"            match wire.{c.name} {{")
-                        lines.append("                Null => Null")
-                        lines.append("                Value(raw_col) => {")
-                        lines.append(f"                    parsed_{c.name} : Try({target}, [InvalidJson(Str)])")
-                        lines.append(f"                    parsed_{c.name} = Encoding.Json.parse(raw_col)")
-                        lines.append(f"                    match parsed_{c.name} {{")
-                        lines.append("                        Ok(v) => Value(v)")
-                        lines.append(f"                        Err(InvalidJson(msg)) => return Err(DecodeError(\"column '{c.name}': ${{msg}}\"))")
-                        lines.append("                    }")
-                        lines.append("                }")
-                        lines.append("            }")
-                lines.append("        Ok({")
-                for c in q.columns:
-                    if parse_typed_json_spec(c.type_name):
-                        lines.append(f"            {c.name}: val_{c.name},")
-                    else:
-                        lines.append(f"            {c.name}: wire.{c.name},")
-                lines.append("        })")
-                lines.append("    }")
-                lines.append("")
+                if q.row_union is not None:
+                    uc = q.union_cols[0]
+                    usnake = pascal_to_snake(uc.union_name)
+                    dec_fn = f"decode_{usnake}_wire" if uc.wrapper == "Union" else f"decode_{usnake}_opt_wire"
+                    lines.append(f"    convert_{q.name}_row = |wire|")
+                    lines.append(f"        {dec_fn}({{")
+                    for ucol, rcol in uc.col_mapping:
+                        lines.append(f"            {ucol}: wire.{rcol},")
+                    lines.append("        })")
+                    lines.append("")
+                else:
+                    consumed_cols = set()
+                    disc_col_to_uc = {}
+                    for uc in q.union_cols:
+                        for idx_m, (_ucol, rcol) in enumerate(uc.col_mapping):
+                            consumed_cols.add(rcol)
+                            if idx_m == 0:
+                                disc_col_to_uc[rcol] = uc
+                    lines.append(f"    convert_{q.name}_row = |wire| {{")
+                    for c in q.columns:
+                        if c.name in consumed_cols:
+                            continue
+                        spec = parse_typed_json_spec(c.type_name)
+                        if not spec:
+                            continue
+                        wrapper, target = spec
+                        if wrapper == "Json":
+                            lines.append(f"        parsed_{c.name} : Try({target}, [InvalidJson(Str)])")
+                            lines.append(f"        parsed_{c.name} = Encoding.Json.parse(wire.{c.name})")
+                            lines.append(f"        val_{c.name} =")
+                            lines.append(f"            match parsed_{c.name} {{")
+                            lines.append("                Ok(v) => v")
+                            lines.append(f"                Err(InvalidJson(msg)) => return Err(DecodeError(\"column '{c.name}': ${{msg}}\"))")
+                            lines.append("            }")
+                        else:
+                            lines.append(f"        val_{c.name} =")
+                            lines.append(f"            match wire.{c.name} {{")
+                            lines.append("                Null => Null")
+                            lines.append("                Value(raw_col) => {")
+                            lines.append(f"                    parsed_{c.name} : Try({target}, [InvalidJson(Str)])")
+                            lines.append(f"                    parsed_{c.name} = Encoding.Json.parse(raw_col)")
+                            lines.append(f"                    match parsed_{c.name} {{")
+                            lines.append("                        Ok(v) => Value(v)")
+                            lines.append(f"                        Err(InvalidJson(msg)) => return Err(DecodeError(\"column '{c.name}': ${{msg}}\"))")
+                            lines.append("                    }")
+                            lines.append("                }")
+                            lines.append("            }")
+                    for uc in q.union_cols:
+                        usnake = pascal_to_snake(uc.union_name)
+                        dec_fn = f"decode_{usnake}_wire" if uc.wrapper == "Union" else f"decode_{usnake}_opt_wire"
+                        lines.append(f"        val_{uc.field_name} = {dec_fn}({{")
+                        for ucol, rcol in uc.col_mapping:
+                            lines.append(f"            {ucol}: wire.{rcol},")
+                        lines.append("        })?")
+                    lines.append("        Ok({")
+                    for c in q.columns:
+                        if c.name in disc_col_to_uc:
+                            uc = disc_col_to_uc[c.name]
+                            lines.append(f"            {uc.field_name}: val_{uc.field_name},")
+                        elif c.name in consumed_cols:
+                            continue
+                        elif parse_typed_json_spec(c.type_name):
+                            lines.append(f"            {c.name}: val_{c.name},")
+                        else:
+                            lines.append(f"            {c.name}: wire.{c.name},")
+                    lines.append("        })")
+                    lines.append("    }")
+                    lines.append("")
 
-        # Pure Db.Statement builder (usable standalone or inside Db.command!)
+        # Pure Db.Statement builder (usable standalone or inside Db.command! / Db.tx_*)
         lines.append(f"    stmt_{q.name} : {params_type} -> Db.Statement")
         if has_params:
-            lines.append(f"    stmt_{q.name} = |params|")
-            lines.append("        Db.stmt(")
-            lines.append(f"            {roc_str_literal(sql_compact)},")
-            lines.append("            [")
-            for p in q.params:
-                expr = roc_param_expr(p.name, p.type_name)
-                lines.append(f"                ({roc_str_literal(p.name)}, {expr}),")
-            lines.append("            ],")
-            lines.append("        )")
+            union_param_map = {ub.param_name: ub for ub in q.union_param_bindings}
+            if union_param_map:
+                lines.append(f"    stmt_{q.name} = |params| {{")
+                for ub in q.union_param_bindings:
+                    usnake = pascal_to_snake(ub.union_name)
+                    enc_fn = (
+                        f"encode_{usnake}_params"
+                        if ub.wrapper == "Union"
+                        else f"encode_{usnake}_opt_params"
+                    )
+                    lines.append(f"        u_{ub.param_name} = {enc_fn}(params.{ub.param_name})")
+                lines.append("        Db.stmt(")
+                lines.append(f"            {roc_str_literal(sql_compact)},")
+                lines.append("            [")
+                for p in q.params:
+                    if p.name in union_param_map:
+                        ub = union_param_map[p.name]
+                        for ucol, ph in ub.param_mapping:
+                            lines.append(f"                ({roc_str_literal(ph)}, u_{ub.param_name}.{ucol}),")
+                    else:
+                        expr = roc_param_expr(p.name, p.type_name)
+                        lines.append(f"                ({roc_str_literal(p.name)}, {expr}),")
+                lines.append("            ],")
+                lines.append("        )")
+                lines.append("    }")
+            else:
+                lines.append(f"    stmt_{q.name} = |params|")
+                lines.append("        Db.stmt(")
+                lines.append(f"            {roc_str_literal(sql_compact)},")
+                lines.append("            [")
+                for p in q.params:
+                    expr = roc_param_expr(p.name, p.type_name)
+                    lines.append(f"                ({roc_str_literal(p.name)}, {expr}),")
+                lines.append("            ],")
+                lines.append("        )")
         else:
             lines.append(f"    stmt_{q.name} = ||")
             lines.append(f"        Db.stmt({roc_str_literal(sql_compact)}, [])")
@@ -1640,32 +2772,51 @@ def generate_roc_module(
             lines.append(f"        parsed : Try(Db.OkEnvelope(Db.QueryResult({wire_row_type})), [InvalidJson(Str)])")
             lines.append("        parsed = Encoding.Json.parse(raw)")
             lines.append("        match parsed {")
-            if not has_typed_json:
+            if not needs_conv and q.max_rows is None:
                 lines.append("            Ok(env) => Ok(env.ok)")
             else:
                 lines.append("            Ok(env) => {")
-                lines.append(f"                init : Try(List({row_type}), Db.DbError)")
-                lines.append("                init = Ok([])")
-                lines.append("                rows = env.ok.rows.fold(")
-                lines.append("                    init,")
-                lines.append("                    |acc, w|")
-                lines.append("                        match acc {")
-                lines.append("                            Err(e) => Err(e)")
-                lines.append("                            Ok(list) =>")
-                lines.append(f"                                match convert_{q.name}_row(w) {{")
-                lines.append("                                    Ok(r) => Ok(list.append(r))")
-                lines.append("                                    Err(e) => Err(e)")
-                lines.append("                                }")
-                lines.append("                        },")
-                lines.append("                )?")
-                lines.append("                Ok({ rows, row_count: env.ok.row_count, cursor: env.ok.cursor })")
+                if q.max_rows is not None:
+                    lines.append(f"                if env.ok.rows.len() > {q.max_rows} {{")
+                    lines.append(
+                        f'                    return Err(LimitExceeded("result_rows_limit: query \'{q.name}\' returned ${{env.ok.rows.len().to_str()}} rows; cap is {q.max_rows}"))'
+                    )
+                    lines.append("                }")
+                if not needs_conv:
+                    lines.append("                Ok(env.ok)")
+                else:
+                    lines.append(f"                init : Try(List({row_type}), Db.DbError)")
+                    lines.append("                init = Ok([])")
+                    lines.append("                rows = env.ok.rows.fold(")
+                    lines.append("                    init,")
+                    lines.append("                    |acc, w|")
+                    lines.append("                        match acc {")
+                    lines.append("                            Err(e) => Err(e)")
+                    lines.append("                            Ok(list) =>")
+                    lines.append(f"                                match convert_{q.name}_row(w) {{")
+                    lines.append("                                    Ok(r) => Ok(list.append(r))")
+                    lines.append("                                    Err(e) => Err(e)")
+                    lines.append("                                }")
+                    lines.append("                        },")
+                    lines.append("                )?")
+                    lines.append("                Ok({ rows, row_count: env.ok.row_count, cursor: env.ok.cursor })")
                 lines.append("            }")
             lines.append("            Err(InvalidJson(msg)) => Err(DecodeError(msg))")
             lines.append("        }")
             lines.append("    }")
             lines.append("")
             lines.append(f"    {q.name}! : {params_type} => Try(Db.QueryResult({row_type}), Db.DbError)")
-            if has_params:
+            if q.max_rows is not None:
+                arg = "params" if has_params else ""
+                call_arg = "params" if has_params else ""
+                lines.append(f"    {q.name}! = |{arg}| {{")
+                lines.append(
+                    f"        req_json = encode_capped_statement_json(stmt_{q.name}({call_arg}), {q.max_rows})?"
+                )
+                lines.append('        ok_raw = Db.perform_db!("db.query", req_json)?')
+                lines.append(f"        decode_{q.name}_result(ok_raw)")
+                lines.append("    }")
+            elif has_params:
                 lines.append(f"    {q.name}! = |params| Db.query_with!(stmt_{q.name}(params), decode_{q.name}_result)")
             else:
                 lines.append(f"    {q.name}! = || Db.query_with!(stmt_{q.name}(), decode_{q.name}_result)")
@@ -1681,7 +2832,7 @@ def generate_roc_module(
             lines.append(f"            parsed : Try(Db.OkEnvelope({{ row : {wire_row_type}, cursor : Db.Cursor }}), [InvalidJson(Str)])")
             lines.append("            parsed = Encoding.Json.parse(raw)")
             lines.append("            match parsed {")
-            if not has_typed_json:
+            if not needs_conv:
                 lines.append("                Ok(env) => Ok({ row: Found(env.ok.row), cursor: env.ok.cursor })")
             else:
                 lines.append("                Ok(env) => {")
@@ -1714,39 +2865,58 @@ def generate_roc_module(
             lines.append(f"        parsed : Try(Db.OkEnvelope(Db.ExecManyResult({wire_row_type})), [InvalidJson(Str)])")
             lines.append("        parsed = Encoding.Json.parse(raw)")
             lines.append("        match parsed {")
-            if not has_typed_json:
+            if not needs_conv and q.max_rows is None:
                 lines.append("            Ok(env) => Ok(env.ok)")
             else:
                 lines.append("            Ok(env) => {")
-                lines.append(f"                init : Try(List({row_type}), Db.DbError)")
-                lines.append("                init = Ok([])")
-                lines.append("                rows = env.ok.rows.fold(")
-                lines.append("                    init,")
-                lines.append("                    |acc, w|")
-                lines.append("                        match acc {")
-                lines.append("                            Err(e) => Err(e)")
-                lines.append("                            Ok(list) =>")
-                lines.append(f"                                match convert_{q.name}_row(w) {{")
-                lines.append("                                    Ok(r) => Ok(list.append(r))")
-                lines.append("                                    Err(e) => Err(e)")
-                lines.append("                                }")
-                lines.append("                        },")
-                lines.append("                )?")
-                lines.append("                Ok({")
-                lines.append("                    changes: env.ok.changes,")
-                lines.append("                    last_insert_rowid: env.ok.last_insert_rowid,")
-                lines.append("                    rows,")
-                lines.append("                    revision: env.ok.revision,")
-                lines.append("                    epoch: env.ok.epoch,")
-                lines.append("                    events: env.ok.events,")
-                lines.append("                })")
+                if q.max_rows is not None:
+                    lines.append(f"                if env.ok.rows.len() > {q.max_rows} {{")
+                    lines.append(
+                        f'                    return Err(LimitExceeded("result_rows_limit: query \'{q.name}\' returned ${{env.ok.rows.len().to_str()}} rows; cap is {q.max_rows}"))'
+                    )
+                    lines.append("                }")
+                if not needs_conv:
+                    lines.append("                Ok(env.ok)")
+                else:
+                    lines.append(f"                init : Try(List({row_type}), Db.DbError)")
+                    lines.append("                init = Ok([])")
+                    lines.append("                rows = env.ok.rows.fold(")
+                    lines.append("                    init,")
+                    lines.append("                    |acc, w|")
+                    lines.append("                        match acc {")
+                    lines.append("                            Err(e) => Err(e)")
+                    lines.append("                            Ok(list) =>")
+                    lines.append(f"                                match convert_{q.name}_row(w) {{")
+                    lines.append("                                    Ok(r) => Ok(list.append(r))")
+                    lines.append("                                    Err(e) => Err(e)")
+                    lines.append("                                }")
+                    lines.append("                        },")
+                    lines.append("                )?")
+                    lines.append("                Ok({")
+                    lines.append("                    changes: env.ok.changes,")
+                    lines.append("                    last_insert_rowid: env.ok.last_insert_rowid,")
+                    lines.append("                    rows,")
+                    lines.append("                    revision: env.ok.revision,")
+                    lines.append("                    epoch: env.ok.epoch,")
+                    lines.append("                    events: env.ok.events,")
+                    lines.append("                })")
                 lines.append("            }")
             lines.append("            Err(InvalidJson(msg)) => Err(DecodeError(msg))")
             lines.append("        }")
             lines.append("    }")
             lines.append("")
             lines.append(f"    {q.name}! : {params_type} => Try(Db.ExecManyResult({row_type}), Db.DbError)")
-            if has_params:
+            if q.max_rows is not None:
+                arg = "params" if has_params else ""
+                call_arg = "params" if has_params else ""
+                lines.append(f"    {q.name}! = |{arg}| {{")
+                lines.append(
+                    f"        req_json = encode_capped_statement_json(stmt_{q.name}({call_arg}), {q.max_rows})?"
+                )
+                lines.append('        ok_raw = Db.perform_db!("db.exec", req_json)?')
+                lines.append(f"        decode_{q.name}_result(ok_raw)")
+                lines.append("    }")
+            elif has_params:
                 lines.append(
                     f"    {q.name}! = |params| Db.exec_returning_with!(stmt_{q.name}(params), decode_{q.name}_result)"
                 )
@@ -1763,9 +2933,14 @@ def generate_roc_module(
             lines.append("        parsed = Encoding.Json.parse(raw)")
             lines.append("        match parsed {")
             lines.append("            Ok(env) => {")
+            lines.append("                if env.ok.rows.len() > 1 {")
+            lines.append(
+                f'                    return Err(LimitExceeded("result_rows_limit: query \'{q.name}\' (:one_exec) returned ${{env.ok.rows.len().to_str()}} rows; expected at most 1"))'
+            )
+            lines.append("                }")
             lines.append("                row =")
             lines.append("                    match env.ok.rows.first() {")
-            if not has_typed_json:
+            if not needs_conv:
                 lines.append("                        Ok(r) => Found(r)")
             else:
                 lines.append("                        Ok(w) => Found(convert_" + q.name + "_row(w)?)")
@@ -1785,14 +2960,15 @@ def generate_roc_module(
             lines.append("    }")
             lines.append("")
             lines.append(f"    {q.name}! : {params_type} => Try(Db.ExecOneResult({row_type}), Db.DbError)")
-            if has_params:
-                lines.append(
-                    f"    {q.name}! = |params| Db.exec_returning_one_with!(stmt_{q.name}(params), decode_{q.name}_result)"
-                )
-            else:
-                lines.append(
-                    f"    {q.name}! = || Db.exec_returning_one_with!(stmt_{q.name}(), decode_{q.name}_result)"
-                )
+            arg = "params" if has_params else ""
+            call_arg = "params" if has_params else ""
+            lines.append(f"    {q.name}! = |{arg}| {{")
+            lines.append(
+                f"        req_json = encode_capped_statement_json(stmt_{q.name}({call_arg}), 1)?"
+            )
+            lines.append('        ok_raw = Db.perform_db!("db.exec", req_json)?')
+            lines.append(f"        decode_{q.name}_result(ok_raw)")
+            lines.append("    }")
             lines.append("")
 
     while lines and lines[-1] == "":
@@ -1960,7 +3136,9 @@ def rehearse_migrations(
         if ledger_path is not None
         else build_ledger(migrations)
     )
-    parsed_queries = parse_named_queries(queries_path) if queries_path is not None else []
+    parsed_suite = parse_query_suite(queries_path) if queries_path is not None else None
+    parsed_queries = list(parsed_suite.queries) if parsed_suite is not None else []
+    parsed_unions = list(parsed_suite.unions) if parsed_suite is not None else []
 
     report: Dict[str, Any] = {
         "ok": True,
@@ -2008,7 +3186,11 @@ def rehearse_migrations(
             schema = introspect_schema(conn)
             if schema["schema_sha256"] != expected_ledger["schema_sha256"]:
                 raise DbToolError("Clean rehearsal schema_sha256 diverged from expected ledger")
-            checked_q = check_queries_against_db(conn, parsed_queries) if parsed_queries else []
+            checked_q = (
+                check_queries_against_db(conn, parsed_queries, unions=parsed_unions)
+                if (parsed_queries or parsed_unions)
+                else []
+            )
             clean_hash_1 = compute_db_content_sha256(conn)
         finally:
             conn.close()
@@ -2074,8 +3256,8 @@ def rehearse_migrations(
                         "Upgraded DB schema_sha256 differs from clean migration schema_sha256 "
                         f"(upgraded={schema['schema_sha256']}, clean={expected_ledger['schema_sha256']})"
                     )
-                if parsed_queries:
-                    check_queries_against_db(conn, parsed_queries)
+                if parsed_queries or parsed_unions:
+                    check_queries_against_db(conn, parsed_queries, unions=parsed_unions)
                 up_hash_1 = compute_db_content_sha256(conn)
             finally:
                 conn.close()
@@ -2137,8 +3319,8 @@ def rehearse_migrations(
                                     f"Strict append-only seeded upgrade violation: table '{tname}' "
                                     f"dropped from {bcnt} to {a_counts.get(tname, 0)}"
                                 )
-                    if parsed_queries:
-                        check_queries_against_db(c, parsed_queries)
+                    if parsed_queries or parsed_unions:
+                        check_queries_against_db(c, parsed_queries, unions=parsed_unions)
                     chash = compute_db_content_sha256(c)
                     return (
                         {
@@ -2602,7 +3784,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         if args.command == "check":
-            migrations, queries, ledger, type_defs = check_project(
+            migrations, queries, ledger, type_defs, union_defs = check_project_full(
                 args.migrations, args.queries, args.ledger
             )
             payload = {
@@ -2611,28 +3793,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "schema_version": ledger["schema_version"],
                 "schema_sha256": ledger["schema_sha256"],
                 "types": [dataclasses.asdict(t) for t in type_defs],
+                "unions": [dataclasses.asdict(u) for u in union_defs],
                 "queries": [
                     {
                         "name": q.name,
                         "kind": q.kind,
+                        "max_rows": q.max_rows,
+                        "row_union": list(q.row_union) if q.row_union else None,
                         "params": [dataclasses.asdict(p) for p in q.params],
                         "columns": [dataclasses.asdict(c) for c in q.columns],
+                        "union_cols": [dataclasses.asdict(uc) for uc in q.union_cols],
                     }
                     for q in queries
                 ],
             }
             for m in payload["migrations"]:
                 m["path"] = str(m["path"])
+            union_summary = f", {len(union_defs)} union(s)" if union_defs else ""
             emit_output(
                 payload,
                 args.json,
                 f"OK: {len(migrations)} migration(s) (v{ledger['schema_version']}, "
-                f"schema={ledger['schema_sha256'][:12]}), {len(type_defs)} type(s), {len(queries)} checked query/queries.",
+                f"schema={ledger['schema_sha256'][:12]}), {len(type_defs)} type(s){union_summary}, {len(queries)} checked query/queries.",
             )
             return 0
 
         if args.command == "generate":
-            migrations, queries, ledger, type_defs = check_project(
+            migrations, queries, ledger, type_defs, union_defs = check_project_full(
                 args.migrations, args.queries, args.ledger
             )
             module_name = args.module or args.out.stem
@@ -2643,6 +3830,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 queries=queries,
                 schema_sha256=ledger["schema_sha256"],
                 type_defs=type_defs,
+                union_defs=union_defs,
             )
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(roc_src, encoding="utf-8")
@@ -2653,14 +3841,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "db_import": args.db_import,
                 "migrations": len(migrations),
                 "types": len(type_defs),
+                "unions": len(union_defs),
                 "queries": len(queries),
                 "schema_sha256": ledger["schema_sha256"],
             }
+            union_summary = f", {len(union_defs)} union(s)" if union_defs else ""
             emit_output(
                 payload,
                 args.json,
                 f"Generated {args.out} (module {module_name}, {len(migrations)} migration(s), "
-                f"{len(type_defs)} type(s), {len(queries)} query/queries).",
+                f"{len(type_defs)} type(s){union_summary}, {len(queries)} query/queries).",
             )
             return 0
 

@@ -83,6 +83,52 @@ Effects := [].{
 		duration_ms : U64,
 	}
 
+	## True binary-safe operating-system path representation.
+	##
+	## Valid Unicode paths use the single canonical `Utf8(Str)` tag across all
+	## platforms. Non-UTF-8 Unix byte sequences (`UnixBytes`) and unpaired
+	## Windows UTF-16 code units (`WindowsU16s`) roundtrip losslessly through
+	## rooted filesystem and path effects without forcing lossy UTF-8 conversion.
+	OsPath : [
+		Utf8(Str),
+		UnixBytes(List(U8)),
+		WindowsU16s(List(U16)),
+	]
+
+	## Outgoing HTTP(S) streaming download into a rooted file.
+	HttpDownloadRequest : {
+		method : Str,
+		url : Str,
+		headers : List(Header),
+		body : HttpBody,
+		root : OsPath,
+		path : OsPath,
+		connect_timeout_ms : U64,
+		timeout_ms : U64,
+		max_bytes : U64,
+		max_header_bytes : U64,
+		follow_redirects : Bool,
+		max_redirects : U64,
+		ca_bundle : [Some(Str), None],
+		overwrite : Bool,
+		create_dirs : Bool,
+		sync : Bool,
+		only_on_2xx : Bool,
+		expected_sha256 : [Some(Str), None],
+	}
+
+	HttpDownloadResponse : {
+		status : U16,
+		effective_url : Str,
+		headers : List(Header),
+		path : Str,
+		os_path : OsPath,
+		bytes : U64,
+		sha256 : Str,
+		redirects : U64,
+		duration_ms : U64,
+	}
+
 	## Rooted filesystem types.
 	FileKind : [File, Dir, Symlink, Other, Missing]
 
@@ -91,6 +137,48 @@ Effects := [].{
 	FileWriteResult : { path : Str, bytes : U64 }
 	FileStat : { exists : Bool, kind : FileKind, size : U64, mtime_ms : I64 }
 	DirEntry : { name : Str, kind : FileKind, size : U64, mtime_ms : I64 }
+
+	## Full rooted filesystem metadata including permissions and timestamps.
+	FileMetadata : {
+		exists : Bool,
+		kind : FileKind,
+		size : U64,
+		mtime_ms : I64,
+		atime_ms : I64,
+		created_ms : [Some(I64), None],
+		readable : Bool,
+		writable : Bool,
+		executable : Bool,
+		os_path : OsPath,
+	}
+
+	## Lossless directory entry carrying both lossy display `name` and exact `os_name`.
+	OsDirEntry : {
+		name : Str,
+		os_name : OsPath,
+		kind : FileKind,
+		size : U64,
+		mtime_ms : I64,
+		atime_ms : I64,
+		created_ms : [Some(I64), None],
+		readable : Bool,
+		writable : Bool,
+		executable : Bool,
+	}
+
+	OsFileReadBytes : {
+		path : Str,
+		os_path : OsPath,
+		content : List(U8),
+		bytes : U64,
+		mtime_ms : I64,
+	}
+
+	OsFileWriteResult : {
+		path : Str,
+		os_path : OsPath,
+		bytes : U64,
+	}
 
 	## Upload staging types.
 	StagedUpload : {
@@ -1930,9 +2018,840 @@ Effects := [].{
 		v = perform_json!("time.sleep", payload)?
 		j_u64(v, "slept_ms")
 	}
+
+	## =====================================================================
+	## Domain 9: Binary-Safe OsPath, Enriched Metadata, Bounded Path Rules,
+	## Independent Stdout/Stderr, and Streaming Outgoing HTTP(S) Download
+	## =====================================================================
+
+	u16_at : List(U16), U64 -> U16
+	u16_at = |units, idx| match units.get(idx) {
+		Ok(u) => u
+		Err(_) => 0.U16
+	}
+
+	utf16_to_utf8_strict : List(U16) -> Try(Str, Error)
+	utf16_to_utf8_strict = |units| {
+		n = List.len(units)
+		var $out = List.with_capacity(n)
+		var $i = 0.U64
+		while $i < n {
+			c = u16_at(units, $i).to_u64()
+			if c >= 0xD800 and c <= 0xDBFF {
+				if $i + 1 >= n {
+					return Err(Utf8Error("unpaired high UTF-16 surrogate"))
+				}
+				lo = u16_at(units, $i + 1).to_u64()
+				if lo < 0xDC00 or lo > 0xDFFF {
+					return Err(Utf8Error("unpaired high UTF-16 surrogate"))
+				}
+				cp = 0x10000 + ((c - 0xD800) * 1024) + (lo - 0xDC00)
+				$out = append_utf8_cp($out, cp)
+				$i = $i + 2
+			} else if c >= 0xDC00 and c <= 0xDFFF {
+				return Err(Utf8Error("unpaired low UTF-16 surrogate"))
+			} else {
+				$out = append_utf8_cp($out, c)
+				$i = $i + 1
+			}
+		}
+		match Str.from_utf8($out) {
+			Ok(s) => Ok(s)
+			Err(_) => Err(Utf8Error("invalid UTF-8 produced from UTF-16"))
+		}
+	}
+
+	utf16_to_utf8_lossy : List(U16) -> Str
+	utf16_to_utf8_lossy = |units| {
+		n = List.len(units)
+		var $out = List.with_capacity(n)
+		var $i = 0.U64
+		while $i < n {
+			c = u16_at(units, $i).to_u64()
+			if c >= 0xD800 and c <= 0xDBFF {
+				if $i + 1 < n {
+					lo = u16_at(units, $i + 1).to_u64()
+					if lo >= 0xDC00 and lo <= 0xDFFF {
+						cp = 0x10000 + ((c - 0xD800) * 1024) + (lo - 0xDC00)
+						$out = append_utf8_cp($out, cp)
+						$i = $i + 2
+					} else {
+						$out = append_utf8_cp($out, 0xFFFD)
+						$i = $i + 1
+					}
+				} else {
+					$out = append_utf8_cp($out, 0xFFFD)
+					$i = $i + 1
+				}
+			} else if c >= 0xDC00 and c <= 0xDFFF {
+				$out = append_utf8_cp($out, 0xFFFD)
+				$i = $i + 1
+			} else {
+				$out = append_utf8_cp($out, c)
+				$i = $i + 1
+			}
+		}
+		Str.from_utf8_lossy($out)
+	}
+
+	utf8_to_utf16 : List(U8) -> List(U16)
+	utf8_to_utf16 = |bytes| {
+		n = List.len(bytes)
+		var $out = List.with_capacity(n)
+		var $i = 0.U64
+		while $i < n {
+			b0 = byte_at(bytes, $i).to_u64()
+			if b0 < 0x80 {
+				$out = $out.append(b0.to_u16_wrap())
+				$i = $i + 1
+			} else if b0 < 0xE0 and $i + 1 < n {
+				b1 = byte_at(bytes, $i + 1).to_u64()
+				cp = ((b0 % 32) * 64) + (b1 % 64)
+				$out = $out.append(cp.to_u16_wrap())
+				$i = $i + 2
+			} else if b0 < 0xF0 and $i + 2 < n {
+				b1 = byte_at(bytes, $i + 1).to_u64()
+				b2 = byte_at(bytes, $i + 2).to_u64()
+				cp = ((b0 % 16) * 4096) + ((b1 % 64) * 64) + (b2 % 64)
+				$out = $out.append(cp.to_u16_wrap())
+				$i = $i + 3
+			} else if $i + 3 < n {
+				b1 = byte_at(bytes, $i + 1).to_u64()
+				b2 = byte_at(bytes, $i + 2).to_u64()
+				b3 = byte_at(bytes, $i + 3).to_u64()
+				cp = ((b0 % 8) * 262144) + ((b1 % 64) * 4096) + ((b2 % 64) * 64) + (b3 % 64)
+				u = cp - 0x10000
+				hi = 0xD800 + (u // 1024)
+				lo = 0xDC00 + (u % 1024)
+				$out = $out.append(hi.to_u16_wrap()).append(lo.to_u16_wrap())
+				$i = $i + 4
+			} else {
+				$out = $out.append(0xFFFD.U16)
+				$i = $i + 1
+			}
+		}
+		$out
+	}
+
+	## Construct an `OsPath` from valid UTF-8 text.
+	os_path_utf8 : Str -> OsPath
+	os_path_utf8 = |s| Utf8(s)
+
+	## Construct a Unix `OsPath` from raw bytes. Valid UTF-8 is canonicalized to `Utf8`;
+	## non-UTF-8 byte sequences are preserved losslessly as `UnixBytes`.
+	os_path_unix_bytes : List(U8) -> OsPath
+	os_path_unix_bytes = |bytes| match Str.from_utf8(bytes) {
+		Ok(s) => Utf8(s)
+		Err(_) => UnixBytes(bytes)
+	}
+
+	## Construct a Windows `OsPath` from raw UTF-16 code units. Valid UTF-16 is
+	## canonicalized to `Utf8`; unpaired surrogates are preserved as `WindowsU16s`.
+	os_path_windows_u16s : List(U16) -> OsPath
+	os_path_windows_u16s = |units| match utf16_to_utf8_strict(units) {
+		Ok(s) => Utf8(s)
+		Err(_) => WindowsU16s(units)
+	}
+
+	## Convert an `OsPath` to `Str` only if it is valid Unicode.
+	os_path_to_str_try : OsPath -> Try(Str, Error)
+	os_path_to_str_try = |p| match p {
+		Utf8(s) => Ok(s)
+		UnixBytes(bs) => match Str.from_utf8(bs) {
+			Ok(s) => Ok(s)
+			Err(_) => Err(Utf8Error("Unix path bytes are not valid UTF-8"))
+		}
+		WindowsU16s(ws) => utf16_to_utf8_strict(ws)
+	}
+
+	## Convert an `OsPath` to a human-readable display string, replacing invalid bytes
+	## or unpaired UTF-16 surrogates with U+FFFD. Never use for lossless roundtripping.
+	os_path_display : OsPath -> Str
+	os_path_display = |p| match p {
+		Utf8(s) => s
+		UnixBytes(bs) => Str.from_utf8_lossy(bs)
+		WindowsU16s(ws) => utf16_to_utf8_lossy(ws)
+	}
+
+	## Join a UTF-8 child segment onto any `OsPath` without losing raw bytes or surrogates.
+	os_path_join_utf8 : OsPath, Str -> OsPath
+	os_path_join_utf8 = |base, segment| {
+		if Str.is_empty(segment) {
+			return base
+		}
+		match base {
+			Utf8(s) => {
+				if Str.is_empty(s) {
+					Utf8(segment)
+				} else if Str.ends_with(s, "/") {
+					Utf8("${s}${segment}")
+				} else {
+					Utf8("${s}/${segment}")
+				}
+			}
+			UnixBytes(bs) => {
+				seg_bs = Str.to_utf8(segment)
+				if List.len(bs) == 0 {
+					os_path_unix_bytes(seg_bs)
+				} else {
+					last = byte_at(bs, List.len(bs) - 1)
+					var $out = if last == '/' { bs } else { bs.append('/') }
+					for b in seg_bs {
+						$out = $out.append(b)
+					}
+					os_path_unix_bytes($out)
+				}
+			}
+			WindowsU16s(ws) => {
+				seg_ws = utf8_to_utf16(Str.to_utf8(segment))
+				if List.len(ws) == 0 {
+					os_path_windows_u16s(seg_ws)
+				} else {
+					last = u16_at(ws, List.len(ws) - 1)
+					var $out = if last == 47 or last == 92 { ws } else { ws.append(92) }
+					for w in seg_ws {
+						$out = $out.append(w)
+					}
+					os_path_windows_u16s($out)
+				}
+			}
+		}
+	}
+
+	## Join raw Unix bytes onto a `Utf8` or `UnixBytes` `OsPath`, preserving non-UTF-8 bytes.
+	os_path_join_bytes : OsPath, List(U8) -> Try(OsPath, Error)
+	os_path_join_bytes = |base, segment| {
+		for b in segment {
+			if b == 0 {
+				return Err(InvalidArgument("Unix path bytes must not contain NUL"))
+			}
+		}
+		match base {
+			WindowsU16s(_) => Err(InvalidArgument("cannot join raw Unix bytes onto WindowsU16s OsPath"))
+			Utf8(s) => {
+				bs = Str.to_utf8(s)
+				if List.len(bs) == 0 {
+					Ok(os_path_unix_bytes(segment))
+				} else if List.len(segment) == 0 {
+					Ok(Utf8(s))
+				} else {
+					last = byte_at(bs, List.len(bs) - 1)
+					var $out = if last == '/' { bs } else { bs.append('/') }
+					for b in segment {
+						$out = $out.append(b)
+					}
+					Ok(os_path_unix_bytes($out))
+				}
+			}
+			UnixBytes(bs) => {
+				if List.len(bs) == 0 {
+					Ok(os_path_unix_bytes(segment))
+				} else if List.len(segment) == 0 {
+					Ok(UnixBytes(bs))
+				} else {
+					last = byte_at(bs, List.len(bs) - 1)
+					var $out = if last == '/' { bs } else { bs.append('/') }
+					for b in segment {
+						$out = $out.append(b)
+					}
+					Ok(os_path_unix_bytes($out))
+				}
+			}
+		}
+	}
+
+	## Extract the final filename component of an `OsPath` losslessly.
+	os_path_filename : OsPath -> [Some(OsPath), None]
+	os_path_filename = |p| match p {
+		Utf8(s) => {
+			bs = Str.to_utf8(s)
+			match os_path_filename(UnixBytes(bs)) {
+				Some(f) => Some(f)
+				None => None
+			}
+		}
+		UnixBytes(bs) => {
+			var $end = List.len(bs)
+			while $end > 0 and byte_at(bs, $end - 1) == '/' {
+				$end = $end - 1
+			}
+			if $end == 0 {
+				return None
+			}
+			var $start = $end
+			while $start > 0 and byte_at(bs, $start - 1) != '/' {
+				$start = $start - 1
+			}
+			leaf = List.sublist(bs, { start: $start, len: $end - $start })
+			if leaf == ['.'] or leaf == ['.', '.'] {
+				None
+			} else {
+				Some(os_path_unix_bytes(leaf))
+			}
+		}
+		WindowsU16s(ws) => {
+			var $end = List.len(ws)
+			while $end > 0 and (u16_at(ws, $end - 1) == 47 or u16_at(ws, $end - 1) == 92) {
+				$end = $end - 1
+			}
+			if $end == 0 {
+				return None
+			}
+			var $start = $end
+			while $start > 0 and u16_at(ws, $start - 1) != 47 and u16_at(ws, $start - 1) != 92 {
+				$start = $start - 1
+			}
+			leaf = List.sublist(ws, { start: $start, len: $end - $start })
+			if leaf == [46] or leaf == [46, 46] {
+				None
+			} else {
+				Some(os_path_windows_u16s(leaf))
+			}
+		}
+	}
+
+	## Extract the extension (without leading dot) of an `OsPath`, ignoring leading dotfiles.
+	os_path_ext : OsPath -> [Some(OsPath), None]
+	os_path_ext = |p| match os_path_filename(p) {
+		None => None
+		Some(leaf) => match leaf {
+			Utf8(s) => {
+				bs = Str.to_utf8(s)
+				n = List.len(bs)
+				var $i = n
+				while $i > 1 {
+					$i = $i - 1
+					if byte_at(bs, $i) == '.' {
+						if $i + 1 < n {
+							return Some(os_path_unix_bytes(List.sublist(bs, { start: $i + 1, len: n - $i - 1 })))
+						}
+						return None
+					}
+				}
+				None
+			}
+			UnixBytes(bs) => {
+				n = List.len(bs)
+				var $i = n
+				while $i > 1 {
+					$i = $i - 1
+					if byte_at(bs, $i) == '.' {
+						if $i + 1 < n {
+							return Some(os_path_unix_bytes(List.sublist(bs, { start: $i + 1, len: n - $i - 1 })))
+						}
+						return None
+					}
+				}
+				None
+			}
+			WindowsU16s(ws) => {
+				n = List.len(ws)
+				var $i = n
+				while $i > 1 {
+					$i = $i - 1
+					if u16_at(ws, $i) == 46 {
+						if $i + 1 < n {
+							return Some(os_path_windows_u16s(List.sublist(ws, { start: $i + 1, len: n - $i - 1 })))
+						}
+						return None
+					}
+				}
+				None
+			}
+		}
+	}
+
+	## Encode an `OsPath` into the host JSON wire representation.
+	json_os_path : OsPath -> Str
+	json_os_path = |p| match p {
+		Utf8(s) => json_obj([
+			json_kv("encoding", json_escape_str("utf8")),
+			json_kv("utf8", json_escape_str(s)),
+		])
+		UnixBytes(bs) => json_obj([
+			json_kv("encoding", json_escape_str("unix_bytes")),
+			json_kv("bytes_base64", json_escape_str(base64_encode(bs))),
+		])
+		WindowsU16s(ws) => json_obj([
+			json_kv("encoding", json_escape_str("windows_u16s")),
+			json_kv("u16s", json_arr(ws.map(|u| u.to_str()))),
+		])
+	}
+
+	decode_os_path_val : JsonValue -> Try(OsPath, Error)
+	decode_os_path_val = |v| {
+		enc = j_str(v, "encoding")?
+		match enc {
+			"utf8" => Ok(Utf8(j_str(v, "utf8")?))
+			"unix_bytes" => {
+				b64 = j_str(v, "bytes_base64")?
+				bs = base64_decode(b64)?
+				Ok(os_path_unix_bytes(bs))
+			}
+			"windows_u16s" => {
+				arr = j_arr(v, "u16s")?
+				var $units = List.with_capacity(List.len(arr))
+				for item in arr {
+					match item {
+						JInt(iv) => {
+							u = iv.to_u16_try() ? |_| HostDecodeError("windows_u16s element out of U16 range")
+							$units = $units.append(u)
+						}
+						_ => {
+							return Err(HostDecodeError("windows_u16s element is not an integer"))
+						}
+					}
+				}
+				Ok(os_path_windows_u16s($units))
+			}
+			_ => Err(HostDecodeError("unknown OsPath encoding '${enc}'"))
+		}
+	}
+
+	j_os_path : JsonValue, Str -> Try(OsPath, Error)
+	j_os_path = |obj, key| {
+		v = jobj_find(obj, key)?
+		decode_os_path_val(v)
+	}
+
+	## Decode enriched metadata returned by `fs.stat`.
+	decode_file_metadata : Str -> Try(FileMetadata, Error)
+	decode_file_metadata = |raw| {
+		v = decode_envelope(raw)?
+		exists = j_bool(v, "exists")?
+		kind_s = j_str(v, "kind")?
+		size = j_u64(v, "size")?
+		mtime_ms = j_i64(v, "mtime_ms")?
+		atime_ms = j_i64(v, "atime_ms")?
+		has_created = j_bool(v, "has_created_time")?
+		raw_created = j_i64(v, "created_ms")?
+		created_ms = if has_created { Some(raw_created) } else { None }
+		readable = j_bool(v, "readable")?
+		writable = j_bool(v, "writable")?
+		executable = j_bool(v, "executable")?
+		os_path = j_os_path(v, "os_path")?
+		Ok({
+			exists,
+			kind: parse_file_kind(kind_s),
+			size,
+			mtime_ms,
+			atime_ms,
+			created_ms,
+			readable,
+			writable,
+			executable,
+			os_path,
+		})
+	}
+
+	## Decode lossless directory entries returned by `fs.list`.
+	decode_os_dir_entries : Str -> Try(List(OsDirEntry), Error)
+	decode_os_dir_entries = |raw| {
+		v = decode_envelope(raw)?
+		items = j_arr(v, "entries")?
+		var $out = List.with_capacity(List.len(items))
+		for item in items {
+			name = j_str(item, "name")?
+			os_name = j_os_path(item, "os_name")?
+			kind_s = j_str(item, "kind")?
+			size = j_u64(item, "size")?
+			mtime_ms = j_i64(item, "mtime_ms")?
+			atime_ms = j_i64(item, "atime_ms")?
+			has_created = j_bool(item, "has_created_time")?
+			raw_created = j_i64(item, "created_ms")?
+			created_ms = if has_created { Some(raw_created) } else { None }
+			readable = j_bool(item, "readable")?
+			writable = j_bool(item, "writable")?
+			executable = j_bool(item, "executable")?
+			$out = $out.append({
+				name,
+				os_name,
+				kind: parse_file_kind(kind_s),
+				size,
+				mtime_ms,
+				atime_ms,
+				created_ms,
+				readable,
+				writable,
+				executable,
+			})
+		}
+		Ok($out)
+	}
+
+	decode_os_file_read_bytes : Str -> Try(OsFileReadBytes, Error)
+	decode_os_file_read_bytes = |raw| {
+		v = decode_envelope(raw)?
+		path = j_str(v, "path")?
+		os_path = j_os_path(v, "os_path")?
+		b64 = j_str(v, "content_base64")?
+		content = base64_decode(b64)?
+		bytes = j_u64(v, "bytes")?
+		mtime_ms = j_i64(v, "mtime_ms")?
+		Ok({ path, os_path, content, bytes, mtime_ms })
+	}
+
+	decode_os_file_write : Str -> Try(OsFileWriteResult, Error)
+	decode_os_file_write = |raw| {
+		v = decode_envelope(raw)?
+		path = j_str(v, "path")?
+		os_path = j_os_path(v, "os_path")?
+		bytes = j_u64(v, "bytes")?
+		Ok({ path, os_path, bytes })
+	}
+
+	## Inspect full rooted metadata (kind, size, permissions, mtime, atime, created_ms)
+	## using binary-safe `OsPath` inputs without following symlinks.
+	fs_metadata! : { root : OsPath, path : OsPath } => Try(FileMetadata, Error)
+	fs_metadata! = |args| {
+		payload = json_obj([
+			json_kv("root", json_os_path(args.root)),
+			json_kv("path", json_os_path(args.path)),
+		])
+		decode_file_metadata(Host.perform!("fs.stat", payload))
+	}
+
+	## List rooted directory entries preserving lossless `os_name` and full metadata.
+	fs_list_os! : { root : OsPath, path : OsPath, max_entries : U64 } => Try(List(OsDirEntry), Error)
+	fs_list_os! = |args| {
+		payload = json_obj([
+			json_kv("root", json_os_path(args.root)),
+			json_kv("path", json_os_path(args.path)),
+			json_kv("max_entries", args.max_entries.to_str()),
+		])
+		decode_os_dir_entries(Host.perform!("fs.list", payload))
+	}
+
+	## Read raw file bytes through a binary-safe rooted `OsPath`.
+	fs_read_os_bytes! : { root : OsPath, path : OsPath, max_bytes : U64 } => Try(OsFileReadBytes, Error)
+	fs_read_os_bytes! = |args| {
+		payload = json_obj([
+			json_kv("root", json_os_path(args.root)),
+			json_kv("path", json_os_path(args.path)),
+			json_kv("max_bytes", args.max_bytes.to_str()),
+			json_kv("encoding", json_escape_str("base64")),
+		])
+		decode_os_file_read_bytes(Host.perform!("fs.read", payload))
+	}
+
+	## Atomically write raw file bytes through a binary-safe rooted `OsPath`.
+	fs_write_os_bytes! : {
+		root : OsPath,
+		path : OsPath,
+		content : List(U8),
+		max_bytes : U64,
+		create_dirs : Bool,
+		overwrite : Bool,
+		sync : Bool,
+	} => Try(OsFileWriteResult, Error)
+	fs_write_os_bytes! = |args| {
+		payload = json_obj([
+			json_kv("root", json_os_path(args.root)),
+			json_kv("path", json_os_path(args.path)),
+			json_kv("content_base64", json_escape_str(base64_encode(args.content))),
+			json_kv("max_bytes", args.max_bytes.to_str()),
+			json_kv("create_dirs", json_bool(args.create_dirs)),
+			json_kv("overwrite", json_bool(args.overwrite)),
+			json_kv("sync", json_bool(args.sync)),
+		])
+		decode_os_file_write(Host.perform!("fs.write", payload))
+	}
+
+	## Delete a regular file (or empty dir when `remove_empty_dir` is True) via binary-safe `OsPath`.
+	fs_delete_os! : { root : OsPath, path : OsPath, remove_empty_dir : Bool } => Try({}, Error)
+	fs_delete_os! = |args| {
+		payload = json_obj([
+			json_kv("root", json_os_path(args.root)),
+			json_kv("path", json_os_path(args.path)),
+			json_kv("remove_empty_dir", json_bool(args.remove_empty_dir)),
+		])
+		_ = perform_json!("fs.delete", payload)?
+		Ok({})
+	}
+
+	## Query the process current working directory as a binary-safe `OsPath`.
+	os_path_cwd! : () => Try(OsPath, Error)
+	os_path_cwd! = || {
+		v = perform_json!("path.cwd", "{}")?
+		j_os_path(v, "os_path")
+	}
+
+	## Query the canonical host temporary directory as a binary-safe `OsPath`.
+	os_path_temp_dir! : () => Try(OsPath, Error)
+	os_path_temp_dir! = || {
+		v = perform_json!("path.temp_dir", "{}")?
+		j_os_path(v, "os_path")
+	}
+
+	## =====================================================================
+	## Bounded Cross-Platform Name & Relative Path Validators
+	## =====================================================================
+
+	ascii_upper_byte : U8 -> U8
+	ascii_upper_byte = |b| if b >= 'a' and b <= 'z' { b - 32 } else { b }
+
+	is_windows_reserved_stem : List(U8) -> Bool
+	is_windows_reserved_stem = |bytes| {
+		var $stem_len = List.len(bytes)
+		var $k = 0.U64
+		while $k < List.len(bytes) {
+			if byte_at(bytes, $k) == '.' {
+				$stem_len = $k
+				break
+			}
+			$k = $k + 1
+		}
+		if $stem_len < 3 or $stem_len > 4 {
+			return False
+		}
+		b0 = ascii_upper_byte(byte_at(bytes, 0))
+		b1 = ascii_upper_byte(byte_at(bytes, 1))
+		b2 = ascii_upper_byte(byte_at(bytes, 2))
+		if $stem_len == 3 {
+			(b0 == 'C' and b1 == 'O' and b2 == 'N')
+				or (b0 == 'P' and b1 == 'R' and b2 == 'N')
+				or (b0 == 'A' and b1 == 'U' and b2 == 'X')
+				or (b0 == 'N' and b1 == 'U' and b2 == 'L')
+		} else {
+			b3 = byte_at(bytes, 3)
+			is_1_to_9 = b3 >= '1' and b3 <= '9'
+			is_1_to_9
+				and ((b0 == 'C' and b1 == 'O' and b2 == 'M') or (b0 == 'L' and b1 == 'P' and b2 == 'T'))
+		}
+	}
+
+	## Validate a single bounded cross-platform filename/segment (at most `max_bytes`,
+	## capped at 255 bytes). Rejects empty names, `.`/`..`, dotfiles, slashes,
+	## backslashes, colons, control chars, trailing dots/spaces, and Windows
+	## reserved device names (`CON`, `NUL`, `COM1`, etc.).
+	validate_bounded_name : Str, U64 -> Try(Str, Error)
+	validate_bounded_name = |name, max_bytes| {
+		if max_bytes == 0 {
+			return Err(InvalidArgument("max_bytes must be >= 1"))
+		}
+		cap = if max_bytes > 255 { 255 } else { max_bytes }
+		bytes = Str.to_utf8(name)
+		n = List.len(bytes)
+		if n == 0 {
+			return Err(InvalidArgument("path segment must be non-empty"))
+		}
+		if n > cap {
+			return Err(LimitExceeded("path segment length ${n.to_str()} exceeds limit ${cap.to_str()}"))
+		}
+		if name == "." or name == ".." {
+			return Err(PathEscape("dot traversal segments are forbidden"))
+		}
+		first = byte_at(bytes, 0)
+		last = byte_at(bytes, n - 1)
+		if first == '.' {
+			return Err(InvalidArgument("hidden dotfiles starting with '.' are rejected"))
+		}
+		if last == ' ' or last == '.' {
+			return Err(InvalidArgument("path segment must not end with space or '.'"))
+		}
+		for b in bytes {
+			if b == '/' or b == '\\' or b == ':' {
+				return Err(PathEscape("path separators and drive colons are forbidden in segment"))
+			}
+			if b < 0x20 or b == 0x7F or b == '<' or b == '>' or b == '"' or b == '|' or b == '?' or b == '*' {
+				return Err(InvalidArgument("illegal character in bounded path segment"))
+			}
+		}
+		if is_windows_reserved_stem(bytes) {
+			return Err(InvalidArgument("Windows reserved device name is forbidden"))
+		}
+		Ok(name)
+	}
+
+	## Validate a bounded cross-platform relative child path (e.g. `max_bytes = 4096`).
+	## Enforces non-empty `/`-separated segments with zero empty components, no `.`/`..`,
+	## no dotfiles, no backslashes or drive colons, and cross-platform segment safety.
+	validate_bounded_relative_path : Str, U64 -> Try(Str, Error)
+	validate_bounded_relative_path = |relative, max_bytes| {
+		if max_bytes == 0 {
+			return Err(InvalidArgument("max_bytes must be >= 1"))
+		}
+		bytes = Str.to_utf8(relative)
+		n = List.len(bytes)
+		if n == 0 {
+			return Err(InvalidArgument("relative path must be non-empty"))
+		}
+		if n > max_bytes {
+			return Err(LimitExceeded("relative path length ${n.to_str()} exceeds limit ${max_bytes.to_str()}"))
+		}
+		first = byte_at(bytes, 0)
+		if first == '/' or first == '\\' {
+			return Err(PathEscape("relative path must not be absolute"))
+		}
+		for b in bytes {
+			if b == '\\' or b == ':' {
+				return Err(PathEscape("backslashes and colons are forbidden in relative paths"))
+			}
+			if b == 0 {
+				return Err(InvalidArgument("NUL bytes are forbidden in relative paths"))
+			}
+		}
+		segments = Str.split_on(relative, "/")
+		for seg in segments {
+			_ = validate_bounded_name(seg, 255)?
+		}
+		Ok(relative)
+	}
+
+	## =====================================================================
+	## Independent Binary-Safe Stdout & Stderr Writes
+	## =====================================================================
+
+	## Write UTF-8 text directly to `stdout` (without trailing newline).
+	stdout_write! : Str => Try(U64, Error)
+	stdout_write! = |text| {
+		payload = json_obj([
+			json_kv("content", json_escape_str(text)),
+			json_kv("append_newline", json_bool(False)),
+		])
+		v = perform_json!("stdout.write", payload)?
+		j_u64(v, "bytes")
+	}
+
+	## Atomically write a UTF-8 line with trailing `\n` to `stdout`.
+	stdout_line! : Str => Try(U64, Error)
+	stdout_line! = |text| {
+		payload = json_obj([
+			json_kv("content", json_escape_str(text)),
+			json_kv("append_newline", json_bool(True)),
+		])
+		v = perform_json!("stdout.write", payload)?
+		j_u64(v, "bytes")
+	}
+
+	## Write arbitrary raw bytes (including NUL and non-UTF-8) directly to `stdout`.
+	stdout_write_bytes! : List(U8) => Try(U64, Error)
+	stdout_write_bytes! = |bytes| {
+		payload = json_obj([
+			json_kv("content_base64", json_escape_str(base64_encode(bytes))),
+			json_kv("append_newline", json_bool(False)),
+		])
+		v = perform_json!("stdout.write", payload)?
+		j_u64(v, "bytes")
+	}
+
+	## Write UTF-8 text directly to `stderr` (independent lock from `stdout`).
+	stderr_write! : Str => Try(U64, Error)
+	stderr_write! = |text| {
+		payload = json_obj([
+			json_kv("content", json_escape_str(text)),
+			json_kv("append_newline", json_bool(False)),
+		])
+		v = perform_json!("stderr.write", payload)?
+		j_u64(v, "bytes")
+	}
+
+	## Atomically write a UTF-8 line with trailing `\n` to `stderr`.
+	stderr_line! : Str => Try(U64, Error)
+	stderr_line! = |text| {
+		payload = json_obj([
+			json_kv("content", json_escape_str(text)),
+			json_kv("append_newline", json_bool(True)),
+		])
+		v = perform_json!("stderr.write", payload)?
+		j_u64(v, "bytes")
+	}
+
+	## Write arbitrary raw bytes (including NUL and non-UTF-8) directly to `stderr`.
+	stderr_write_bytes! : List(U8) => Try(U64, Error)
+	stderr_write_bytes! = |bytes| {
+		payload = json_obj([
+			json_kv("content_base64", json_escape_str(base64_encode(bytes))),
+			json_kv("append_newline", json_bool(False)),
+		])
+		v = perform_json!("stderr.write", payload)?
+		j_u64(v, "bytes")
+	}
+
+	## =====================================================================
+	## Streaming Outgoing HTTP(S) Download into a Rooted File
+	## =====================================================================
+
+	## Build an `HttpDownloadRequest` with safe defaults (GET, 16 MiB cap,
+	## no redirects, no overwrite, `only_on_2xx: True`, `sync: True`).
+	http_default_download_request : { url : Str, root : OsPath, path : OsPath } -> HttpDownloadRequest
+	http_default_download_request = |args| {
+		method: "GET",
+		url: args.url,
+		headers: [],
+		body: NoBody,
+		root: args.root,
+		path: args.path,
+		connect_timeout_ms: 5000,
+		timeout_ms: 15000,
+		max_bytes: 16777216,
+		max_header_bytes: 65536,
+		follow_redirects: False,
+		max_redirects: 0,
+		ca_bundle: None,
+		overwrite: False,
+		create_dirs: False,
+		sync: True,
+		only_on_2xx: True,
+		expected_sha256: None,
+	}
+
+	encode_http_download_request : HttpDownloadRequest -> Str
+	encode_http_download_request = |req| {
+		var $fields = [
+			json_kv("method", json_escape_str(req.method)),
+			json_kv("url", json_escape_str(req.url)),
+			json_kv("headers", json_headers(req.headers)),
+			json_kv("root", json_os_path(req.root)),
+			json_kv("path", json_os_path(req.path)),
+			json_kv("connect_timeout_ms", req.connect_timeout_ms.to_str()),
+			json_kv("timeout_ms", req.timeout_ms.to_str()),
+			json_kv("max_bytes", req.max_bytes.to_str()),
+			json_kv("max_header_bytes", req.max_header_bytes.to_str()),
+			json_kv("follow_redirects", json_bool(req.follow_redirects)),
+			json_kv("max_redirects", req.max_redirects.to_str()),
+			json_kv("ca_bundle", json_opt_str(req.ca_bundle)),
+			json_kv("overwrite", json_bool(req.overwrite)),
+			json_kv("create_dirs", json_bool(req.create_dirs)),
+			json_kv("sync", json_bool(req.sync)),
+			json_kv("only_on_2xx", json_bool(req.only_on_2xx)),
+			json_kv("expected_sha256", json_opt_str(req.expected_sha256)),
+		]
+		match req.body {
+			NoBody => {}
+			TextBody(t) => {
+				$fields = $fields.append(json_kv("body", json_escape_str(t)))
+			}
+			BytesBody(bs) => {
+				$fields = $fields.append(json_kv("body_base64", json_escape_str(base64_encode(bs))))
+			}
+		}
+		json_obj($fields)
+	}
+
+	decode_http_download_response : Str -> Try(HttpDownloadResponse, Error)
+	decode_http_download_response = |raw| {
+		v = decode_envelope(raw)?
+		status = j_u16(v, "status")?
+		effective_url = j_str(v, "effective_url")?
+		headers = j_headers(v, "headers")?
+		path = j_str(v, "path")?
+		os_path = j_os_path(v, "os_path")?
+		bytes = j_u64(v, "bytes")?
+		sha256 = j_str(v, "sha256")?
+		redirects = j_u64(v, "redirects")?
+		duration_ms = j_u64(v, "duration_ms")?
+		Ok({ status, effective_url, headers, path, os_path, bytes, sha256, redirects, duration_ms })
+	}
+
+	## Stream an outgoing HTTP(S) response body directly into a private temporary
+	## sibling inside `root`/`path`, enforcing `max_bytes`, deadlines, `only_on_2xx`,
+	## and optional `expected_sha256` before atomic commit.
+	http_download! : HttpDownloadRequest => Try(HttpDownloadResponse, Error)
+	http_download! = |req| decode_http_download_response(Host.perform!("http.download", encode_http_download_request(req)))
 }
 
-# Pure codec, Base64, JSON, error-typing, and header-builder unit tests.
+# Pure codec, Base64, JSON, OsPath, bounded-path, error-typing, and decoder unit tests.
 
 expect Effects.base64_encode([]) == ""
 expect Effects.base64_encode(Str.to_utf8("f")) == "Zg=="
@@ -2002,5 +2921,89 @@ expect match Effects.decode_multipart_form("{\"ok\":{\"boundary\":\"abc\",\"part
 
 expect match Effects.decode_timestamp("{\"ok\":{\"unix_seconds\":1700000000,\"unix_millis\":1700000000123,\"unix_nanos\":1700000000123456789,\"monotonic_millis\":42,\"monotonic_nanos\":42000000}}") {
 	Ok(ts) => ts.unix_seconds == 1700000000 and ts.monotonic_millis == 42
+	Err(_) => False
+}
+
+# Binary-safe OsPath canonicalization, non-UTF-8 Unix bytes, unpaired Windows UTF-16,
+# lossy display, join, filename/ext, bounded validators, and new decoders.
+
+expect Effects.os_path_unix_bytes(Str.to_utf8("hello/world.txt")) == Utf8("hello/world.txt")
+expect Effects.os_path_unix_bytes([114, 97, 119, 95, 255, 254, 46, 98, 105, 110]) == UnixBytes([114, 97, 119, 95, 255, 254, 46, 98, 105, 110])
+expect Effects.os_path_windows_u16s([65, 0xD83D, 0xDE00, 66]) == Utf8("A😀B")
+expect Effects.os_path_windows_u16s([65, 0xD800, 66]) == WindowsU16s([65, 0xD800, 66])
+expect Effects.os_path_to_str_try(Effects.os_path_utf8("ok.txt")) == Ok("ok.txt")
+expect match Effects.os_path_to_str_try(Effects.os_path_unix_bytes([0xFF, 0xFE])) {
+	Err(Utf8Error(_)) => True
+	_ => False
+}
+expect match Effects.os_path_to_str_try(Effects.os_path_windows_u16s([0xD800])) {
+	Err(Utf8Error(_)) => True
+	_ => False
+}
+expect Effects.os_path_display(Effects.os_path_windows_u16s([65, 0xD800, 66])) == "A\u(FFFD)B"
+expect Effects.os_path_display(Effects.os_path_unix_bytes([65, 0xFF, 66])) == "A\u(FFFD)B"
+
+expect Effects.os_path_join_bytes(Effects.os_path_utf8("dir"), [0xFF, 0x41]) == Ok(UnixBytes([100, 105, 114, 47, 0xFF, 0x41]))
+expect Effects.os_path_filename(Effects.os_path_unix_bytes([100, 105, 114, 47, 0xFF, 46, 98, 105, 110])) == Some(UnixBytes([0xFF, 46, 98, 105, 110]))
+expect Effects.os_path_ext(Effects.os_path_unix_bytes([100, 105, 114, 47, 0xFF, 46, 98, 105, 110])) == Some(Utf8("bin"))
+expect Effects.os_path_ext(Effects.os_path_utf8(".bashrc")) == None
+expect Effects.os_path_filename(Effects.os_path_windows_u16s([99, 58, 92, 0xD800, 46, 116, 120, 116])) == Some(WindowsU16s([0xD800, 46, 116, 120, 116]))
+expect Effects.os_path_ext(Effects.os_path_windows_u16s([99, 58, 92, 0xD800, 46, 116, 120, 116])) == Some(Utf8("txt"))
+
+expect Effects.validate_bounded_name("report-2026_v1.pdf", 64) == Ok("report-2026_v1.pdf")
+expect match Effects.validate_bounded_name(".env", 64) {
+	Err(InvalidArgument(_)) => True
+	_ => False
+}
+expect match Effects.validate_bounded_name("..", 64) {
+	Err(PathEscape(_)) => True
+	_ => False
+}
+expect match Effects.validate_bounded_name("CON.txt", 64) {
+	Err(InvalidArgument(_)) => True
+	_ => False
+}
+expect match Effects.validate_bounded_name("too-long-name", 5) {
+	Err(LimitExceeded(_)) => True
+	_ => False
+}
+
+expect Effects.validate_bounded_relative_path("uploads/2026/photo.png", 4096) == Ok("uploads/2026/photo.png")
+expect match Effects.validate_bounded_relative_path("/etc/passwd", 4096) {
+	Err(PathEscape(_)) => True
+	_ => False
+}
+expect match Effects.validate_bounded_relative_path("a/../b", 4096) {
+	Err(PathEscape(_)) => True
+	_ => False
+}
+expect match Effects.validate_bounded_relative_path("a/.hidden/b", 4096) {
+	Err(InvalidArgument(_)) => True
+	_ => False
+}
+expect match Effects.validate_bounded_relative_path("a//b", 4096) {
+	Err(InvalidArgument(_)) => True
+	_ => False
+}
+expect match Effects.validate_bounded_relative_path("a\\b", 4096) {
+	Err(PathEscape(_)) => True
+	_ => False
+}
+
+expect match Effects.decode_file_metadata("{\"ok\":{\"exists\":true,\"kind\":\"file\",\"size\":12,\"mtime_ms\":1700000000000,\"atime_ms\":1700000000100,\"created_ms\":1700000000000,\"has_created_time\":true,\"readable\":true,\"writable\":true,\"executable\":false,\"os_path\":{\"encoding\":\"unix_bytes\",\"bytes_base64\":\"cmF3X//+\"}}}") {
+	Ok(m) => m.exists and m.kind == File and m.size == 12 and m.readable and m.writable and !m.executable and m.created_ms == Some(1700000000000) and m.os_path == UnixBytes([114, 97, 119, 95, 255, 254])
+	Err(_) => False
+}
+
+expect match Effects.decode_os_dir_entries("{\"ok\":{\"entries\":[{\"name\":\"a.txt\",\"os_name\":{\"encoding\":\"utf8\",\"utf8\":\"a.txt\"},\"kind\":\"file\",\"size\":5,\"mtime_ms\":1,\"atime_ms\":2,\"created_ms\":0,\"has_created_time\":false,\"readable\":true,\"writable\":true,\"executable\":false}]}}") {
+	Ok(entries) => match entries {
+		[e] => e.name == "a.txt" and e.os_name == Utf8("a.txt") and e.created_ms == None and e.readable
+		_ => False
+	}
+	Err(_) => False
+}
+
+expect match Effects.decode_http_download_response("{\"ok\":{\"status\":200,\"effective_url\":\"http://127.0.0.1/f\",\"headers\":[{\"name\":\"content-type\",\"value\":\"application/octet-stream\"}],\"path\":\"sub/f.bin\",\"os_path\":{\"encoding\":\"utf8\",\"utf8\":\"sub/f.bin\"},\"bytes\":4096,\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"redirects\":0,\"duration_ms\":7}}") {
+	Ok(r) => r.status == 200 and r.bytes == 4096 and r.os_path == Utf8("sub/f.bin") and r.duration_ms == 7
 	Err(_) => False
 }

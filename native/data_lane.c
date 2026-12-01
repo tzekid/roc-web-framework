@@ -1,5 +1,6 @@
 #include "storage.h"
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <uv.h>
@@ -11,12 +12,14 @@ typedef struct write_job {
   const char *op, *json;
   char *result;
   int started, done;
+  uint64_t enqueued;
   struct write_job *next;
   uv_cond_t wake;
 } write_job;
 typedef struct {
   write_job *first, *last;
-  unsigned count;
+  unsigned count, peak;
+  uint64_t completed, rejected, wait_max_ns, work_max_ns, wait_ns, work_ns;
 } queue;
 static struct {
   uv_mutex_t lock;
@@ -26,7 +29,7 @@ static struct {
   unsigned streak;
   int running, stop;
 } lane;
-static uv_once_t once = UV_ONCE_INIT;
+static uv_once_t once = UV_ONCE_INIT, locks = UV_ONCE_INIT;
 static char *rejected(void) {
   const char msg[] =
       "{\"error\":\"writer_busy: bounded writer queue is unavailable\"}";
@@ -69,18 +72,30 @@ static void writer(void *unused) {
     write_job *job = q->first;
     remove_job(q, job);
     job->started = 1;
+    uint64_t begin = uv_hrtime(), wait = begin - job->enqueued;
+    q->wait_ns += wait;
+    if (wait > q->wait_max_ns)
+      q->wait_max_ns = wait;
     uv_mutex_unlock(&lane.lock);
     char *answer = rf_storage(job->op, job->json);
     uv_mutex_lock(&lane.lock);
+    uint64_t work = uv_hrtime() - begin;
+    q->completed++;
+    q->work_ns += work;
+    if (work > q->work_max_ns)
+      q->work_max_ns = work;
     job->result = answer;
     job->done = 1;
     uv_cond_signal(&job->wake);
   }
   uv_mutex_unlock(&lane.lock);
 }
-static void start(void) {
+static void init_locks(void) {
   if (uv_mutex_init(&lane.lock) || uv_cond_init(&lane.ready))
     abort();
+}
+static void start(void) {
+  uv_once(&locks, init_locks);
   lane.running = uv_thread_create(&lane.worker, writer, NULL) == 0;
 }
 static int is_write(const char *op) {
@@ -110,6 +125,9 @@ char *rf_data_call(const char *op, const char *json) {
       q->first = &job;
     q->last = &job;
     q->count++;
+    job.enqueued = uv_hrtime();
+    if (q->count > q->peak)
+      q->peak = q->count;
     uv_cond_signal(&lane.ready);
     uint64_t deadline = uv_hrtime() + 1000000000;
     while (!job.done) {
@@ -125,6 +143,8 @@ char *rf_data_call(const char *op, const char *json) {
       uv_cond_timedwait(&job.wake, &lane.lock, deadline - now);
     }
   }
+  if (!job.done)
+    q->rejected++;
   uv_mutex_unlock(&lane.lock);
   uv_cond_destroy(&job.wake);
   return job.done ? job.result : rejected();
@@ -139,4 +159,38 @@ void rf_data_stop(void) {
     lane.running = 0;
   }
   rf_storage_shutdown();
+}
+
+size_t rf_writer_metrics_format(char *out, size_t cap) {
+  queue snapshot[2];
+  uv_once(&locks, init_locks);
+  uv_mutex_lock(&lane.lock);
+  snapshot[0] = lane.urgent;
+  snapshot[1] = lane.batch;
+  uv_mutex_unlock(&lane.lock);
+  size_t used = 0;
+  for (unsigned i = 0; i < 2; ++i) {
+    const queue *q = &snapshot[i];
+    const char *label = i ? "ingest" : "interactive";
+    const struct {
+      const char *name;
+      uint64_t value;
+    } values[] = {{"completed_total", q->completed},
+                  {"rejected_total", q->rejected},
+                  {"queue_depth", q->count},
+                  {"queue_high_water", q->peak},
+                  {"wait_nanoseconds_total", q->wait_ns},
+                  {"wait_nanoseconds_max", q->wait_max_ns},
+                  {"work_nanoseconds_total", q->work_ns},
+                  {"work_nanoseconds_max", q->work_max_ns}};
+    for (size_t j = 0; j < sizeof(values) / sizeof(values[0]); ++j) {
+      int n = snprintf(out + used, cap - used,
+                       "roc_web_writer_%s{lane=\"%s\"} %llu\n", values[j].name,
+                       label, (unsigned long long)values[j].value);
+      if (n < 0 || (size_t)n >= cap - used)
+        return cap;
+      used += (size_t)n;
+    }
+  }
+  return used;
 }

@@ -6,14 +6,16 @@ platform "roc-web-framework"
 			shutdown! : context => {},
 		}
 	}
-	exposes [BrowserPolicy, Db, Effects, Host, Html, Live, MultipartFormData, Schema, Security, Session, Settings, Sse, Upload, Url, Web]
+	exposes [Body, BrowserPolicy, Db, Effects, Feed, Host, Html, Inbound, Jobs, Live, MultipartFormData, Schema, Security, Session, Settings, Sse, Upload, Url, Web]
 	packages {}
 	provides {
 		"rf_roc_advance": advance!,
+		"rf_roc_drop_job": drop_job!,
 		"rf_roc_drop_source": drop_source!,
 		"rf_roc_drop_transform": drop_transform,
 		"rf_roc_init": init_for_host!,
 		"rf_roc_respond": respond_for_host!,
+		"rf_roc_run_job": run_job!,
 		"rf_roc_shutdown": shutdown_for_host!,
 		"rf_roc_transform": transform_row,
 	}
@@ -26,6 +28,7 @@ platform "roc-web-framework"
 		"rf_roc_hex": Host.hex!,
 		"rf_roc_log": Host.log!,
 		"rf_roc_perform": Host.perform!,
+		"rf_roc_schedule": Host.schedule!,
 		"rf_roc_schema": Host.schema!,
 		"rf_roc_schema_map": Host.schema_map!,
 		"rf_roc_stop": Host.stop!,
@@ -76,9 +79,13 @@ import MultipartFormData
 import Html
 import Db
 import Effects
+import Feed
 import Live
+import Inbound
+import Jobs
 import Schema
 import Session
+import Body
 import BrowserPolicy
 import Transform
 import Upload
@@ -114,3 +121,9 @@ transform_row = |mapper, name, row| Transform.row(mapper, name, row)
 
 drop_transform : Transform -> {}
 drop_transform = |mapper| Transform.drop(mapper)
+
+run_job! : Host.Job, U64 => Host.JobStep
+run_job! = |job, tick| Host.run_job!(job, tick)
+
+drop_job! : Host.Job => {}
+drop_job! = |job| Host.drop_job!(job)

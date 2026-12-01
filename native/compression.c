@@ -281,6 +281,27 @@ fail:
   free(p);
   return 0;
 }
+static coding preferred(const int q[4]) {
+  coding best = IDENTITY;
+  for (int a = GZIP; a <= ZSTD; a++)
+    if (q[a] > 0 && q[a] >= q[best])
+      best = (coding)a;
+  return best;
+}
+const char *rf_asset_variant(const rf_request *req, rf_response *r,
+                             uint64_t size) {
+  if (has_token(r, "cache-control", "no-transform") ||
+      rf_header_value(r->headers, r->header_count, "content-encoding"))
+    return NULL;
+  int q[4];
+  weights(req, q);
+  if (size < 1024 && q[IDENTITY])
+    return NULL;
+  if (!add_vary(r) || rf_header_value(req->headers, req->header_count, "range"))
+    return NULL;
+  coding best = preferred(q);
+  return best == IDENTITY || !q[best] ? NULL : names[best];
+}
 void rf_prepare_response(const rf_request *req, rf_response *r) {
   if (r->status < 200 || r->status == 204 || r->status == 304 ||
       rf_header_value(r->headers, r->header_count, "content-encoding"))
@@ -301,10 +322,7 @@ void rf_prepare_response(const rf_request *req, rf_response *r) {
     rf_error_response(r, 500);
     return;
   }
-  coding best = IDENTITY;
-  for (int a = GZIP; a <= ZSTD; a++)
-    if (q[a] > 0 && q[a] >= q[best])
-      best = (coding)a;
+  coding best = preferred(q);
   if (!q[best]) {
     rf_error_response(r, 406);
     return;

@@ -948,6 +948,270 @@ static void test_concurrency(const char *http_url, int tcp_port, const char *wor
     check(total == N * 4 * 5, "8-thread concurrency stress test (HTTP + FS + TCP + time + cmd)", summary);
 }
 
+static void test_basic_gaps(
+    const char *http_url, const char *https_url, const char *ca_bundle, const char *workdir
+) {
+    char req[4096];
+    char *r = NULL;
+
+    /* 1. Binary-safe OsPath + enriched fs.stat metadata + lossless fs.list */
+    char os_root[1024];
+    snprintf(os_root, sizeof(os_root), "%s/os_paths", workdir);
+    mkdir(os_root, 0750);
+
+    /* Write via OsPath UTF-8 object and chmod 0750 to verify executable/readable/writable + timestamps */
+    snprintf(req, sizeof(req),
+        "{\"root\":{\"encoding\":\"utf8\",\"utf8\":\"%s\"},"
+        "\"path\":{\"encoding\":\"utf8\",\"utf8\":\"tool.sh\"},"
+        "\"content\":\"#!/bin/sh\\necho ok\\n\",\"create_dirs\":false,\"overwrite\":true}",
+        os_root);
+    r = call_effect("fs.write", req);
+    check(has_substr(r, "\"ok\":{") && has_substr(r, "\"os_path\":{\"encoding\":\"utf8\",\"utf8\":\"tool.sh\"}"),
+          "fs.write accepts OsPath object and returns os_path", r);
+    free(r);
+
+    char tool_full[1200];
+    snprintf(tool_full, sizeof(tool_full), "%s/tool.sh", os_root);
+    chmod(tool_full, 0750);
+
+    snprintf(req, sizeof(req),
+        "{\"root\":{\"encoding\":\"utf8\",\"utf8\":\"%s\"},"
+        "\"path\":{\"encoding\":\"unix_bytes\",\"bytes_base64\":\"dG9vbC5zaA==\"}}",
+        os_root);
+    r = call_effect("fs.stat", req);
+    check(has_substr(r, "\"exists\":true") &&
+          has_substr(r, "\"kind\":\"file\"") &&
+          has_substr(r, "\"readable\":true") &&
+          has_substr(r, "\"writable\":true") &&
+          has_substr(r, "\"executable\":true") &&
+          has_substr(r, "\"atime_ms\":") &&
+          has_substr(r, "\"created_ms\":") &&
+          has_substr(r, "\"has_created_time\":") &&
+          has_substr(r, "\"os_path\":{\"encoding\":\"utf8\",\"utf8\":\"tool.sh\"}"),
+          "fs.stat returns full metadata (perms, atime, created, os_path)", r);
+    free(r);
+
+    /* Valid Windows UTF-16 OsPath lowers cleanly on Unix */
+    snprintf(req, sizeof(req),
+        "{\"root\":{\"encoding\":\"utf8\",\"utf8\":\"%s\"},"
+        "\"path\":{\"encoding\":\"windows_u16s\",\"u16s\":[116,111,111,108,46,115,104]}}",
+        os_root);
+    r = call_effect("fs.stat", req);
+    check(has_substr(r, "\"exists\":true") && has_substr(r, "\"kind\":\"file\""),
+          "fs.stat lowers valid windows_u16s OsPath on Unix", r);
+    free(r);
+
+    /* Unpaired Windows UTF-16 surrogate rejected on Unix */
+    snprintf(req, sizeof(req),
+        "{\"root\":{\"encoding\":\"utf8\",\"utf8\":\"%s\"},"
+        "\"path\":{\"encoding\":\"windows_u16s\",\"u16s\":[65,55296,66]}}",
+        os_root);
+    r = call_effect("fs.stat", req);
+    check(has_substr(r, "\"error\":\"invalid_argument:"),
+          "fs.stat rejects unpaired Windows UTF-16 surrogate on Unix", r);
+    free(r);
+
+    /* Non-UTF-8 raw Unix filename test: full roundtrip on Linux ext4/tmpfs; VFS EILSEQ check on macOS APFS */
+    /* "raw_\xff\xfe.bin" in base64 = "cmF3X//+LmJpbg==" */
+    snprintf(req, sizeof(req),
+        "{\"root\":{\"encoding\":\"utf8\",\"utf8\":\"%s\"},"
+        "\"path\":{\"encoding\":\"unix_bytes\",\"bytes_base64\":\"cmF3X//+LmJpbg==\"},"
+        "\"content_base64\":\"AQID\",\"overwrite\":true}",
+        os_root);
+    r = call_effect("fs.write", req);
+    if (has_substr(r, "\"ok\":{")) {
+        check(has_substr(r, "\"encoding\":\"unix_bytes\"") && has_substr(r, "cmF3X//+LmJpbg=="),
+              "fs.write roundtrips non-UTF-8 Unix filename losslessly", r);
+        free(r);
+
+        snprintf(req, sizeof(req),
+            "{\"root\":{\"encoding\":\"utf8\",\"utf8\":\"%s\"},\"path\":{\"encoding\":\"utf8\",\"utf8\":\"\"}}",
+            os_root);
+        r = call_effect("fs.list", req);
+        check(has_substr(r, "\"encoding\":\"unix_bytes\"") && has_substr(r, "cmF3X//+LmJpbg=="),
+              "fs.list preserves non-UTF-8 os_name without skipping entry", r);
+        free(r);
+
+        snprintf(req, sizeof(req),
+            "{\"root\":{\"encoding\":\"utf8\",\"utf8\":\"%s\"},"
+            "\"path\":{\"encoding\":\"unix_bytes\",\"bytes_base64\":\"cmF3X//+LmJpbg==\"},"
+            "\"encoding\":\"base64\"}",
+            os_root);
+        r = call_effect("fs.read", req);
+        check(has_substr(r, "\"content_base64\":\"AQID\""),
+              "fs.read reads back non-UTF-8 Unix file", r);
+        free(r);
+
+        snprintf(req, sizeof(req),
+            "{\"root\":{\"encoding\":\"utf8\",\"utf8\":\"%s\"},"
+            "\"path\":{\"encoding\":\"unix_bytes\",\"bytes_base64\":\"cmF3X//+LmJpbg==\"}}",
+            os_root);
+        r = call_effect("fs.delete", req);
+        check(has_substr(r, "\"deleted\":true"),
+              "fs.delete deletes non-UTF-8 Unix file", r);
+        free(r);
+    } else {
+        /* macOS APFS rejects non-UTF-8 filenames at VFS layer (EILSEQ); must NOT fail as utf8_error/invalid_argument */
+        check(has_substr(r, "\"error\":\"io_error:"),
+              "non-UTF-8 Unix filename passes JSON/path layer down to VFS (APFS EILSEQ -> io_error)", r);
+        free(r);
+    }
+
+    /* fs.list enriched entry metadata */
+    snprintf(req, sizeof(req), "{\"root\":\"%s\",\"path\":\"\"}", os_root);
+    r = call_effect("fs.list", req);
+    check(has_substr(r, "\"os_name\":{\"encoding\":\"utf8\",\"utf8\":\"tool.sh\"}") &&
+          has_substr(r, "\"executable\":true") &&
+          has_substr(r, "\"atime_ms\":"),
+          "fs.list includes lossless os_name and full entry metadata", r);
+    free(r);
+
+    /* path.cwd and path.temp_dir emit os_path */
+    r = call_effect("path.cwd", "{}");
+    check(has_substr(r, "\"os_path\":{\"encoding\":"), "path.cwd emits os_path", r);
+    free(r);
+    r = call_effect("path.temp_dir", "{}");
+    check(has_substr(r, "\"os_path\":{\"encoding\":"), "path.temp_dir emits os_path", r);
+    free(r);
+
+    /* 2. Independent binary-safe stdout.write & stderr.write (captured on separate pipes!) */
+    int out_pipe[2], err_pipe[2];
+    if (pipe(out_pipe) == 0 && pipe(err_pipe) == 0) {
+        fflush(stdout);
+        fflush(stderr);
+        int saved_out = dup(STDOUT_FILENO);
+        int saved_err = dup(STDERR_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+
+        char *r1 = call_effect("stdout.write", "{\"content\":\"OUT1\",\"append_newline\":true}");
+        char *r2 = call_effect("stderr.write", "{\"content\":\"ERR1\",\"append_newline\":true}");
+        char *r3 = call_effect("stdout.write", "{\"content_base64\":\"AAEC/v8=\",\"append_newline\":false}");
+        char *r4 = call_effect("stderr.write", "{\"content_base64\":\"//8A\",\"append_newline\":false}");
+
+        dup2(saved_out, STDOUT_FILENO);
+        dup2(saved_err, STDERR_FILENO);
+        close(saved_out);
+        close(saved_err);
+
+        uint8_t obuf[64], ebuf[64];
+        ssize_t on = read(out_pipe[0], obuf, sizeof(obuf));
+        ssize_t en = read(err_pipe[0], ebuf, sizeof(ebuf));
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+
+        const uint8_t exp_out[] = { 'O', 'U', 'T', '1', '\n', 0x00, 0x01, 0x02, 0xFE, 0xFF };
+        const uint8_t exp_err[] = { 'E', 'R', 'R', '1', '\n', 0xFF, 0xFF, 0x00 };
+
+        check(has_substr(r1, "\"bytes\":5") && has_substr(r3, "\"bytes\":5") &&
+              on == (ssize_t)sizeof(exp_out) && memcmp(obuf, exp_out, sizeof(exp_out)) == 0,
+              "stdout.write emits exact line + raw binary bytes independently", r1);
+        check(has_substr(r2, "\"bytes\":5") && has_substr(r4, "\"bytes\":3") &&
+              en == (ssize_t)sizeof(exp_err) && memcmp(ebuf, exp_err, sizeof(exp_err)) == 0,
+              "stderr.write emits exact line + raw binary bytes independently", r2);
+        free(r1); free(r2); free(r3); free(r4);
+    } else {
+        check(false, "pipe setup for stdout/stderr test", "pipe failed");
+    }
+
+    /* 3. Native streaming outgoing HTTP(S) download (http.download) */
+    char dl_root[1024];
+    snprintf(dl_root, sizeof(dl_root), "%s/dl_root", workdir);
+    mkdir(dl_root, 0750);
+
+    /* Stream /big (16384 bytes of 'X') into sub/big.bin */
+    snprintf(req, sizeof(req),
+        "{\"url\":\"%s/big\",\"root\":\"%s\",\"path\":\"sub/big.bin\","
+        "\"max_bytes\":65536,\"create_dirs\":true,\"overwrite\":false}",
+        http_url, dl_root);
+    r = call_effect("http.download", req);
+    check(has_substr(r, "\"status\":200") && has_substr(r, "\"bytes\":16384") &&
+          has_substr(r, "\"path\":\"sub/big.bin\"") && has_substr(r, "\"sha256\":\""),
+          "http.download streams 16 KiB file into rooted path", r);
+    free(r);
+
+    /* Verify overwrite: false rejects collision */
+    r = call_effect("http.download", req);
+    check(has_substr(r, "\"error\":\"already_exists:"),
+          "http.download overwrite=false rejects collision", r);
+    free(r);
+
+    /* Redirect with intermediate 302 body -> temp file MUST rewind so final file contains ONLY /hello ("hello-world") */
+    snprintf(req, sizeof(req),
+        "{\"url\":\"%s/redirect/2\",\"root\":\"%s\",\"path\":\"redir.txt\","
+        "\"follow_redirects\":true,\"max_redirects\":5}",
+        http_url, dl_root);
+    r = call_effect("http.download", req);
+    check(has_substr(r, "\"status\":200") && has_substr(r, "\"bytes\":11") &&
+          has_substr(r, "\"redirects\":2"),
+          "http.download rewinds intermediate redirect body cleanly", r);
+    free(r);
+
+    snprintf(req, sizeof(req), "{\"root\":\"%s\",\"path\":\"redir.txt\"}", dl_root);
+    r = call_effect("fs.read", req);
+    check(has_substr(r, "\"content\":\"hello-world\""),
+          "http.download redirected file contains exact final body", r);
+    free(r);
+
+    /* max_bytes overflow aborts and leaves zero destination/temp files */
+    snprintf(req, sizeof(req),
+        "{\"url\":\"%s/big\",\"root\":\"%s\",\"path\":\"too_big.bin\",\"max_bytes\":1024}",
+        http_url, dl_root);
+    r = call_effect("http.download", req);
+    check(has_substr(r, "\"error\":\"limit_exceeded:"),
+          "http.download rejects body exceeding max_bytes", r);
+    free(r);
+
+    /* only_on_2xx rejects 404 and does not commit file */
+    snprintf(req, sizeof(req),
+        "{\"url\":\"%s/missing\",\"root\":\"%s\",\"path\":\"not_saved.bin\",\"only_on_2xx\":true}",
+        http_url, dl_root);
+    r = call_effect("http.download", req);
+    check(has_substr(r, "\"error\":\"protocol_error:"),
+          "http.download only_on_2xx rejects HTTP 404", r);
+    free(r);
+
+    /* expected_sha256 mismatch rejects and does not commit file */
+    snprintf(req, sizeof(req),
+        "{\"url\":\"%s/binary\",\"root\":\"%s\",\"path\":\"bad_sha.bin\","
+        "\"expected_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}",
+        http_url, dl_root);
+    r = call_effect("http.download", req);
+    check(has_substr(r, "\"error\":\"io_error:") && has_substr(r, "sha256"),
+          "http.download rejects sha256 mismatch without committing", r);
+    free(r);
+
+    /* Path escape blocked */
+    snprintf(req, sizeof(req),
+        "{\"url\":\"%s/hello\",\"root\":\"%s\",\"path\":\"../escape.txt\"}",
+        http_url, dl_root);
+    r = call_effect("http.download", req);
+    check(has_substr(r, "\"error\":\"path_escape:"),
+          "http.download blocks path traversal", r);
+    free(r);
+
+    /* Verify HTTPS download with custom CA bundle works end-to-end */
+    if (https_url && ca_bundle) {
+        snprintf(req, sizeof(req),
+            "{\"url\":\"%s/binary\",\"root\":\"%s\",\"path\":\"tls_bin.dat\",\"ca_bundle\":\"%s\"}",
+            https_url, dl_root, ca_bundle);
+        r = call_effect("http.download", req);
+        check(has_substr(r, "\"status\":200") && has_substr(r, "\"bytes\":5"),
+              "http.download streams over HTTPS with trusted ca_bundle", r);
+        free(r);
+    }
+
+    /* Confirm zero leaked .rf_tmp_*.dl files in dl_root */
+    snprintf(req, sizeof(req), "{\"root\":\"%s\",\"path\":\"\"}", dl_root);
+    r = call_effect("fs.list", req);
+    check(!has_substr(r, ".rf_tmp_") && !has_substr(r, "too_big.bin") &&
+          !has_substr(r, "not_saved.bin") && !has_substr(r, "bad_sha.bin"),
+          "http.download cleans up all temporary and failed files", r);
+    free(r);
+}
+
 int main(void) {
     const char *http_url = getenv("RF_TEST_HTTP_URL");
     const char *https_url = getenv("RF_TEST_HTTPS_URL");
@@ -969,6 +1233,7 @@ int main(void) {
     test_tcp(tcp_port);
     test_env_path_time(workdir);
     test_concurrency(http_url, tcp_port, workdir);
+    test_basic_gaps(http_url, https_url, ca_bundle, workdir);
 
     printf("effects_native_test: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

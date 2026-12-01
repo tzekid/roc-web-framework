@@ -38,10 +38,13 @@ uint64_t rf_wake_epoch(void) {
 
 static void rf_server_begin_shutdown(rf_server *server);
 void rf_request_stop(void) {
-    uv_once(&g_wake_once,rf_wake_global_init);
+    uv_once(&g_wake_once, rf_wake_global_init);
     uv_mutex_lock(&g_wake_lock);
-    for(rf_server *s=g_active_servers_head;s;s=s->global_next){
-        s->application_stop_pending=true;uv_async_send(&s->job_done_async);
+    for (rf_server *s = g_active_servers_head; s != NULL; s = s->global_next) {
+        if (s->wake_async_open) {
+            s->application_stop_pending = true;
+            uv_async_send(&s->job_done_async);
+        }
     }
     uv_mutex_unlock(&g_wake_lock);
 }
@@ -133,6 +136,54 @@ static void on_commit_wake(uv_async_t *handle) {
     (void)rf_sched_on_commit_wake(&server->sched, cur_epoch, now,
                                   rf_on_sched_rev_wake, server);
     rf_server_drain_pull_ready(server);
+}
+
+void rf_server_wake_inbound(void *server_ptr) {
+    rf_server *server = (rf_server *)server_ptr;
+    if (server && server->inbound_async_open) {
+        uv_async_send(&server->inbound_async);
+    }
+}
+
+static void on_inbound_credit_wake(uv_async_t *handle) {
+    rf_server *server = (rf_server *)handle->data;
+    rf_conn *c = server->conns_head;
+    while (c) {
+        rf_conn *next = c->next;
+        if (!c->closing) {
+            if (c->proto == RF_PROTO_H1 && c->h1.inbound_stream != NULL) {
+                if (c->read_paused_inbound &&
+                    rf_inbound_can_resume_read(c->h1.inbound_stream)) {
+                    c->read_paused_inbound = false;
+                    rf_h1_on_inbound_resume(c);
+                }
+            } else if (c->proto == RF_PROTO_H2 && c->h2.session != NULL) {
+                bool need_pump = false;
+                for (rf_h2_stream *st = c->h2.streams_head; st != NULL; st = st->next) {
+                    if (!st->inbound) {
+                        continue;
+                    }
+                    size_t credit = rf_inbound_take_credit(st->inbound);
+                    if (rf_inbound_is_reader_closed(st->inbound) &&
+                        st->inbound_unconsumed_bytes > credit) {
+                        credit = st->inbound_unconsumed_bytes;
+                    }
+                    if (credit > 0 && st->inbound_unconsumed_bytes > 0) {
+                        size_t give = credit <= st->inbound_unconsumed_bytes
+                                          ? credit
+                                          : st->inbound_unconsumed_bytes;
+                        st->inbound_unconsumed_bytes -= give;
+                        (void)nghttp2_session_consume(c->h2.session, st->stream_id, give);
+                        need_pump = true;
+                    }
+                }
+                if (need_pump && !c->closing) {
+                    rf_h2_pump_send(c);
+                }
+            }
+        }
+        c = next;
+    }
 }
 
 /* ---- Inbound body staging off-loop coordinator (loop thread only) ---- */
@@ -348,10 +399,26 @@ uint64_t rf_server_now_ms(rf_server *server) {
     return uv_now(&server->loop);
 }
 
-void rf_server_observe(rf_server *server, unsigned status, uint64_t bytes, rf_terminal_code terminal) {
-    if (server && server->observe) {
-        server->observe(status, bytes, (unsigned)terminal);
+void rf_server_observe(rf_server *server, const rf_observation *ev) {
+    if (!server || !ev) {
+        return;
     }
+    rf_sched_record_request_duration(&server->sched, ev->duration_ms);
+    if (server->observe_detail) {
+        server->observe_detail(ev);
+    }
+    if (server->observe) {
+        server->observe(ev->status, ev->representation_bytes, ev->terminal_code);
+    }
+}
+
+void rf_report(rf_conn *conn,unsigned status,uint64_t bytes,rf_terminal_code outcome,
+               uint64_t start,uint8_t method,uint8_t protocol,uint8_t route,rf_slice path) {
+    uint64_t now=rf_server_now_ms(conn->server);
+    rf_observation ev={.status=status,.terminal_code=outcome,.representation_bytes=bytes,
+        .duration_ms=start && now>=start ? now-start : 0,.method=method,.protocol=protocol,
+        .route_class=route,.path=path};
+    rf_server_observe(conn->server,&ev);
 }
 
 static uint64_t rf_env_u64(const char *name, uint64_t def_val) {
@@ -448,7 +515,8 @@ bool rf_conn_outbound_backpressured(const rf_conn *conn) {
 
 void rf_conn_start_read(rf_conn *conn) {
     if (conn->closing || conn->reading || conn->peer_eof ||
-        conn->read_paused_backpressure || conn->read_paused_stage) {
+        conn->read_paused_backpressure || conn->read_paused_stage ||
+        conn->read_paused_inbound) {
         return;
     }
     int rc = uv_read_start((uv_stream_t *)&conn->tcp, on_conn_alloc, on_conn_read);
@@ -564,6 +632,14 @@ static void on_wire_write_done(uv_write_t *req, int status) {
     if (status < 0) {
         rf_conn_close(conn);
         return;
+    }
+
+    /* Release large peak outbound buffers so idle keep-alive connections do not retain them. */
+    if (conn->wire_inflight.cap > RF_WIRE_BUF_IDLE_KEEP_BYTES) {
+        rf_buf_free(&conn->wire_inflight);
+    }
+    if (conn->wire_out.len == 0 && conn->wire_out.cap > RF_WIRE_BUF_IDLE_KEEP_BYTES) {
+        rf_buf_free(&conn->wire_out);
     }
 
     uint64_t now = rf_server_now_ms(conn->server);
@@ -742,7 +818,19 @@ static void on_conn_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf
         conn->peer_eof = true;
         rf_conn_stop_read(conn);
         if (conn->proto == RF_PROTO_H1) {
-            rf_h1_on_eof(conn);
+            if (!conn->use_tls) {
+                /* Preserve valid plaintext HTTP/1.x TCP half-close (SHUT_WR). */
+                rf_h1_on_eof(conn);
+                return;
+            }
+            /* Abrupt TLS TCP EOF without close_notify is a full socket close. */
+            rf_conn_close(conn);
+            return;
+        }
+        if (conn->proto == RF_PROTO_H2 &&
+            (conn->h2.active_streams > 0 || conn->pending_jobs > 0)) {
+            /* HTTP/2 does not use TCP half-close: peer closed the socket with work in flight. */
+            rf_conn_close(conn);
             return;
         }
         if (conn->pending_jobs > 0 || conn->write_in_flight || conn->wire_out.len > 0) {
@@ -829,7 +917,15 @@ static void on_sweep_timer(uv_timer_t *timer) {
     if (server->sched.shutting_down) {
         return;
     }
-    if(server->heap_pressure)server->heap_pressure(server->sched.metrics.connections_active+server->sched.metrics.streams_active);
+    if (server->heap_pressure) {
+        uint64_t cur = server->sched.metrics.connections_active +
+                       server->sched.metrics.streams_active;
+        uint64_t peak = rf_sched_take_pressure_peak(&server->sched);
+        if (peak > cur) {
+            server->heap_pressure(peak);
+        }
+        server->heap_pressure(cur);
+    }
     uint64_t now = rf_server_now_ms(server);
     rf_conn *c = server->conns_head;
     while (c) {
@@ -873,17 +969,35 @@ static void on_jobs_done(uv_async_t *handle) {
 
         if (job->kind == RF_JOB_HANDLER) {
             uint64_t req_start_ms = job->req_start_ms;
+            uint8_t obs_method = job->obs_method;
+            uint8_t obs_protocol = job->obs_protocol;
+            char path_buf[RF_OBS_PATH_MAX + 1u];
+            rf_slice obs_path = {rf_empty_bytes, 0};
+            if (server->observe_flags & RF_OBSERVE_INCLUDE_PATH) {
+                size_t plen = rf_obs_sanitize_path(job->target_buf.data, job->target_buf.len,
+                                                   path_buf, sizeof(path_buf));
+                obs_path.ptr = (const uint8_t *)path_buf;
+                obs_path.len = plen;
+            }
             rf_job_free_request_data(job);
 
             if (!conn || conn->closing) {
                 rf_sched_finish_handler_job(&server->sched, 1u);
                 uint64_t now = rf_server_now_ms(server);
-                rf_sched_record_request_duration(&server->sched,
-                                                 now >= req_start_ms ? now - req_start_ms : 0);
                 unsigned st = (job->response.status >= 100u && job->response.status <= 999u)
                                   ? job->response.status
                                   : 500u;
-                rf_server_observe(server, st, 0, RF_TERMINAL_DISCONNECT);
+                rf_observation ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.status = st;
+                ev.terminal_code = RF_TERMINAL_DISCONNECT;
+                ev.representation_bytes = 0;
+                ev.duration_ms = now >= req_start_ms ? now - req_start_ms : 0;
+                ev.method = obs_method;
+                ev.protocol = obs_protocol;
+                ev.route_class = rf_classify_response_route(&job->response);
+                ev.path = obs_path;
+                rf_server_observe(server, &ev);
                 rf_response_free(&job->response);
                 free(job);
                 if (conn) {
@@ -899,7 +1013,7 @@ static void on_jobs_done(uv_async_t *handle) {
                 rf_response res = job->response;
                 free(job);
                 /* rf_h2_on_job_done calls rf_sched_finish_handler_job (marking late if stream closed). */
-                rf_h2_on_job_done(conn, sid, &res);
+                rf_h2_on_job_done(conn, sid, &res, req_start_ms, obs_method, obs_protocol, obs_path);
             } else {
                 rf_sched_finish_handler_job(&server->sched, 1u);
                 rf_response_free(&job->response);
@@ -946,6 +1060,9 @@ static void on_jobs_done(uv_async_t *handle) {
                         job->stage_handle = NULL;
                         rf_job_destroy(job);
                         if (conn) {
+                            if (!conn->closing && conn->proto == RF_PROTO_H2) {
+                                rf_h2_check_drain_complete(conn);
+                            }
                             rf_conn_maybe_free(conn);
                         }
                         rf_stage_try_dispatch(stage);
@@ -953,6 +1070,9 @@ static void on_jobs_done(uv_async_t *handle) {
                         rf_job_destroy(job);
                         rf_stage_free(stage);
                         if (conn) {
+                            if (!conn->closing && conn->proto == RF_PROTO_H2) {
+                                rf_h2_check_drain_complete(conn);
+                            }
                             rf_conn_maybe_free(conn);
                         }
                     }
@@ -995,6 +1115,11 @@ void rf_server_check_shutdown(rf_server *server) {
     }
 
     rf_job_pool_stop(server);
+
+    if (server->inbound_async_open) {
+        server->inbound_async_open = false;
+        uv_close((uv_handle_t *)&server->inbound_async, NULL);
+    }
 
     if (server->wake_async_open) {
         rf_server_unregister_global(server);
@@ -1102,6 +1227,10 @@ static void rf_server_cleanup_partial(rf_server *server) {
         uv_close((uv_handle_t *)&server->shutdown_timer, NULL);
     }
     rf_job_pool_stop(server);
+    if (server->inbound_async_open) {
+        server->inbound_async_open = false;
+        uv_close((uv_handle_t *)&server->inbound_async, NULL);
+    }
     if (server->wake_async_open) {
         rf_server_unregister_global(server);
         uv_close((uv_handle_t *)&server->wake_async, NULL);
@@ -1153,6 +1282,8 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
     memset(&server, 0, sizeof(server));
     server.handler = handler;
     server.observe = cfg->observe;
+    server.observe_detail = cfg->observe_detail;
+    server.observe_flags = cfg->observe_flags;
     server.on_drain=cfg->on_drain;
     server.heap_pressure=cfg->heap_pressure;
     server.max_body_bytes = cfg->max_body_bytes > 0 ? cfg->max_body_bytes : RF_DEFAULT_MAX_BODY_BYTES;
@@ -1174,6 +1305,8 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
     if (msj > 8u) msj = 8u;
     server.max_stage_jobs = msj;
 
+    server.inbound_mgr = rf_inbound_default_manager();
+
     server.header_timeout_ms = rf_env_u64("RF_HEADER_TIMEOUT_MS", RF_DEFAULT_HEADER_TIMEOUT_MS);
     server.body_timeout_ms = rf_env_u64("RF_BODY_TIMEOUT_MS", RF_DEFAULT_BODY_TIMEOUT_MS);
     server.idle_timeout_ms = rf_env_u64("RF_IDLE_TIMEOUT_MS", RF_DEFAULT_IDLE_TIMEOUT_MS);
@@ -1192,14 +1325,12 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
 
     if (uv_loop_init(&server.loop) != 0) {
         rf_server_cleanup_partial(&server);
-        rf_sched_deinit(&server.sched);
         return -1;
     }
     server.loop_initialized = true;
 
     if (uv_async_init(&server.loop, &server.job_done_async, on_jobs_done) != 0) {
         rf_server_cleanup_partial(&server);
-        rf_sched_deinit(&server.sched);
         return -1;
     }
     server.job_done_async.data = &server;
@@ -1207,22 +1338,37 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
 
     if (uv_async_init(&server.loop, &server.wake_async, on_commit_wake) != 0) {
         rf_server_cleanup_partial(&server);
-        rf_sched_deinit(&server.sched);
         return -1;
     }
     server.wake_async.data = &server;
     rf_server_register_global(&server);
 
+    if (uv_async_init(&server.loop, &server.inbound_async, on_inbound_credit_wake) != 0) {
+        rf_server_cleanup_partial(&server);
+        return -1;
+    }
+    server.inbound_async.data = &server;
+    server.inbound_async_open = true;
+
     unsigned workers = rf_sched_worker_count(server.sched.max_jobs, uv_available_parallelism());
+    /* Blocking app callbacks can share one physical CPU while waiting for disk.
+     * Keep an explicit deployment override inside the admission budget. */
+    uint64_t configured_workers = rf_env_u64("ROC_WEB_WORKERS", workers);
+    if (configured_workers > 0 && configured_workers <= 64 && configured_workers <= server.sched.max_jobs)
+        workers = (unsigned)configured_workers;
+    size_t max_inb = workers > 1u ? (size_t)(workers / 2u) : 1u;
+    if (max_inb > 16u) {
+        max_inb = 16u;
+    }
+    server.max_inbound_streams = max_inb;
+
     if (!rf_job_pool_start(&server, workers)) {
         rf_server_cleanup_partial(&server);
-        rf_sched_deinit(&server.sched);
         return -1;
     }
 
     if (uv_tcp_init(&server.loop, &server.listener) != 0) {
         rf_server_cleanup_partial(&server);
-        rf_sched_deinit(&server.sched);
         return -1;
     }
     server.listener.data = &server;
@@ -1230,7 +1376,6 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
 
     if (uv_tcp_bind(&server.listener, (const struct sockaddr *)&bind_addr, 0) != 0) {
         rf_server_cleanup_partial(&server);
-        rf_sched_deinit(&server.sched);
         return -1;
     }
 

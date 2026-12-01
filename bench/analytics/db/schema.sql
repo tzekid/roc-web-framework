@@ -21,3 +21,8 @@ CREATE TABLE console_commands (
     value INTEGER NOT NULL,
     accepted_ns INTEGER NOT NULL
 ) STRICT;
+
+CREATE TABLE stream_tokens (
+    token TEXT PRIMARY KEY,
+    active INTEGER NOT NULL
+) STRICT;

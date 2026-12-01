@@ -33,6 +33,8 @@ extern "C" {
 #define RF_UPLOAD_TOKEN_LEN 32u
 #define RF_UPLOAD_SHA256_LEN 64u
 #define RF_UPLOAD_HANDLE_HEADER "x-roc-web-upload-handle"
+#define RF_UPLOAD_DEFAULT_READ_CHUNK_BYTES (64u * 1024u)
+#define RF_UPLOAD_MAX_READ_CHUNK_BYTES (1024u * 1024u)
 
 typedef struct rf_upload_store rf_upload_store;
 typedef struct rf_upload_writer rf_upload_writer;
@@ -193,10 +195,31 @@ rf_upload_status rf_upload_revoke_token(rf_upload_store *store,
                                         char *err,
                                         size_t err_cap);
 
+/* Request-scoped one-shot sequential chunk reader over a staged part. */
+rf_upload_status rf_upload_reader_open(rf_upload_store *store,
+                                       const char *token,
+                                       size_t part_index,
+                                       uint64_t *out_part_bytes,
+                                       char *err,
+                                       size_t err_cap);
+rf_upload_status rf_upload_reader_read(rf_upload_store *store,
+                                       const char *token,
+                                       size_t part_index,
+                                       size_t max_chunk_bytes,
+                                       uint64_t max_total_bytes,
+                                       uint8_t *out_buf,
+                                       size_t out_cap,
+                                       size_t *out_bytes,
+                                       bool *out_eof,
+                                       uint64_t *out_offset,
+                                       char *err,
+                                       size_t err_cap);
+
 /*
  * Optional JSON effect adapter matching rf_effect() conventions:
  *   Operations: "upload.inspect", "upload.publish", "upload.discard",
- *               "upload.release", "upload.stats".
+ *               "upload.release", "upload.open_reader", "upload.read_chunk",
+ *               "upload.stats".
  *   If store is NULL, uses rf_upload_default_store().
  *   Returns malloc-owned {"ok":...} or {"error":"<code>: <detail>"}.
  */

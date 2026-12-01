@@ -3,11 +3,14 @@
 
 Covers:
 1. Zig unit tests: all 80 upstream uzyn/passcay tests + verifier.zig + C ABI FFI tests,
-   plus static library (`libpasskeys.a`), CMake object (`zig build-obj`), and CLI binary builds.
+   plus static library (`libpasskeys.a`) and CMake object (`zig build-obj -fno-compiler-rt`).
 2. Roc 0.1.0 checks & unit tests: `integrations/passkeys/main.roc` package + `example/main.roc`.
-3. Base host isolation: compiled base host does NOT link `rf_passkeys_effect` and refuses
-   `NativeEffect` with 503 `verifier_unavailable` unless opted in.
-4. Real headless Chromium CDP virtual authenticator E2E against a compiled native Roc+Zig app:
+3. Base host isolation: default `./web build` (without `--passkeys`) does NOT link
+   `rf_passkeys_effect` and refuses `passkeys.*` with 503 (`unsupported_operation: build this
+   application with --passkeys`).
+4. Real headless Chromium CDP virtual authenticator E2E against the real fixture compiled with
+   `./web build --passkeys` (single-process in-process `rf_passkeys_effect` via `native/optional.c`):
+   - Verifies `rf_passkeys_effect` is linked directly into the compiled native binary
    - WebAuthn registration (`navigator.credentials.create`) + SQLite COSE public-key persistence
    - Single-use challenge consumption & registration replay refusal
    - WebAuthn assertion (`navigator.credentials.get`) + `Session.create!` `__Host-session` cookie
@@ -76,6 +79,27 @@ def run_checked(argv, *, cwd=None, env=None, input_text=None, timeout=180):
             f"--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
         )
     return proc
+
+
+def web_build_cmd(app: Path, output: Path, *, passkeys: bool) -> list:
+    cmd: list = [sys.executable, ROOT / "web", "build"]
+    if passkeys:
+        cmd.append("--passkeys")
+    if platform.system() == "Darwin":
+        pkg = subprocess.run(
+            ["pkg-config", "--exists", "libuv", "libllhttp", "libnghttp2", "openssl", "libcurl", "sqlite3"],
+            env=build_env(),
+            capture_output=True,
+        )
+        if pkg.returncode == 0:
+            cmd.append("--system-libs")
+    elif not (
+        (ROOT / ".build" / "vendor" / "llhttp" / "CMakeLists.txt").is_file()
+        and (ROOT / ".build" / "tls" / "include" / "openssl" / "ssl.h").is_file()
+    ):
+        cmd.append("--system-libs")
+    cmd.extend([app, "-o", output])
+    return cmd
 
 
 def find_chrome() -> str:
@@ -323,12 +347,10 @@ class SimpleCDPClient:
         self.call("Page.navigate", {"url": url})
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            # Check buffered events first
             for idx, ev in enumerate(self._events):
                 if ev.get("method") == "Page.loadEventFired":
                     del self._events[idx]
                     return
-            # Evaluate document.readyState as a reliable cross-version completion check
             res = self.evaluate("document.readyState + '|' + window.location.href")
             if isinstance(res, str) and res.startswith("complete|") and url in res:
                 return
@@ -391,7 +413,6 @@ class HeadlessChrome:
         self.debug_port = parsed.port
         assert self.debug_port is not None
 
-        # Drain remaining stderr so Chrome cannot block on pipe buffer.
         def drain():
             assert self.proc.stderr is not None
             try:
@@ -425,18 +446,19 @@ class HeadlessChrome:
 class PasskeysIntegrationTests(unittest.TestCase):
     temp_dir: tempfile.TemporaryDirectory
     work_dir: Path
-    helper_bin: Path
-    app_bin: Path
+    static_lib: Path
+    base_bin: Path
+    passkeys_bin: Path
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.temp_dir = tempfile.TemporaryDirectory(prefix="roc-passkeys-test-")
         cls.addClassCleanup(cls.temp_dir.cleanup)
         cls.work_dir = Path(cls.temp_dir.name)
+
+        # Build standalone static library into temp prefix (keeps repo clean).
         zig_prefix = cls.work_dir / "zig-out"
         zig_cache = cls.work_dir / "zig-cache"
-
-        # Build passkeys static library & helper binary into temp prefix (keeps repo clean).
         run_checked(
             [
                 "zig",
@@ -450,33 +472,28 @@ class PasskeysIntegrationTests(unittest.TestCase):
             cwd=PASSKEYS_NATIVE,
             env=build_env(),
         )
-        cls.helper_bin = zig_prefix / "bin" / "passkeys-verify"
         cls.static_lib = zig_prefix / "lib" / "libpasskeys.a"
-        assert cls.helper_bin.is_file(), f"Missing {cls.helper_bin}"
         assert cls.static_lib.is_file(), f"Missing {cls.static_lib}"
 
-        # Build the real native Roc+Zig application binary via ./web build.
-        cls.app_bin = cls.work_dir / "passkeys-demo"
-        cmd = [sys.executable, ROOT / "web", "build"]
-        if (ROOT / ".build" / "vendor" / "llhttp" / "CMakeLists.txt").is_file() and (
-            ROOT / ".build" / "tls" / "include" / "openssl" / "ssl.h"
-        ).is_file():
-            pass  # use prebuilt locked vendor libraries if available
-        else:
-            cmd.append("--system-libs")
-        if platform.system() == "Darwin":
-            # Prefer fast system libs if pkg-config finds them; else default locked vendor.
-            if "--system-libs" not in cmd:
-                pkg = subprocess.run(
-                    ["pkg-config", "--exists", "libuv", "libllhttp", "libnghttp2", "openssl", "libcurl", "sqlite3"],
-                    env=build_env(),
-                    capture_output=True,
-                )
-                if pkg.returncode == 0:
-                    cmd.append("--system-libs")
-        cmd.extend([PASSKEYS_EXAMPLE, "-o", cls.app_bin])
-        run_checked(cmd, cwd=ROOT, env=build_env(), timeout=240)
-        assert cls.app_bin.is_file(), f"Missing built app binary {cls.app_bin}"
+        # 1. Build real fixture WITHOUT --passkeys (base host must omit passkeys).
+        cls.base_bin = cls.work_dir / "passkeys-demo-base"
+        run_checked(
+            web_build_cmd(PASSKEYS_EXAMPLE, cls.base_bin, passkeys=False),
+            cwd=ROOT,
+            env=build_env(),
+            timeout=240,
+        )
+        assert cls.base_bin.is_file(), f"Missing base host binary {cls.base_bin}"
+
+        # 2. Build real fixture WITH --passkeys (links rf_passkeys_effect in-process).
+        cls.passkeys_bin = cls.work_dir / "passkeys-demo-native"
+        run_checked(
+            web_build_cmd(PASSKEYS_EXAMPLE, cls.passkeys_bin, passkeys=True),
+            cwd=ROOT,
+            env=build_env(),
+            timeout=240,
+        )
+        assert cls.passkeys_bin.is_file(), f"Missing native passkeys binary {cls.passkeys_bin}"
 
     def test_01_zig_passcay_and_verifier_tests(self) -> None:
         zig_cache = self.work_dir / "zig-test-cache"
@@ -486,11 +503,10 @@ class PasskeysIntegrationTests(unittest.TestCase):
             env=build_env(),
         )
 
-        # Verify static library exports the optional C ABI symbol.
         nm = run_checked(["nm", "-gU", self.static_lib], env=build_env())
         self.assertIn("rf_passkeys_effect", nm.stdout)
 
-        # Verify the CMake zig build-obj invocation compiles cleanly and exports rf_passkeys_effect.
+        # Verify the exact CMake zig build-obj invocation exports rf_passkeys_effect without compiler_rt.
         obj_path = self.work_dir / "rf-passkeys-cmake-check.o"
         run_checked(
             [
@@ -517,16 +533,6 @@ class PasskeysIntegrationTests(unittest.TestCase):
         nm_obj = run_checked(["nm", "-gU", obj_path], env=build_env())
         self.assertIn("rf_passkeys_effect", nm_obj.stdout)
 
-        # Smoke-test CLI helper directly.
-        chal_res = run_checked(
-            [self.helper_bin, "passkeys.generate_challenge"],
-            input_text="{}",
-            env=build_env(),
-        )
-        chal_data = json.loads(chal_res.stdout)
-        self.assertIn("ok", chal_data)
-        self.assertEqual(len(chal_data["ok"]["challenge"]), 43)
-
     def test_02_roc_package_and_example_unit_tests(self) -> None:
         run_checked(["roc", "check", PASSKEYS_DIR / "main.roc"], cwd=ROOT, env=build_env())
         run_checked(["roc", "test", PASSKEYS_DIR / "Passkeys.roc"], cwd=ROOT, env=build_env())
@@ -534,22 +540,24 @@ class PasskeysIntegrationTests(unittest.TestCase):
         run_checked(["roc", "test", PASSKEYS_EXAMPLE], cwd=ROOT, env=build_env())
 
     def test_03_base_host_keeps_passkeys_out_unless_opted_in(self) -> None:
-        # Base host binary built without RF_ENABLE_PASSKEYS must NOT contain rf_passkeys_effect.
-        nm = subprocess.run(["nm", "-gU", str(self.app_bin)], capture_output=True, text=True, env=build_env())
-        self.assertNotIn("rf_passkeys_effect", nm.stdout)
+        # Base host built without --passkeys must NOT contain rf_passkeys_effect.
+        nm_base = subprocess.run(["nm", "-gU", str(self.base_bin)], capture_output=True, text=True, env=build_env())
+        self.assertNotIn("rf_passkeys_effect", nm_base.stdout)
 
-        # Running example app in NativeEffect mode (no PASSKEY_VERIFIER_BIN) against base host
-        # must cleanly fail with 503 verifier_unavailable (unsupported_operation).
+        # Opted-in build with --passkeys MUST contain rf_passkeys_effect.
+        nm_optin = run_checked(["nm", "-gU", self.passkeys_bin], env=build_env())
+        self.assertIn("rf_passkeys_effect", nm_optin.stdout)
+
+        # Calling passkeys on the base host must fail explicitly with 503 verifier_unavailable.
         port = reserve_free_port()
         db_path = self.work_dir / "base_host_check.sqlite"
         proc = start_roc_server(
-            self.app_bin,
+            self.base_bin,
             port,
             {
                 "ROC_WEB_DB": str(db_path),
                 "PASSKEY_RP_ID": "localhost",
                 "PASSKEY_ORIGINS": f"http://localhost:{port}",
-                "PASSKEY_VERIFIER_BIN": "",
             },
         )
         try:
@@ -563,10 +571,12 @@ class PasskeysIntegrationTests(unittest.TestCase):
             self.assertIsInstance(body, dict)
             self.assertIn("verifier_unavailable", body["error"])
             self.assertIn("unsupported_operation", body["error"])
+            self.assertIn("--passkeys", body["error"])
         finally:
             stop_proc(proc, expect_zero=True)
 
-    def test_04_chromium_cdp_e2e_passkeys_persistence_and_security(self) -> None:
+    def test_04_chromium_cdp_e2e_native_passkeys_persistence_and_security(self) -> None:
+        """Full single-process `--passkeys` E2E with headless Chromium virtual authenticator."""
         chrome_bin = find_chrome()
         port = reserve_free_port()
         origin = f"http://localhost:{port}"
@@ -583,10 +593,9 @@ class PasskeysIntegrationTests(unittest.TestCase):
             "PASSKEY_SESSION_TTL": "3600",
             "PASSKEY_REQUIRE_UV": "true",
             "PASSKEY_STRICT_SYNCED_COUNTER": "false",
-            "PASSKEY_VERIFIER_BIN": str(self.helper_bin),
         }
 
-        server = start_roc_server(self.app_bin, port, server_env)
+        server = start_roc_server(self.passkeys_bin, port, server_env)
         chrome = HeadlessChrome(chrome_bin, chrome_profile)
         cdp: SimpleCDPClient | None = None
         wrong_server: subprocess.Popen | None = None
@@ -595,7 +604,7 @@ class PasskeysIntegrationTests(unittest.TestCase):
             cdp.call("Network.enable")
             cdp.call("WebAuthn.enable", {"enableUI": False})
 
-            # Create a synced-passkey virtual authenticator (BE=1, BS=1) first.
+            # Create a synced-passkey virtual authenticator (BE=1, BS=1).
             auth_synced = cdp.call(
                 "WebAuthn.addVirtualAuthenticator",
                 {
@@ -662,7 +671,7 @@ class PasskeysIntegrationTests(unittest.TestCase):
             csrf1 = login1["body"]["csrf"]
             self.assertEqual(len(csrf1), 32)
 
-            # Verify Chromium stored the real __Host-session cookie with Secure + HttpOnly + SameSite=Lax.
+            # Verify Chromium stored __Host-session with Secure + HttpOnly + SameSite=Lax.
             cookies = cdp.call("Network.getCookies", {"urls": [origin]})["cookies"]
             sess_cookies = [c for c in cookies if c["name"] == "__Host-session"]
             self.assertEqual(len(sess_cookies), 1, cookies)
@@ -700,7 +709,6 @@ class PasskeysIntegrationTests(unittest.TestCase):
             login_disc = cdp.evaluate("window.loginPasskey('')")
             self.assertEqual(login_disc["status"], 200, login_disc)
             self.assertEqual(login_disc["body"]["actor"], "alice")
-            csrf_disc = login_disc["body"]["csrf"]
 
             # 7. Expired challenge rejection: mint challenge, backdate expires in SQLite, verify 401.
             b_status, b_opts, _ = http_json(port, "POST", "/passkeys/login/begin", {"actor": "alice"})
@@ -728,7 +736,7 @@ class PasskeysIntegrationTests(unittest.TestCase):
 
             # 8. Synced passkey (BE=1) counter semantics:
             #    Simulate another synced device having recorded sign_count=50 while this authenticator
-            #    emits a lower counter (e.g. 3): MUST SUCCEED, retain high-water 50, and record regression.
+            #    emits a lower counter: MUST SUCCEED, retain high-water 50, and track regressions.
             db_exec(
                 db_path,
                 "UPDATE passkey_credentials SET sign_count = 50 WHERE credential_id = ?",
@@ -748,9 +756,9 @@ class PasskeysIntegrationTests(unittest.TestCase):
                 self.assertTrue(login_synced["body"]["sign_count_regressed"])
                 self.assertEqual(reg_count, 1)
 
-            # 9. Restart the compiled Roc+Zig server on the EXACT SAME port & SQLite DB!
+            # 9. Restart the compiled Roc+Zig `--passkeys` server on the SAME port & SQLite DB.
             stop_proc(server, expect_zero=True)
-            server = start_roc_server(self.app_bin, port, server_env)
+            server = start_roc_server(self.passkeys_bin, port, server_env)
 
             # Existing __Host-session cookie STILL works across server restart!
             me_after_restart = cdp.evaluate("window.fetchMe()")
@@ -774,7 +782,7 @@ class PasskeysIntegrationTests(unittest.TestCase):
 
             # 10. Device-bound (BE=0) passkey counter semantics:
             #     Replace virtual authenticator with non-backup-eligible (BE=0, BS=0) authenticator,
-            #     register "bob", verify normal login advances counter, then force stored sign_count=99
+            #     register "bob", verify normal login succeeds, then force stored sign_count=99
             #     and confirm assertion is REJECTED with SignCountRegression!
             cdp.call("WebAuthn.removeVirtualAuthenticator", {"authenticatorId": auth_synced})
             auth_hw = cdp.call(
@@ -803,8 +811,6 @@ class PasskeysIntegrationTests(unittest.TestCase):
             self.assertEqual(login_bob_ok["status"], 200, login_bob_ok)
             self.assertEqual(login_bob_ok["body"]["actor"], "bob")
 
-            # Force known_sign_count=99 in SQLite for device-bound key (BE=0): next assertion with
-            # counter <= 99 MUST fail with SignCountRegression!
             db_exec(
                 db_path,
                 "UPDATE passkey_credentials SET sign_count = 99 WHERE credential_id = ?",
@@ -817,7 +823,7 @@ class PasskeysIntegrationTests(unittest.TestCase):
             # 11. Wrong origin rejection: second server configured for a different allowed origin.
             wrong_port = reserve_free_port()
             wrong_server = start_roc_server(
-                self.app_bin,
+                self.passkeys_bin,
                 wrong_port,
                 {
                     **server_env,
@@ -842,91 +848,6 @@ class PasskeysIntegrationTests(unittest.TestCase):
             stop_proc(server, expect_zero=True)
             if wrong_server is not None:
                 stop_proc(wrong_server, expect_zero=True)
-
-    def test_05_in_process_native_passkeys_flag_e2e(self) -> None:
-        """Verify `./web build --passkeys` links rf_passkeys_effect in-process (NativeEffect)."""
-        chrome_bin = find_chrome()
-        native_bin = self.work_dir / "passkeys-demo-native"
-        cmd = [sys.executable, ROOT / "web", "build", "--passkeys"]
-        if platform.system() == "Darwin":
-            pkg = subprocess.run(
-                ["pkg-config", "--exists", "libuv", "libllhttp", "libnghttp2", "openssl", "libcurl", "sqlite3"],
-                env=build_env(),
-                capture_output=True,
-            )
-            if pkg.returncode == 0:
-                cmd.append("--system-libs")
-        cmd.extend([PASSKEYS_EXAMPLE, "-o", native_bin])
-        run_checked(cmd, cwd=ROOT, env=build_env(), timeout=240)
-        self.assertTrue(native_bin.is_file())
-
-        nm = run_checked(["nm", "-gU", native_bin], env=build_env())
-        self.assertIn("rf_passkeys_effect", nm.stdout)
-
-        port = reserve_free_port()
-        origin = f"http://localhost:{port}"
-        db_path = self.work_dir / "e2e_native_passkeys.sqlite"
-        chrome_profile = self.work_dir / "chrome-profile-native"
-        chrome_profile.mkdir(parents=True, exist_ok=True)
-
-        server = start_roc_server(
-            native_bin,
-            port,
-            {
-                "ROC_WEB_DB": str(db_path),
-                "PASSKEY_RP_ID": "localhost",
-                "PASSKEY_RP_NAME": "Roc Native Passkeys",
-                "PASSKEY_ORIGINS": origin,
-                "PASSKEY_CHALLENGE_TTL": "120",
-                "PASSKEY_SESSION_TTL": "3600",
-                "PASSKEY_VERIFIER_BIN": "",  # Force NativeEffect (in-process rf_passkeys_effect)
-            },
-        )
-        chrome = HeadlessChrome(chrome_bin, chrome_profile)
-        cdp: SimpleCDPClient | None = None
-        try:
-            cdp = chrome.connect_page()
-            cdp.call("Network.enable")
-            cdp.call("WebAuthn.enable", {"enableUI": False})
-            auth_id = cdp.call(
-                "WebAuthn.addVirtualAuthenticator",
-                {
-                    "options": {
-                        "protocol": "ctap2",
-                        "transport": "internal",
-                        "hasResidentKey": True,
-                        "hasUserVerification": True,
-                        "isUserVerified": True,
-                        "automaticPresenceSimulation": True,
-                        "defaultBackupEligibility": True,
-                        "defaultBackupState": True,
-                    }
-                },
-            )["authenticatorId"]
-
-            cdp.navigate(f"{origin}/")
-            reg = cdp.evaluate("window.registerPasskey('carol', 'Carol Native')")
-            self.assertEqual(reg["status"], 201, reg)
-            self.assertEqual(reg["body"]["actor"], "carol")
-
-            replay = cdp.evaluate(f"window.replayRegistration({json.dumps(reg['payload'])})")
-            self.assertEqual(replay["status"], 401, replay)
-            self.assertIn("invalid_or_expired_challenge", replay["body"]["error"])
-
-            login = cdp.evaluate("window.loginPasskey('carol')")
-            self.assertEqual(login["status"], 200, login)
-            self.assertEqual(login["body"]["actor"], "carol")
-
-            me = cdp.evaluate("window.fetchMe()")
-            self.assertEqual(me["status"], 200, me)
-            self.assertEqual(me["body"]["actor"], "carol")
-
-            cdp.call("WebAuthn.removeVirtualAuthenticator", {"authenticatorId": auth_id})
-        finally:
-            if cdp is not None:
-                cdp.close()
-            chrome.close()
-            stop_proc(server, expect_zero=True)
 
 
 if __name__ == "__main__":

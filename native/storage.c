@@ -29,6 +29,7 @@
 #define RF_MAX_WAITERS_CAP 1024
 #define RF_DEFAULT_READ_WAIT_MS 5000u
 #define RF_DEFAULT_WRITE_WAIT_MS 5000u
+#define RF_DEFAULT_MAX_LEASE_MS 5000u
 #define RF_DEFAULT_MAX_STMT_MS 5000u
 #define RF_MAX_TIMEOUT_MS 300000u
 #define RF_DEFAULT_MAX_ROWS 10000
@@ -41,6 +42,12 @@
 #define RF_DEFAULT_EVENT_LIMIT 100
 #define RF_MAX_EVENT_LIMIT 1000
 #define RF_EPOCH_HEX_LEN 32
+#define RF_LEASE_TOKEN_BYTES 32u
+#define RF_LEASE_TOKEN_HEX_LEN 64u
+#define RF_EXPIRED_RING_CAP 64u
+#define RF_DEFAULT_STMT_CACHE_SIZE 64u
+#define RF_MAX_STMT_CACHE_SIZE 256u
+#define RF_STMT_CACHE_MAX_SQL_BYTES 16384u
 
 /* ============================================================================
  * Portable OS Helpers (macOS, Linux, Native Windows x64 via libuv)
@@ -1273,15 +1280,69 @@ static bool sha256_hash_canonical_json(rf_sha256_ctx *ctx, const rf_json *v) {
 }
 
 /* ============================================================================
- * Global Storage Engine State (Portable libuv Locks, Bounded Wait Queues)
+ * Global Storage Engine State (Portable libuv Locks, Bounded Wait Queues,
+ * Request-Scoped Interactive Read/Write Transaction Leases)
  * Lock order: g_init_mu -> g_writer_mu -> g_readers_mu
+ * g_scope_mu is a leaf lock (never nests any other mutex).
  * Neither g_writer_mu nor g_readers_mu is ever held across SQLite I/O.
  * ============================================================================ */
 
 typedef struct {
+    sqlite3_stmt *stmt;
+    char *sql;
+    size_t sql_len;
+    uint64_t sql_hash;
+    int auth_mode;
+    uint64_t last_used_seq;
+    bool in_use;
+} rf_stmt_cache_entry;
+
+typedef struct {
+    rf_stmt_cache_entry *entries;
+    int cap;
+    int count;
+    uint64_t lru_clock;
+    uint64_t schema_epoch;
+    int64_t sqlite_schema_cookie;
+    bool has_cookie;
+    sqlite3_stmt *cookie_stmt;
+} rf_stmt_cache;
+
+typedef struct {
+    sqlite3_stmt *stmt;
+    rf_stmt_cache *cache; /* NULL if uncached */
+    int slot;             /* >= 0 if cached, -1 if uncached */
+} rf_prepared_stmt;
+
+typedef struct {
     sqlite3 *db;
     bool in_use;
+    rf_stmt_cache stmt_cache;
 } rf_reader_slot;
+
+typedef struct rf_scope_frame {
+    uint64_t scope_id;
+    uint64_t generation_id;
+    struct rf_scope_frame *prev;
+} rf_scope_frame;
+
+typedef struct {
+    bool active;
+    bool in_op;
+    bool abort_requested;
+    bool timed_out;
+    bool is_write;
+    bool has_writes;
+    bool holds_writer;
+    int reader_slot;
+    sqlite3 *db;
+    char token[RF_LEASE_TOKEN_HEX_LEN + 1];
+    uint64_t owner_scope;
+    uint64_t owner_generation;
+    uint64_t started_ns;
+    uint64_t deadline_ns;
+    uint64_t lease_ms;
+} rf_tx_lease;
 
 static uv_once_t g_locks_once = UV_ONCE_INIT;
 static uv_mutex_t g_init_mu;
@@ -1289,6 +1350,12 @@ static uv_mutex_t g_writer_mu;
 static uv_cond_t  g_writer_cond;
 static uv_mutex_t g_readers_mu;
 static uv_cond_t  g_readers_cond;
+static uv_mutex_t g_scope_mu;
+static uv_mutex_t g_cache_stats_mu;
+static uv_key_t   g_scope_key;
+
+static uint64_t g_next_scope_id = 1;
+static uint64_t g_token_fallback_seq = 0;
 
 static void init_locks_cb(void) {
     uv_mutex_init(&g_init_mu);
@@ -1296,6 +1363,9 @@ static void init_locks_cb(void) {
     uv_cond_init(&g_writer_cond);
     uv_mutex_init(&g_readers_mu);
     uv_cond_init(&g_readers_cond);
+    uv_mutex_init(&g_scope_mu);
+    uv_mutex_init(&g_cache_stats_mu);
+    uv_key_create(&g_scope_key);
 }
 
 static void ensure_locks_ready(void) {
@@ -1307,15 +1377,148 @@ static bool g_is_memory_db = false;
 static char g_db_path[RF_PATH_MAX];
 static char g_epoch[RF_EPOCH_HEX_LEN + 1];
 static sqlite3 *g_writer = NULL;
+static rf_stmt_cache g_writer_stmt_cache;
 
-/* Writer bounded queue monitor state (protected by g_writer_mu) */
+/* Per-connection statement cache global stats & epoch (protected by leaf g_cache_stats_mu) */
+static int g_stmt_cache_cap = (int)RF_DEFAULT_STMT_CACHE_SIZE;
+static uint64_t g_schema_epoch = 1;
+static uint64_t g_stmt_cache_hits = 0;
+static uint64_t g_stmt_cache_misses = 0;
+static uint64_t g_stmt_cache_evictions = 0;
+static uint64_t g_stmt_cache_invalidations = 0;
+static int64_t  g_stmt_cache_entries = 0;
+
+static uint64_t hash_sql_fnv1a(const char *sql, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)(unsigned char)sql[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void stmt_cache_bump_schema_epoch(void) {
+    uv_mutex_lock(&g_cache_stats_mu);
+    g_schema_epoch++;
+    uv_mutex_unlock(&g_cache_stats_mu);
+}
+
+static void stmt_cache_flush_entries(rf_stmt_cache *cache, bool count_invalidation) {
+    if (!cache || !cache->entries || cache->cap <= 0) return;
+    int64_t removed = 0;
+    for (int i = 0; i < cache->cap; i++) {
+        if (cache->entries[i].stmt && !cache->entries[i].in_use) {
+            sqlite3_finalize(cache->entries[i].stmt);
+            free(cache->entries[i].sql);
+            memset(&cache->entries[i], 0, sizeof(cache->entries[i]));
+            removed++;
+        }
+    }
+    if (removed > 0) {
+        cache->count -= (int)removed;
+        if (cache->count < 0) cache->count = 0;
+        uv_mutex_lock(&g_cache_stats_mu);
+        g_stmt_cache_entries -= removed;
+        if (g_stmt_cache_entries < 0) g_stmt_cache_entries = 0;
+        if (count_invalidation) g_stmt_cache_invalidations++;
+        uv_mutex_unlock(&g_cache_stats_mu);
+    }
+}
+
+static void stmt_cache_destroy(rf_stmt_cache *cache, bool count_invalidation) {
+    if (!cache) return;
+    if (cache->entries && cache->cap > 0) {
+        int64_t removed = 0;
+        for (int i = 0; i < cache->cap; i++) {
+            if (cache->entries[i].stmt) {
+                sqlite3_finalize(cache->entries[i].stmt);
+                free(cache->entries[i].sql);
+                memset(&cache->entries[i], 0, sizeof(cache->entries[i]));
+                removed++;
+            }
+        }
+        if (removed > 0) {
+            uv_mutex_lock(&g_cache_stats_mu);
+            g_stmt_cache_entries -= removed;
+            if (g_stmt_cache_entries < 0) g_stmt_cache_entries = 0;
+            if (count_invalidation) g_stmt_cache_invalidations++;
+            uv_mutex_unlock(&g_cache_stats_mu);
+        }
+        free(cache->entries);
+    }
+    if (cache->cookie_stmt) {
+        sqlite3_finalize(cache->cookie_stmt);
+    }
+    memset(cache, 0, sizeof(*cache));
+}
+
+static bool stmt_cache_read_cookie(sqlite3 *db, rf_stmt_cache *cache, int64_t *out_cookie) {
+    if (!db || !cache) return false;
+    if (!cache->cookie_stmt) {
+        if (sqlite3_prepare_v2(db, "PRAGMA schema_version;", -1, &cache->cookie_stmt, NULL) != SQLITE_OK) {
+            cache->cookie_stmt = NULL;
+            return false;
+        }
+    }
+    int rc = sqlite3_step(cache->cookie_stmt);
+    if (rc == SQLITE_ROW) {
+        *out_cookie = sqlite3_column_int64(cache->cookie_stmt, 0);
+        sqlite3_reset(cache->cookie_stmt);
+        return true;
+    }
+    sqlite3_finalize(cache->cookie_stmt);
+    cache->cookie_stmt = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA schema_version;", -1, &cache->cookie_stmt, NULL) != SQLITE_OK) {
+        cache->cookie_stmt = NULL;
+        return false;
+    }
+    rc = sqlite3_step(cache->cookie_stmt);
+    if (rc == SQLITE_ROW) {
+        *out_cookie = sqlite3_column_int64(cache->cookie_stmt, 0);
+        sqlite3_reset(cache->cookie_stmt);
+        return true;
+    }
+    sqlite3_reset(cache->cookie_stmt);
+    return false;
+}
+
+static void stmt_cache_sync_schema(sqlite3 *db, rf_stmt_cache *cache) {
+    if (!cache) return;
+    uv_mutex_lock(&g_cache_stats_mu);
+    uint64_t cur_epoch = g_schema_epoch;
+    uv_mutex_unlock(&g_cache_stats_mu);
+
+    int64_t cur_cookie = 0;
+    bool got_cookie = stmt_cache_read_cookie(db, cache, &cur_cookie);
+
+    if (cache->has_cookie) {
+        if (cache->schema_epoch != cur_epoch ||
+            (got_cookie && cache->sqlite_schema_cookie != cur_cookie)) {
+            stmt_cache_flush_entries(cache, true);
+        }
+    }
+    cache->schema_epoch = cur_epoch;
+    if (got_cookie) {
+        cache->sqlite_schema_cookie = cur_cookie;
+        cache->has_cookie = true;
+    }
+}
+
+/* Writer bounded queue + interactive write lease state (protected by g_writer_mu) */
 static bool g_writer_busy = false;
 static int g_writer_waiters = 0;
 static int g_max_write_waiters = RF_DEFAULT_MAX_WRITE_WAITERS;
 static uint64_t g_write_wait_ms = RF_DEFAULT_WRITE_WAIT_MS;
+static rf_tx_lease g_write_lease;
+static char g_expired_write_tokens[RF_EXPIRED_RING_CAP][RF_LEASE_TOKEN_HEX_LEN + 1];
+static size_t g_expired_write_head = 0;
 
-/* Reader pool + bounded queue monitor state (protected by g_readers_mu) */
+/* Reader pool + bounded queue + interactive read lease state (protected by g_readers_mu) */
 static rf_reader_slot g_readers[RF_MAX_READERS_CAP];
+static rf_tx_lease g_read_leases[RF_MAX_READERS_CAP];
+static int g_active_read_leases = 0;
+static char g_expired_read_tokens[RF_EXPIRED_RING_CAP][RF_LEASE_TOKEN_HEX_LEN + 1];
+static size_t g_expired_read_head = 0;
 static int g_max_readers = RF_DEFAULT_MAX_READERS;
 static int g_open_readers = 0;
 static int g_active_readers = 0;
@@ -1325,9 +1528,294 @@ static uint64_t g_read_wait_ms = RF_DEFAULT_READ_WAIT_MS;
 static bool g_draining = false;
 
 /* Global execution resource caps (read on lazy init) */
+static uint64_t g_max_lease_ms = RF_DEFAULT_MAX_LEASE_MS;
 static uint64_t g_max_stmt_ms = RF_DEFAULT_MAX_STMT_MS;
 static int64_t g_max_rows = RF_DEFAULT_MAX_ROWS;
 static size_t g_max_result_bytes = RF_DEFAULT_MAX_RESULT_BYTES;
+
+static void generate_lease_token_hex(char out[RF_LEASE_TOKEN_HEX_LEN + 1]) {
+    uint8_t bytes[RF_LEASE_TOKEN_BYTES];
+    if (uv_random(NULL, NULL, bytes, sizeof(bytes), 0, NULL) != 0) {
+        uint64_t seq = 0;
+        uv_mutex_lock(&g_scope_mu);
+        seq = ++g_token_fallback_seq;
+        uv_mutex_unlock(&g_scope_mu);
+        uv_timeval64_t tv;
+        memset(&tv, 0, sizeof(tv));
+        uv_gettimeofday(&tv);
+        uint64_t seed[4];
+        seed[0] = (uint64_t)tv.tv_sec;
+        seed[1] = uv_hrtime();
+        seed[2] = (uint64_t)uv_os_getpid();
+        seed[3] = seq;
+        rf_sha256_ctx ctx;
+        sha256_init(&ctx);
+        sha256_update(&ctx, (const uint8_t *)seed, sizeof(seed));
+        sha256_final(&ctx, bytes);
+    }
+    bytes_to_hex(bytes, sizeof(bytes), out);
+}
+
+static uint64_t fallback_thread_scope_id(void) {
+    uv_thread_t tid = uv_thread_self();
+    const uint8_t *raw = (const uint8_t *)&tid;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < sizeof(tid); i++) {
+        h ^= (uint64_t)raw[i];
+        h *= 1099511628211ULL;
+    }
+    /* High bit marks implicit thread-based scope, disjoint from monotonic scope IDs. */
+    return h | (1ULL << 63);
+}
+
+static void current_owner_identity(uint64_t *out_scope, uint64_t *out_gen) {
+    rf_scope_frame *frame = (rf_scope_frame *)uv_key_get(&g_scope_key);
+    if (frame) {
+        *out_scope = frame->scope_id;
+        *out_gen = frame->generation_id;
+    } else {
+        *out_scope = fallback_thread_scope_id();
+        *out_gen = 0;
+    }
+}
+
+static void record_expired_write_token_locked(const char *token) {
+    if (!token || token[0] == '\0') return;
+    snprintf(g_expired_write_tokens[g_expired_write_head], RF_LEASE_TOKEN_HEX_LEN + 1, "%s", token);
+    g_expired_write_head = (g_expired_write_head + 1u) % RF_EXPIRED_RING_CAP;
+}
+
+static bool is_expired_write_token_locked(const char *token) {
+    for (size_t i = 0; i < RF_EXPIRED_RING_CAP; i++) {
+        if (g_expired_write_tokens[i][0] != '\0' && ct_str_eq(g_expired_write_tokens[i], token)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void record_expired_read_token_locked(const char *token) {
+    if (!token || token[0] == '\0') return;
+    snprintf(g_expired_read_tokens[g_expired_read_head], RF_LEASE_TOKEN_HEX_LEN + 1, "%s", token);
+    g_expired_read_head = (g_expired_read_head + 1u) % RF_EXPIRED_RING_CAP;
+}
+
+static bool is_expired_read_token_locked(const char *token) {
+    for (size_t i = 0; i < RF_EXPIRED_RING_CAP; i++) {
+        if (g_expired_read_tokens[i][0] != '\0' && ct_str_eq(g_expired_read_tokens[i], token)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef enum {
+    RF_ABORT_SCOPE = 0,
+    RF_ABORT_GENERATION = 1,
+    RF_ABORT_ALL = 2
+} rf_abort_mode;
+
+static bool lease_matches_abort(const rf_tx_lease *l, rf_abort_mode mode, uint64_t target_id) {
+    if (!l->active) return false;
+    if (mode == RF_ABORT_ALL) return true;
+    if (mode == RF_ABORT_SCOPE) return l->owner_scope == target_id;
+    return l->owner_generation == target_id;
+}
+
+/* Roll back and release any active write or read leases matching (mode, target_id). */
+static void abort_leases_matching(rf_abort_mode mode, uint64_t target_id) {
+    /* 1. Writer lease (or :memory: read lease borrowing writer) */
+    uv_mutex_lock(&g_writer_mu);
+    while (lease_matches_abort(&g_write_lease, mode, target_id)) {
+        if (g_write_lease.in_op) {
+            g_write_lease.abort_requested = true;
+            if (g_write_lease.db) sqlite3_interrupt(g_write_lease.db);
+            uv_cond_timedwait(&g_writer_cond, &g_writer_mu, 5000000ULL);
+        } else {
+            sqlite3 *wdb = g_write_lease.db;
+            g_write_lease.in_op = true;
+            g_write_lease.active = false;
+            uv_mutex_unlock(&g_writer_mu);
+
+            if (wdb) sqlite3_exec(wdb, "ROLLBACK;", NULL, NULL, NULL);
+
+            uv_mutex_lock(&g_writer_mu);
+            memset(&g_write_lease, 0, sizeof(g_write_lease));
+            g_writer_busy = false;
+            uv_cond_broadcast(&g_writer_cond);
+            break;
+        }
+    }
+    uv_mutex_unlock(&g_writer_mu);
+
+    /* 2. Pooled read leases */
+    uv_mutex_lock(&g_readers_mu);
+    for (;;) {
+        if (g_active_read_leases == 0) break;
+        int match_idx = -1;
+        for (int i = 0; i < RF_MAX_READERS_CAP; i++) {
+            if (lease_matches_abort(&g_read_leases[i], mode, target_id)) {
+                match_idx = i;
+                break;
+            }
+        }
+        if (match_idx < 0) break;
+
+        if (g_read_leases[match_idx].in_op) {
+            g_read_leases[match_idx].abort_requested = true;
+            if (g_read_leases[match_idx].db) sqlite3_interrupt(g_read_leases[match_idx].db);
+            uv_cond_timedwait(&g_readers_cond, &g_readers_mu, 5000000ULL);
+        } else {
+            sqlite3 *rdb = g_read_leases[match_idx].db;
+            g_read_leases[match_idx].in_op = true;
+            g_read_leases[match_idx].active = false;
+            g_active_read_leases--;
+            uv_mutex_unlock(&g_readers_mu);
+
+            if (rdb) sqlite3_exec(rdb, "ROLLBACK;", NULL, NULL, NULL);
+
+            uv_mutex_lock(&g_readers_mu);
+            memset(&g_read_leases[match_idx], 0, sizeof(g_read_leases[match_idx]));
+            g_readers[match_idx].in_use = false;
+            g_active_readers--;
+            uv_cond_broadcast(&g_readers_cond);
+        }
+    }
+    uv_mutex_unlock(&g_readers_mu);
+}
+
+/* Reap any idle interactive leases whose deadlines have already passed. */
+static void reap_all_expired_idle_leases(void) {
+    uint64_t now = uv_hrtime();
+
+    uv_mutex_lock(&g_writer_mu);
+    if (g_write_lease.active && !g_write_lease.in_op && now >= g_write_lease.deadline_ns) {
+        sqlite3 *wdb = g_write_lease.db;
+        record_expired_write_token_locked(g_write_lease.token);
+        g_write_lease.in_op = true;
+        g_write_lease.active = false;
+        uv_mutex_unlock(&g_writer_mu);
+
+        if (wdb) sqlite3_exec(wdb, "ROLLBACK;", NULL, NULL, NULL);
+
+        uv_mutex_lock(&g_writer_mu);
+        memset(&g_write_lease, 0, sizeof(g_write_lease));
+        g_writer_busy = false;
+        uv_cond_broadcast(&g_writer_cond);
+    }
+    uv_mutex_unlock(&g_writer_mu);
+
+    uv_mutex_lock(&g_readers_mu);
+    for (;;) {
+        if (g_active_read_leases == 0) break;
+        now = uv_hrtime();
+        int exp_idx = -1;
+        for (int i = 0; i < RF_MAX_READERS_CAP; i++) {
+            if (g_read_leases[i].active && !g_read_leases[i].in_op && now >= g_read_leases[i].deadline_ns) {
+                exp_idx = i;
+                break;
+            }
+        }
+        if (exp_idx < 0) break;
+
+        sqlite3 *rdb = g_read_leases[exp_idx].db;
+        record_expired_read_token_locked(g_read_leases[exp_idx].token);
+        g_read_leases[exp_idx].in_op = true;
+        g_read_leases[exp_idx].active = false;
+        g_active_read_leases--;
+        uv_mutex_unlock(&g_readers_mu);
+
+        if (rdb) sqlite3_exec(rdb, "ROLLBACK;", NULL, NULL, NULL);
+
+        uv_mutex_lock(&g_readers_mu);
+        memset(&g_read_leases[exp_idx], 0, sizeof(g_read_leases[exp_idx]));
+        g_readers[exp_idx].in_use = false;
+        g_active_readers--;
+        uv_cond_broadcast(&g_readers_cond);
+    }
+    uv_mutex_unlock(&g_readers_mu);
+}
+
+uint64_t rf_storage_scope_enter(uint64_t generation_id) {
+    ensure_locks_ready();
+    rf_scope_frame *frame = (rf_scope_frame *)calloc(1, sizeof(*frame));
+    if (!frame) return 0;
+
+    uv_mutex_lock(&g_scope_mu);
+    uint64_t sid = g_next_scope_id++;
+    if (g_next_scope_id == 0 || (g_next_scope_id & (1ULL << 63)) != 0) {
+        g_next_scope_id = 1;
+    }
+    uv_mutex_unlock(&g_scope_mu);
+
+    frame->scope_id = sid;
+    frame->generation_id = generation_id;
+    frame->prev = (rf_scope_frame *)uv_key_get(&g_scope_key);
+    uv_key_set(&g_scope_key, frame);
+    return sid;
+}
+
+void rf_storage_scope_leave(uint64_t scope_id) {
+    ensure_locks_ready();
+    if (scope_id == 0) return;
+
+    rf_scope_frame *head = (rf_scope_frame *)uv_key_get(&g_scope_key);
+    rf_scope_frame *prev = NULL;
+    rf_scope_frame *cur = head;
+    while (cur) {
+        if (cur->scope_id == scope_id) {
+            if (prev) prev->prev = cur->prev;
+            else uv_key_set(&g_scope_key, cur->prev);
+            free(cur);
+            break;
+        }
+        prev = cur;
+        cur = cur->prev;
+    }
+
+    abort_leases_matching(RF_ABORT_SCOPE, scope_id);
+}
+
+void rf_storage_abort_scope(uint64_t scope_id) {
+    if (!scope_id) return;
+    ensure_locks_ready();
+    abort_leases_matching(RF_ABORT_SCOPE, scope_id);
+}
+
+void rf_storage_abort_generation(uint64_t generation_id) {
+    ensure_locks_ready();
+    abort_leases_matching(RF_ABORT_GENERATION, generation_id);
+}
+
+int rf_storage_scope_has_lease(void) {
+    ensure_locks_ready();
+    uint64_t cur_scope = 0;
+    uint64_t cur_gen = 0;
+    current_owner_identity(&cur_scope, &cur_gen);
+    (void)cur_gen;
+
+    uint64_t now = uv_hrtime();
+    int kind = 0;
+
+    uv_mutex_lock(&g_writer_mu);
+    if (g_write_lease.active && g_write_lease.owner_scope == cur_scope && now < g_write_lease.deadline_ns) {
+        kind = g_write_lease.is_write ? 2 : 1;
+    }
+    uv_mutex_unlock(&g_writer_mu);
+    if (kind != 0) return kind;
+
+    uv_mutex_lock(&g_readers_mu);
+    if (g_active_read_leases > 0) {
+        for (int i = 0; i < RF_MAX_READERS_CAP; i++) {
+            if (g_read_leases[i].active && g_read_leases[i].owner_scope == cur_scope && now < g_read_leases[i].deadline_ns) {
+                kind = 1;
+                break;
+            }
+        }
+    }
+    uv_mutex_unlock(&g_readers_mu);
+    return kind;
+}
 
 static bool is_memory_path(const char *path) {
     if (!path || path[0] == '\0') return false;
@@ -1349,6 +1837,8 @@ static bool exec_simple_sql(sqlite3 *db, const char *sql, char *err_out, size_t 
     }
     return true;
 }
+
+#include "checkpoint.h"
 
 static bool configure_writer_pragmas(sqlite3 *db, bool is_mem, char *err_out, size_t err_cap) {
     sqlite3_busy_timeout(db, RF_BUSY_TIMEOUT_MS);
@@ -1372,7 +1862,7 @@ static bool configure_writer_pragmas(sqlite3 *db, bool is_mem, char *err_out, si
             snprintf(err_out, err_cap, "SQLite did not accept the requested durability setting");
             return false;
         }
-        if (!exec_simple_sql(db, "PRAGMA wal_autocheckpoint = 1000;", err_out, err_cap)) return false;
+        if (!checkpoint_attach(db)) { snprintf(err_out, err_cap, "could not start SQLite checkpoint worker"); return false; }
     }
     return true;
 }
@@ -1557,6 +2047,8 @@ static bool ensure_initialized(char *err_out, size_t err_cap) {
     g_read_wait_ms = rf_getenv_u64("ROC_WEB_DB_READ_WAIT_MS", RF_DEFAULT_READ_WAIT_MS, 1, RF_MAX_TIMEOUT_MS);
     g_max_write_waiters = (int)rf_getenv_u64("ROC_WEB_DB_MAX_WRITE_WAITERS", RF_DEFAULT_MAX_WRITE_WAITERS, 0, RF_MAX_WAITERS_CAP);
     g_write_wait_ms = rf_getenv_u64("ROC_WEB_DB_WRITE_WAIT_MS", RF_DEFAULT_WRITE_WAIT_MS, 1, RF_MAX_TIMEOUT_MS);
+    g_max_lease_ms = rf_getenv_u64("ROC_WEB_DB_MAX_LEASE_MS", RF_DEFAULT_MAX_LEASE_MS, 1, RF_MAX_TIMEOUT_MS);
+    g_stmt_cache_cap = (int)rf_getenv_u64("ROC_WEB_DB_STMT_CACHE_SIZE", RF_DEFAULT_STMT_CACHE_SIZE, 0, RF_MAX_STMT_CACHE_SIZE);
     g_max_stmt_ms = rf_getenv_u64("ROC_WEB_DB_MAX_STMT_MS", RF_DEFAULT_MAX_STMT_MS, 1, RF_MAX_TIMEOUT_MS);
     g_max_rows = (int64_t)rf_getenv_u64("ROC_WEB_DB_MAX_ROWS", RF_DEFAULT_MAX_ROWS, 1, RF_MAX_ROWS_CAP);
     g_max_result_bytes = (size_t)rf_getenv_u64(
@@ -1575,6 +2067,7 @@ static bool ensure_initialized(char *err_out, size_t err_cap) {
 
     if (!configure_writer_pragmas(db, g_is_memory_db, err_out, err_cap) ||
         !ensure_internal_schema(db, err_out, err_cap)) {
+        checkpoint_close();
         sqlite3_close(db);
         uv_mutex_unlock(&g_init_mu);
         return false;
@@ -1584,10 +2077,27 @@ static bool ensure_initialized(char *err_out, size_t err_cap) {
     g_writer = db;
     g_writer_busy = false;
     g_writer_waiters = 0;
+    memset(&g_writer_stmt_cache, 0, sizeof(g_writer_stmt_cache));
+    memset(&g_write_lease, 0, sizeof(g_write_lease));
+    memset(g_expired_write_tokens, 0, sizeof(g_expired_write_tokens));
+    g_expired_write_head = 0;
     uv_mutex_unlock(&g_writer_mu);
+
+    uv_mutex_lock(&g_cache_stats_mu);
+    g_schema_epoch = 1;
+    g_stmt_cache_hits = 0;
+    g_stmt_cache_misses = 0;
+    g_stmt_cache_evictions = 0;
+    g_stmt_cache_invalidations = 0;
+    g_stmt_cache_entries = 0;
+    uv_mutex_unlock(&g_cache_stats_mu);
 
     uv_mutex_lock(&g_readers_mu);
     memset(g_readers, 0, sizeof(g_readers));
+    memset(g_read_leases, 0, sizeof(g_read_leases));
+    memset(g_expired_read_tokens, 0, sizeof(g_expired_read_tokens));
+    g_expired_read_head = 0;
+    g_active_read_leases = 0;
     g_open_readers = 0;
     g_active_readers = 0;
     g_reader_waiters = 0;
@@ -1600,48 +2110,154 @@ static bool ensure_initialized(char *err_out, size_t err_cap) {
 }
 
 /* ============================================================================
- * Bounded Writer & Reader Lease Acquisition with Deadlines
+ * Bounded Writer & Reader Lease Acquisition with Deadlines & Expiry Reaping
  * ============================================================================ */
 
-static bool acquire_writer(uint64_t wait_ms, char *err_out, size_t err_cap) {
-    uint64_t eff_ms = (wait_ms > 0 && wait_ms < g_write_wait_ms) ? wait_ms : g_write_wait_ms;
-    uint64_t deadline_ns = uv_hrtime() + eff_ms * 1000000ULL;
+static bool check_scope_no_active_lease(const char *action, char *err_out, size_t err_cap) {
+    uint64_t cur_scope = 0;
+    uint64_t cur_gen = 0;
+    current_owner_identity(&cur_scope, &cur_gen);
+    (void)cur_gen;
 
     uv_mutex_lock(&g_writer_mu);
-    if (!g_initialized || !g_writer) {
-        uv_mutex_unlock(&g_writer_mu);
-        snprintf(err_out, err_cap, "storage is not initialized");
+    if (g_write_lease.active && g_write_lease.owner_scope == cur_scope) {
+        if (!g_write_lease.in_op && uv_hrtime() >= g_write_lease.deadline_ns) {
+            sqlite3 *wdb = g_write_lease.db;
+            record_expired_write_token_locked(g_write_lease.token);
+            g_write_lease.in_op = true;
+            g_write_lease.active = false;
+            uv_mutex_unlock(&g_writer_mu);
+
+            if (wdb) sqlite3_exec(wdb, "ROLLBACK;", NULL, NULL, NULL);
+
+            uv_mutex_lock(&g_writer_mu);
+            memset(&g_write_lease, 0, sizeof(g_write_lease));
+            g_writer_busy = false;
+            uv_cond_broadcast(&g_writer_cond);
+        } else {
+            const char *mode_s = g_write_lease.is_write ? "write" : "read";
+            uv_mutex_unlock(&g_writer_mu);
+            snprintf(err_out, err_cap,
+                     "lease_conflict: cannot %s while request already holds an active %s transaction lease; use db.tx_*",
+                     action, mode_s);
+            return false;
+        }
+    }
+    uv_mutex_unlock(&g_writer_mu);
+
+    uv_mutex_lock(&g_readers_mu);
+    if (g_active_read_leases > 0) {
+        for (int i = 0; i < RF_MAX_READERS_CAP; i++) {
+            if (g_read_leases[i].active && g_read_leases[i].owner_scope == cur_scope) {
+                if (!g_read_leases[i].in_op && uv_hrtime() >= g_read_leases[i].deadline_ns) {
+                    sqlite3 *rdb = g_read_leases[i].db;
+                    record_expired_read_token_locked(g_read_leases[i].token);
+                    g_read_leases[i].in_op = true;
+                    g_read_leases[i].active = false;
+                    g_active_read_leases--;
+                    uv_mutex_unlock(&g_readers_mu);
+
+                    if (rdb) sqlite3_exec(rdb, "ROLLBACK;", NULL, NULL, NULL);
+
+                    uv_mutex_lock(&g_readers_mu);
+                    memset(&g_read_leases[i], 0, sizeof(g_read_leases[i]));
+                    g_readers[i].in_use = false;
+                    g_active_readers--;
+                    uv_cond_broadcast(&g_readers_cond);
+                } else {
+                    uv_mutex_unlock(&g_readers_mu);
+                    snprintf(err_out, err_cap,
+                             "lease_conflict: cannot %s while request already holds an active read transaction lease (lock-inversion prevented)",
+                             action);
+                    return false;
+                }
+            }
+        }
+    }
+    uv_mutex_unlock(&g_readers_mu);
+    return true;
+}
+
+static bool acquire_writer(uint64_t wait_ms, char *err_out, size_t err_cap) {
+    if (!check_scope_no_active_lease("acquire writer", err_out, err_cap)) {
         return false;
     }
-    if (g_writer_busy) {
-        if (g_writer_waiters >= g_max_write_waiters) {
-            int cur = g_writer_waiters;
-            int lim = g_max_write_waiters;
+
+    uint64_t eff_ms = (wait_ms > 0 && wait_ms < g_write_wait_ms) ? wait_ms : g_write_wait_ms;
+    uint64_t deadline_ns = uv_hrtime() + eff_ms * 1000000ULL;
+    bool counted_waiter = false;
+
+    uv_mutex_lock(&g_writer_mu);
+    for (;;) {
+        if (!g_initialized || !g_writer) {
+            if (counted_waiter) g_writer_waiters--;
             uv_mutex_unlock(&g_writer_mu);
-            snprintf(err_out, err_cap, "write_queue_full: writer wait queue full (%d/%d)", cur, lim);
+            snprintf(err_out, err_cap, "storage is not initialized");
             return false;
         }
-        g_writer_waiters++;
-        while (g_writer_busy && g_initialized) {
-            uint64_t now = uv_hrtime();
-            if (now >= deadline_ns) {
-                g_writer_waiters--;
+        if (!g_writer_busy) {
+            if (counted_waiter) g_writer_waiters--;
+            g_writer_busy = true;
+            uv_mutex_unlock(&g_writer_mu);
+            return true;
+        }
+
+        /* Reap an expired idle interactive write lease before queuing/failing. */
+        uint64_t now = uv_hrtime();
+        if (g_write_lease.active && now >= g_write_lease.deadline_ns) {
+            if (!g_write_lease.in_op) {
+                sqlite3 *wdb = g_write_lease.db;
+                record_expired_write_token_locked(g_write_lease.token);
+                g_write_lease.in_op = true;
+                g_write_lease.active = false;
                 uv_mutex_unlock(&g_writer_mu);
-                snprintf(err_out, err_cap, "write_queue_timeout: timed out after %" PRIu64 " ms waiting for writer", eff_ms);
+
+                if (wdb) sqlite3_exec(wdb, "ROLLBACK;", NULL, NULL, NULL);
+
+                uv_mutex_lock(&g_writer_mu);
+                memset(&g_write_lease, 0, sizeof(g_write_lease));
+                g_writer_busy = false;
+                uv_cond_broadcast(&g_writer_cond);
+                continue;
+            } else {
+                g_write_lease.abort_requested = true;
+                g_write_lease.timed_out = true;
+                if (g_write_lease.db) sqlite3_interrupt(g_write_lease.db);
+            }
+        }
+
+        if (!counted_waiter) {
+            if (g_writer_waiters >= g_max_write_waiters) {
+                int cur = g_writer_waiters;
+                int lim = g_max_write_waiters;
+                uv_mutex_unlock(&g_writer_mu);
+                snprintf(err_out, err_cap, "write_queue_full: writer wait queue full (%d/%d)", cur, lim);
                 return false;
             }
-            uv_cond_timedwait(&g_writer_cond, &g_writer_mu, deadline_ns - now);
+            g_writer_waiters++;
+            counted_waiter = true;
         }
-        g_writer_waiters--;
-        if (!g_initialized || !g_writer) {
+
+        now = uv_hrtime();
+        if (now >= deadline_ns) {
+            g_writer_waiters--;
             uv_mutex_unlock(&g_writer_mu);
-            snprintf(err_out, err_cap, "storage was shut down");
+            snprintf(err_out, err_cap, "write_queue_timeout: timed out after %" PRIu64 " ms waiting for writer", eff_ms);
             return false;
         }
+
+        uint64_t wait_until = deadline_ns;
+        if (g_write_lease.active) {
+            if (now >= g_write_lease.deadline_ns) {
+                uint64_t short_wake = now + 5000000ULL;
+                if (short_wake < wait_until) wait_until = short_wake;
+            } else if (g_write_lease.deadline_ns < wait_until) {
+                wait_until = g_write_lease.deadline_ns;
+            }
+        }
+        uint64_t wait_ns = wait_until > now ? (wait_until - now) : 1000000ULL;
+        uv_cond_timedwait(&g_writer_cond, &g_writer_mu, wait_ns);
     }
-    g_writer_busy = true;
-    uv_mutex_unlock(&g_writer_mu);
-    return true;
 }
 
 static void release_writer(void) {
@@ -1653,6 +2269,7 @@ static void release_writer(void) {
 
 typedef struct {
     sqlite3 *db;
+    rf_stmt_cache *stmt_cache;
     int slot;          /* >= 0 for pooled reader, -1 when borrowing writer (:memory:) */
     bool holds_writer; /* true when holding writer lease (:memory:) */
 } rf_read_lease;
@@ -1666,8 +2283,13 @@ static bool acquire_reader(rf_read_lease *lease, uint64_t wait_ms, char *err_out
     if (g_is_memory_db) {
         if (!acquire_writer(eff_ms, err_out, err_cap)) return false;
         lease->db = g_writer;
+        lease->stmt_cache = &g_writer_stmt_cache;
         lease->holds_writer = true;
         return true;
+    }
+
+    if (!check_scope_no_active_lease("acquire reader", err_out, err_cap)) {
+        return false;
     }
 
     uint64_t deadline_ns = uv_hrtime() + eff_ms * 1000000ULL;
@@ -1699,6 +2321,7 @@ static bool acquire_reader(rf_read_lease *lease, uint64_t wait_ms, char *err_out
                 g_readers[found].in_use = true;
                 g_active_readers++;
                 lease->db = g_readers[found].db;
+                lease->stmt_cache = &g_readers[found].stmt_cache;
                 lease->slot = found;
                 uv_mutex_unlock(&g_readers_mu);
                 return true;
@@ -1733,11 +2356,48 @@ static bool acquire_reader(rf_read_lease *lease, uint64_t wait_ms, char *err_out
 
                 uv_mutex_lock(&g_readers_mu);
                 g_readers[empty_slot].db = rdb;
+                memset(&g_readers[empty_slot].stmt_cache, 0, sizeof(g_readers[empty_slot].stmt_cache));
                 uv_mutex_unlock(&g_readers_mu);
 
                 lease->db = rdb;
+                lease->stmt_cache = &g_readers[empty_slot].stmt_cache;
                 lease->slot = empty_slot;
                 return true;
+            }
+
+            /* All reader slots busy: reap any expired interactive read lease before queuing. */
+            if (g_active_read_leases > 0) {
+                uint64_t now_r = uv_hrtime();
+                int exp_idx = -1;
+                for (int i = 0; i < g_max_readers; i++) {
+                    if (g_read_leases[i].active && now_r >= g_read_leases[i].deadline_ns) {
+                        if (!g_read_leases[i].in_op) {
+                            exp_idx = i;
+                            break;
+                        } else {
+                            g_read_leases[i].abort_requested = true;
+                            g_read_leases[i].timed_out = true;
+                            if (g_read_leases[i].db) sqlite3_interrupt(g_read_leases[i].db);
+                        }
+                    }
+                }
+                if (exp_idx >= 0) {
+                    sqlite3 *rdb = g_read_leases[exp_idx].db;
+                    record_expired_read_token_locked(g_read_leases[exp_idx].token);
+                    g_read_leases[exp_idx].in_op = true;
+                    g_read_leases[exp_idx].active = false;
+                    g_active_read_leases--;
+                    uv_mutex_unlock(&g_readers_mu);
+
+                    if (rdb) sqlite3_exec(rdb, "ROLLBACK;", NULL, NULL, NULL);
+
+                    uv_mutex_lock(&g_readers_mu);
+                    memset(&g_read_leases[exp_idx], 0, sizeof(g_read_leases[exp_idx]));
+                    g_readers[exp_idx].in_use = false;
+                    g_active_readers--;
+                    uv_cond_broadcast(&g_readers_cond);
+                    continue;
+                }
             }
         }
 
@@ -1760,7 +2420,22 @@ static bool acquire_reader(rf_read_lease *lease, uint64_t wait_ms, char *err_out
             snprintf(err_out, err_cap, "read_queue_timeout: timed out after %" PRIu64 " ms waiting for reader", eff_ms);
             return false;
         }
-        uv_cond_timedwait(&g_readers_cond, &g_readers_mu, deadline_ns - now);
+
+        uint64_t wait_until = deadline_ns;
+        if (g_active_read_leases > 0) {
+            for (int i = 0; i < g_max_readers; i++) {
+                if (g_read_leases[i].active) {
+                    if (now >= g_read_leases[i].deadline_ns) {
+                        uint64_t short_wake = now + 5000000ULL;
+                        if (short_wake < wait_until) wait_until = short_wake;
+                    } else if (g_read_leases[i].deadline_ns < wait_until) {
+                        wait_until = g_read_leases[i].deadline_ns;
+                    }
+                }
+            }
+        }
+        uint64_t wait_ns = wait_until > now ? (wait_until - now) : 1000000ULL;
+        uv_cond_timedwait(&g_readers_cond, &g_readers_mu, wait_ns);
     }
 }
 
@@ -1776,24 +2451,84 @@ static void release_reader(rf_read_lease *lease) {
         uv_mutex_unlock(&g_readers_mu);
     }
     lease->db = NULL;
+    lease->stmt_cache = NULL;
     lease->slot = -1;
     lease->holds_writer = false;
 }
 
 /* Caller holds writer lease. Drains and closes all pooled readers, leaving g_draining = true. */
-static void drain_and_close_readers_locked(void) {
+static void drain_and_close_readers_locked(bool force_abort_leases) {
     uv_mutex_lock(&g_readers_mu);
     g_draining = true;
     while (g_active_readers > 0) {
-        uv_cond_wait(&g_readers_cond, &g_readers_mu);
+        uint64_t now = uv_hrtime();
+        int reap_idx = -1;
+        bool has_earliest = false;
+        uint64_t earliest_ns = 0;
+        bool interrupted_any = false;
+
+        if (g_active_read_leases > 0) {
+            for (int i = 0; i < RF_MAX_READERS_CAP; i++) {
+                if (!g_read_leases[i].active) continue;
+                bool expired = (now >= g_read_leases[i].deadline_ns);
+                if (force_abort_leases || expired) {
+                    if (!g_read_leases[i].in_op) {
+                        reap_idx = i;
+                        break;
+                    } else {
+                        g_read_leases[i].abort_requested = true;
+                        if (expired) g_read_leases[i].timed_out = true;
+                        if (g_read_leases[i].db) sqlite3_interrupt(g_read_leases[i].db);
+                        interrupted_any = true;
+                    }
+                } else {
+                    if (!has_earliest || g_read_leases[i].deadline_ns < earliest_ns) {
+                        earliest_ns = g_read_leases[i].deadline_ns;
+                        has_earliest = true;
+                    }
+                }
+            }
+        }
+
+        if (reap_idx >= 0) {
+            sqlite3 *rdb = g_read_leases[reap_idx].db;
+            if (now >= g_read_leases[reap_idx].deadline_ns) {
+                record_expired_read_token_locked(g_read_leases[reap_idx].token);
+            }
+            g_read_leases[reap_idx].in_op = true;
+            g_read_leases[reap_idx].active = false;
+            g_active_read_leases--;
+            uv_mutex_unlock(&g_readers_mu);
+
+            if (rdb) sqlite3_exec(rdb, "ROLLBACK;", NULL, NULL, NULL);
+
+            uv_mutex_lock(&g_readers_mu);
+            memset(&g_read_leases[reap_idx], 0, sizeof(g_read_leases[reap_idx]));
+            g_readers[reap_idx].in_use = false;
+            g_active_readers--;
+            uv_cond_broadcast(&g_readers_cond);
+            continue;
+        }
+
+        if (interrupted_any) {
+            uv_cond_timedwait(&g_readers_cond, &g_readers_mu, 5000000ULL);
+        } else if (has_earliest) {
+            uint64_t wait_ns = earliest_ns > now ? (earliest_ns - now) : 1000000ULL;
+            uv_cond_timedwait(&g_readers_cond, &g_readers_mu, wait_ns);
+        } else {
+            uv_cond_wait(&g_readers_cond, &g_readers_mu);
+        }
     }
     for (int i = 0; i < RF_MAX_READERS_CAP; i++) {
+        stmt_cache_destroy(&g_readers[i].stmt_cache, !force_abort_leases);
         if (g_readers[i].db) {
             sqlite3_close(g_readers[i].db);
             g_readers[i].db = NULL;
         }
         g_readers[i].in_use = false;
+        memset(&g_read_leases[i], 0, sizeof(g_read_leases[i]));
     }
+    g_active_read_leases = 0;
     g_open_readers = 0;
     uv_mutex_unlock(&g_readers_mu);
 }
@@ -1813,20 +2548,52 @@ void rf_storage_shutdown(void) {
         return;
     }
 
-    /* Wait until any active writer finishes (unbounded during clean shutdown) */
+    /* Abort any abandoned interactive write lease and wait for active writer to finish. */
     uv_mutex_lock(&g_writer_mu);
     while (g_writer_busy) {
+        if (g_write_lease.active) {
+            if (!g_write_lease.in_op) {
+                sqlite3 *wdb = g_write_lease.db;
+                g_write_lease.in_op = true;
+                g_write_lease.active = false;
+                uv_mutex_unlock(&g_writer_mu);
+
+                if (wdb) sqlite3_exec(wdb, "ROLLBACK;", NULL, NULL, NULL);
+
+                uv_mutex_lock(&g_writer_mu);
+                memset(&g_write_lease, 0, sizeof(g_write_lease));
+                g_writer_busy = false;
+                uv_cond_broadcast(&g_writer_cond);
+                continue;
+            } else {
+                g_write_lease.abort_requested = true;
+                if (g_write_lease.db) sqlite3_interrupt(g_write_lease.db);
+                uv_cond_timedwait(&g_writer_cond, &g_writer_mu, 5000000ULL);
+                continue;
+            }
+        }
         uv_cond_wait(&g_writer_cond, &g_writer_mu);
     }
     g_writer_busy = true;
+    checkpoint_close();
     uv_mutex_unlock(&g_writer_mu);
 
-    drain_and_close_readers_locked();
+    drain_and_close_readers_locked(true);
 
+    stmt_cache_destroy(&g_writer_stmt_cache, false);
     if (g_writer) {
         sqlite3_close(g_writer);
         g_writer = NULL;
     }
+
+    uv_mutex_lock(&g_cache_stats_mu);
+    g_schema_epoch = 1;
+    g_stmt_cache_hits = 0;
+    g_stmt_cache_misses = 0;
+    g_stmt_cache_evictions = 0;
+    g_stmt_cache_invalidations = 0;
+    g_stmt_cache_entries = 0;
+    uv_mutex_unlock(&g_cache_stats_mu);
 
     uv_mutex_lock(&g_writer_mu);
     uv_mutex_lock(&g_readers_mu);
@@ -1835,6 +2602,13 @@ void rf_storage_shutdown(void) {
     g_db_path[0] = '\0';
     g_epoch[0] = '\0';
     g_draining = false;
+    memset(&g_write_lease, 0, sizeof(g_write_lease));
+    memset(g_expired_write_tokens, 0, sizeof(g_expired_write_tokens));
+    g_expired_write_head = 0;
+    memset(g_read_leases, 0, sizeof(g_read_leases));
+    memset(g_expired_read_tokens, 0, sizeof(g_expired_read_tokens));
+    g_expired_read_head = 0;
+    g_active_read_leases = 0;
     uv_cond_broadcast(&g_readers_cond);
     uv_mutex_unlock(&g_readers_mu);
 
@@ -2097,7 +2871,8 @@ static bool sql_tail_is_empty(const char *tail) {
 }
 
 static bool prepare_single_stmt(sqlite3 *db, const char *sql, sqlite3_stmt **out_stmt,
-                                rf_auth_mode auth_mode, char *err_out, size_t err_cap) {
+                                rf_auth_mode auth_mode, bool persistent_hint,
+                                char *err_out, size_t err_cap) {
     if (!sql || sql[0] == '\0') {
         snprintf(err_out, err_cap, "sql must be a non-empty string");
         return false;
@@ -2110,7 +2885,17 @@ static bool prepare_single_stmt(sqlite3 *db, const char *sql, sqlite3_stmt **out
 
     const char *tail = NULL;
     sqlite3_stmt *stmt = NULL;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, &tail);
+    int rc;
+#ifdef SQLITE_PREPARE_PERSISTENT
+    if (persistent_hint) {
+        rc = sqlite3_prepare_v3(db, sql, -1, SQLITE_PREPARE_PERSISTENT, &stmt, &tail);
+    } else {
+        rc = sqlite3_prepare_v2(db, sql, -1, &stmt, &tail);
+    }
+#else
+    (void)persistent_hint;
+    rc = sqlite3_prepare_v2(db, sql, -1, &stmt, &tail);
+#endif
 
     sqlite3_set_authorizer(db, NULL, NULL);
 
@@ -2138,6 +2923,170 @@ static bool prepare_single_stmt(sqlite3 *db, const char *sql, sqlite3_stmt **out
     }
     *out_stmt = stmt;
     return true;
+}
+
+static bool acquire_prepared_stmt(sqlite3 *db, rf_stmt_cache *cache, const char *sql,
+                                  rf_auth_mode auth_mode, rf_prepared_stmt *out,
+                                  char *err_out, size_t err_cap) {
+    memset(out, 0, sizeof(*out));
+    out->slot = -1;
+
+    if (!sql || sql[0] == '\0') {
+        snprintf(err_out, err_cap, "sql must be a non-empty string");
+        return false;
+    }
+
+    size_t sql_len = strlen(sql);
+    bool cacheable = (cache != NULL && g_stmt_cache_cap > 0 &&
+                      auth_mode != RF_AUTH_MIGRATION &&
+                      sql_len <= RF_STMT_CACHE_MAX_SQL_BYTES);
+    uint64_t h = 0;
+    bool key_already_in_use = false;
+
+    if (cacheable) {
+        if (!cache->entries) {
+            cache->entries = (rf_stmt_cache_entry *)calloc((size_t)g_stmt_cache_cap, sizeof(rf_stmt_cache_entry));
+            if (cache->entries) {
+                cache->cap = g_stmt_cache_cap;
+                cache->count = 0;
+            }
+        }
+        if (cache->entries && cache->cap > 0) {
+            stmt_cache_sync_schema(db, cache);
+            h = hash_sql_fnv1a(sql, sql_len);
+            for (int i = 0; i < cache->cap; i++) {
+                rf_stmt_cache_entry *e = &cache->entries[i];
+                if (e->stmt && e->auth_mode == (int)auth_mode &&
+                    e->sql_hash == h && e->sql_len == sql_len &&
+                    memcmp(e->sql, sql, sql_len) == 0) {
+                    if (!e->in_use) {
+                        sqlite3_reset(e->stmt);
+                        sqlite3_clear_bindings(e->stmt);
+                        e->in_use = true;
+                        e->last_used_seq = ++cache->lru_clock;
+                        uv_mutex_lock(&g_cache_stats_mu);
+                        g_stmt_cache_hits++;
+                        uv_mutex_unlock(&g_cache_stats_mu);
+                        out->stmt = e->stmt;
+                        out->cache = cache;
+                        out->slot = i;
+                        return true;
+                    }
+                    key_already_in_use = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    sqlite3_stmt *stmt = NULL;
+    if (!prepare_single_stmt(db, sql, &stmt, auth_mode, cacheable && !key_already_in_use, err_out, err_cap)) {
+        return false;
+    }
+
+    if (cacheable && !key_already_in_use && cache->entries && cache->cap > 0) {
+        int target = -1;
+        bool evicted = false;
+        for (int i = 0; i < cache->cap; i++) {
+            if (!cache->entries[i].stmt) {
+                target = i;
+                break;
+            }
+        }
+        if (target < 0) {
+            uint64_t oldest_seq = UINT64_MAX;
+            for (int i = 0; i < cache->cap; i++) {
+                if (cache->entries[i].stmt && !cache->entries[i].in_use &&
+                    cache->entries[i].last_used_seq <= oldest_seq) {
+                    oldest_seq = cache->entries[i].last_used_seq;
+                    target = i;
+                }
+            }
+            if (target >= 0) {
+                sqlite3_finalize(cache->entries[target].stmt);
+                free(cache->entries[target].sql);
+                memset(&cache->entries[target], 0, sizeof(cache->entries[target]));
+                cache->count--;
+                evicted = true;
+            }
+        }
+        if (target >= 0) {
+            char *sql_copy = (char *)malloc(sql_len + 1);
+            if (sql_copy) {
+                memcpy(sql_copy, sql, sql_len + 1);
+                rf_stmt_cache_entry *e = &cache->entries[target];
+                e->stmt = stmt;
+                e->sql = sql_copy;
+                e->sql_len = sql_len;
+                e->sql_hash = h;
+                e->auth_mode = (int)auth_mode;
+                e->last_used_seq = ++cache->lru_clock;
+                e->in_use = true;
+                cache->count++;
+
+                uv_mutex_lock(&g_cache_stats_mu);
+                g_stmt_cache_misses++;
+                if (evicted) g_stmt_cache_evictions++;
+                else g_stmt_cache_entries++;
+                uv_mutex_unlock(&g_cache_stats_mu);
+
+                out->stmt = stmt;
+                out->cache = cache;
+                out->slot = target;
+                return true;
+            }
+            if (evicted) {
+                uv_mutex_lock(&g_cache_stats_mu);
+                g_stmt_cache_evictions++;
+                if (g_stmt_cache_entries > 0) g_stmt_cache_entries--;
+                uv_mutex_unlock(&g_cache_stats_mu);
+            }
+        }
+    }
+
+    uv_mutex_lock(&g_cache_stats_mu);
+    g_stmt_cache_misses++;
+    uv_mutex_unlock(&g_cache_stats_mu);
+
+    out->stmt = stmt;
+    out->cache = NULL;
+    out->slot = -1;
+    return true;
+}
+
+static void release_prepared_stmt(rf_prepared_stmt *ps, bool discard) {
+    if (!ps || !ps->stmt) return;
+    if (!ps->cache || ps->slot < 0) {
+        sqlite3_finalize(ps->stmt);
+        ps->stmt = NULL;
+        ps->cache = NULL;
+        ps->slot = -1;
+        return;
+    }
+
+    rf_stmt_cache *cache = ps->cache;
+    int slot = ps->slot;
+    rf_stmt_cache_entry *e = &cache->entries[slot];
+
+    int rrc = sqlite3_reset(ps->stmt);
+    sqlite3_clear_bindings(ps->stmt);
+
+    if (discard || rrc == SQLITE_SCHEMA || rrc == SQLITE_IOERR ||
+        rrc == SQLITE_CORRUPT || rrc == SQLITE_NOTADB) {
+        sqlite3_finalize(e->stmt);
+        free(e->sql);
+        memset(e, 0, sizeof(*e));
+        if (cache->count > 0) cache->count--;
+        uv_mutex_lock(&g_cache_stats_mu);
+        if (g_stmt_cache_entries > 0) g_stmt_cache_entries--;
+        uv_mutex_unlock(&g_cache_stats_mu);
+    } else {
+        e->in_use = false;
+    }
+
+    ps->stmt = NULL;
+    ps->cache = NULL;
+    ps->slot = -1;
 }
 
 static bool bind_json_value(sqlite3_stmt *stmt, int idx, const rf_json *v, char *err_out, size_t err_cap) {
@@ -2581,50 +3530,408 @@ static bool insert_event_in_tx(sqlite3 *db, const rf_json *ev,
 }
 
 /* ============================================================================
+ * Interactive Transaction Lease Checkout / Checkin Helpers
+ * ============================================================================ */
+
+typedef struct {
+    sqlite3 *db;
+    rf_stmt_cache *stmt_cache;
+    bool holds_writer;
+    bool is_write;
+    int slot; /* -1 when holds_writer, >= 0 for pooled reader */
+    uint64_t deadline_ns;
+    uint64_t lease_ms;
+} rf_tx_handle;
+
+static bool checkout_tx_lease(const char *token, bool require_write,
+                              rf_tx_handle *out, char *err_out, size_t err_cap) {
+    memset(out, 0, sizeof(*out));
+    out->slot = -1;
+
+    if (!token || token[0] == '\0') {
+        snprintf(err_out, err_cap, "lease_invalid: missing transaction lease token");
+        return false;
+    }
+
+    uint64_t cur_scope = 0;
+    uint64_t cur_gen = 0;
+    current_owner_identity(&cur_scope, &cur_gen);
+
+    /* 1. Check writer / :memory: lease slot */
+    uv_mutex_lock(&g_writer_mu);
+    if (g_write_lease.active && ct_str_eq(g_write_lease.token, token)) {
+        if (g_write_lease.owner_scope != cur_scope || g_write_lease.owner_generation != cur_gen) {
+            uv_mutex_unlock(&g_writer_mu);
+            snprintf(err_out, err_cap, "lease_ownership: transaction lease belongs to a different request or generation");
+            return false;
+        }
+        if (g_write_lease.in_op) {
+            uv_mutex_unlock(&g_writer_mu);
+            snprintf(err_out, err_cap, "lease_conflict: transaction lease already has an operation in flight");
+            return false;
+        }
+        uint64_t now = uv_hrtime();
+        if (now >= g_write_lease.deadline_ns || g_write_lease.abort_requested) {
+            bool was_to = g_write_lease.timed_out || (now >= g_write_lease.deadline_ns);
+            sqlite3 *wdb = g_write_lease.db;
+            if (was_to) record_expired_write_token_locked(g_write_lease.token);
+            g_write_lease.in_op = true;
+            g_write_lease.active = false;
+            uv_mutex_unlock(&g_writer_mu);
+
+            if (wdb) sqlite3_exec(wdb, "ROLLBACK;", NULL, NULL, NULL);
+
+            uv_mutex_lock(&g_writer_mu);
+            memset(&g_write_lease, 0, sizeof(g_write_lease));
+            g_writer_busy = false;
+            uv_cond_broadcast(&g_writer_cond);
+            uv_mutex_unlock(&g_writer_mu);
+
+            if (was_to) {
+                snprintf(err_out, err_cap, "lease_timeout: transaction lease expired and was rolled back");
+            } else {
+                snprintf(err_out, err_cap, "lease_invalid: transaction lease was aborted and rolled back");
+            }
+            return false;
+        }
+        if (require_write && !g_write_lease.is_write) {
+            uv_mutex_unlock(&g_writer_mu);
+            snprintf(err_out, err_cap, "lease_readonly: write operation is not permitted on a read-only transaction lease");
+            return false;
+        }
+        g_write_lease.in_op = true;
+        out->db = g_write_lease.db;
+        out->stmt_cache = &g_writer_stmt_cache;
+        out->holds_writer = true;
+        out->is_write = g_write_lease.is_write;
+        out->slot = -1;
+        out->deadline_ns = g_write_lease.deadline_ns;
+        out->lease_ms = g_write_lease.lease_ms;
+        uv_mutex_unlock(&g_writer_mu);
+        return true;
+    }
+    if (is_expired_write_token_locked(token)) {
+        uv_mutex_unlock(&g_writer_mu);
+        snprintf(err_out, err_cap, "lease_timeout: transaction lease expired and was rolled back");
+        return false;
+    }
+    uv_mutex_unlock(&g_writer_mu);
+
+    /* 2. Check pooled read lease slots */
+    uv_mutex_lock(&g_readers_mu);
+    if (g_active_read_leases > 0) {
+        for (int i = 0; i < RF_MAX_READERS_CAP; i++) {
+            if (g_read_leases[i].active && ct_str_eq(g_read_leases[i].token, token)) {
+                if (g_read_leases[i].owner_scope != cur_scope || g_read_leases[i].owner_generation != cur_gen) {
+                    uv_mutex_unlock(&g_readers_mu);
+                    snprintf(err_out, err_cap, "lease_ownership: transaction lease belongs to a different request or generation");
+                    return false;
+                }
+                if (g_read_leases[i].in_op) {
+                    uv_mutex_unlock(&g_readers_mu);
+                    snprintf(err_out, err_cap, "lease_conflict: transaction lease already has an operation in flight");
+                    return false;
+                }
+                uint64_t now = uv_hrtime();
+                if (now >= g_read_leases[i].deadline_ns || g_read_leases[i].abort_requested) {
+                    bool was_to = g_read_leases[i].timed_out || (now >= g_read_leases[i].deadline_ns);
+                    sqlite3 *rdb = g_read_leases[i].db;
+                    if (was_to) record_expired_read_token_locked(g_read_leases[i].token);
+                    g_read_leases[i].in_op = true;
+                    g_read_leases[i].active = false;
+                    g_active_read_leases--;
+                    uv_mutex_unlock(&g_readers_mu);
+
+                    if (rdb) sqlite3_exec(rdb, "ROLLBACK;", NULL, NULL, NULL);
+
+                    uv_mutex_lock(&g_readers_mu);
+                    memset(&g_read_leases[i], 0, sizeof(g_read_leases[i]));
+                    g_readers[i].in_use = false;
+                    g_active_readers--;
+                    uv_cond_broadcast(&g_readers_cond);
+                    uv_mutex_unlock(&g_readers_mu);
+
+                    if (was_to) {
+                        snprintf(err_out, err_cap, "lease_timeout: transaction lease expired and was rolled back");
+                    } else {
+                        snprintf(err_out, err_cap, "lease_invalid: transaction lease was aborted and rolled back");
+                    }
+                    return false;
+                }
+                if (require_write) {
+                    uv_mutex_unlock(&g_readers_mu);
+                    snprintf(err_out, err_cap, "lease_readonly: write operation is not permitted on a read-only transaction lease");
+                    return false;
+                }
+                g_read_leases[i].in_op = true;
+                out->db = g_read_leases[i].db;
+                out->stmt_cache = &g_readers[i].stmt_cache;
+                out->holds_writer = false;
+                out->is_write = false;
+                out->slot = i;
+                out->deadline_ns = g_read_leases[i].deadline_ns;
+                out->lease_ms = g_read_leases[i].lease_ms;
+                uv_mutex_unlock(&g_readers_mu);
+                return true;
+            }
+        }
+    }
+    if (is_expired_read_token_locked(token)) {
+        uv_mutex_unlock(&g_readers_mu);
+        snprintf(err_out, err_cap, "lease_timeout: transaction lease expired and was rolled back");
+        return false;
+    }
+    uv_mutex_unlock(&g_readers_mu);
+
+    snprintf(err_out, err_cap, "lease_invalid: unknown or already closed transaction lease");
+    return false;
+}
+
+/* Briefly borrow the current scope's own active lease for read-only db.info metadata. */
+static bool checkout_scope_any_lease_for_info(rf_tx_handle *out) {
+    memset(out, 0, sizeof(*out));
+    out->slot = -1;
+
+    uint64_t cur_scope = 0;
+    uint64_t cur_gen = 0;
+    current_owner_identity(&cur_scope, &cur_gen);
+
+    uv_mutex_lock(&g_writer_mu);
+    if (g_write_lease.active && !g_write_lease.in_op &&
+        g_write_lease.owner_scope == cur_scope && g_write_lease.owner_generation == cur_gen &&
+        uv_hrtime() < g_write_lease.deadline_ns && !g_write_lease.abort_requested) {
+        g_write_lease.in_op = true;
+        out->db = g_write_lease.db;
+        out->stmt_cache = &g_writer_stmt_cache;
+        out->holds_writer = true;
+        out->is_write = g_write_lease.is_write;
+        out->slot = -1;
+        out->deadline_ns = g_write_lease.deadline_ns;
+        out->lease_ms = g_write_lease.lease_ms;
+        uv_mutex_unlock(&g_writer_mu);
+        return true;
+    }
+    uv_mutex_unlock(&g_writer_mu);
+
+    uv_mutex_lock(&g_readers_mu);
+    if (g_active_read_leases > 0) {
+        for (int i = 0; i < RF_MAX_READERS_CAP; i++) {
+            if (g_read_leases[i].active && !g_read_leases[i].in_op &&
+                g_read_leases[i].owner_scope == cur_scope && g_read_leases[i].owner_generation == cur_gen &&
+                uv_hrtime() < g_read_leases[i].deadline_ns && !g_read_leases[i].abort_requested) {
+                g_read_leases[i].in_op = true;
+                out->db = g_read_leases[i].db;
+                out->stmt_cache = &g_readers[i].stmt_cache;
+                out->holds_writer = false;
+                out->is_write = false;
+                out->slot = i;
+                out->deadline_ns = g_read_leases[i].deadline_ns;
+                out->lease_ms = g_read_leases[i].lease_ms;
+                uv_mutex_unlock(&g_readers_mu);
+                return true;
+            }
+        }
+    }
+    uv_mutex_unlock(&g_readers_mu);
+    return false;
+}
+
+/*
+ * Check a lease back in after an in-transaction operation.
+ * Returns true if the lease remains open and valid; returns false if the lease
+ * was rolled back and released (due to force_rollback, timeout, or abort).
+ */
+static bool checkin_tx_lease(rf_tx_handle *h, bool mark_has_writes,
+                             bool force_rollback, bool is_timeout,
+                             bool *out_was_timeout) {
+    if (out_was_timeout) *out_was_timeout = is_timeout;
+    if (!h || !h->db) return false;
+
+    if (h->holds_writer) {
+        if (force_rollback) {
+            sqlite3_exec(h->db, "ROLLBACK;", NULL, NULL, NULL);
+            uv_mutex_lock(&g_writer_mu);
+            bool was_to = is_timeout || g_write_lease.timed_out || (uv_hrtime() >= g_write_lease.deadline_ns);
+            if (was_to) record_expired_write_token_locked(g_write_lease.token);
+            memset(&g_write_lease, 0, sizeof(g_write_lease));
+            g_writer_busy = false;
+            uv_cond_broadcast(&g_writer_cond);
+            uv_mutex_unlock(&g_writer_mu);
+            if (out_was_timeout) *out_was_timeout = was_to;
+            h->db = NULL;
+            return false;
+        }
+        uv_mutex_lock(&g_writer_mu);
+        uint64_t now = uv_hrtime();
+        if (g_write_lease.abort_requested || now >= g_write_lease.deadline_ns) {
+            bool was_to = g_write_lease.timed_out || (now >= g_write_lease.deadline_ns);
+            sqlite3 *wdb = h->db;
+            if (was_to) record_expired_write_token_locked(g_write_lease.token);
+            g_write_lease.active = false;
+            uv_mutex_unlock(&g_writer_mu);
+
+            sqlite3_exec(wdb, "ROLLBACK;", NULL, NULL, NULL);
+
+            uv_mutex_lock(&g_writer_mu);
+            memset(&g_write_lease, 0, sizeof(g_write_lease));
+            g_writer_busy = false;
+            uv_cond_broadcast(&g_writer_cond);
+            uv_mutex_unlock(&g_writer_mu);
+            if (out_was_timeout) *out_was_timeout = was_to;
+            h->db = NULL;
+            return false;
+        }
+        if (mark_has_writes) g_write_lease.has_writes = true;
+        g_write_lease.in_op = false;
+        uv_cond_broadcast(&g_writer_cond);
+        uv_mutex_unlock(&g_writer_mu);
+        h->db = NULL;
+        return true;
+    }
+
+    int slot = h->slot;
+    if (force_rollback) {
+        sqlite3_exec(h->db, "ROLLBACK;", NULL, NULL, NULL);
+        uv_mutex_lock(&g_readers_mu);
+        bool was_to = is_timeout || g_read_leases[slot].timed_out || (uv_hrtime() >= g_read_leases[slot].deadline_ns);
+        if (was_to) record_expired_read_token_locked(g_read_leases[slot].token);
+        if (g_read_leases[slot].active) {
+            g_read_leases[slot].active = false;
+            g_active_read_leases--;
+        }
+        memset(&g_read_leases[slot], 0, sizeof(g_read_leases[slot]));
+        g_readers[slot].in_use = false;
+        g_active_readers--;
+        uv_cond_broadcast(&g_readers_cond);
+        uv_mutex_unlock(&g_readers_mu);
+        if (out_was_timeout) *out_was_timeout = was_to;
+        h->db = NULL;
+        return false;
+    }
+    uv_mutex_lock(&g_readers_mu);
+    uint64_t now = uv_hrtime();
+    if (g_read_leases[slot].abort_requested || now >= g_read_leases[slot].deadline_ns) {
+        bool was_to = g_read_leases[slot].timed_out || (now >= g_read_leases[slot].deadline_ns);
+        sqlite3 *rdb = h->db;
+        if (was_to) record_expired_read_token_locked(g_read_leases[slot].token);
+        if (g_read_leases[slot].active) {
+            g_read_leases[slot].active = false;
+            g_active_read_leases--;
+        }
+        uv_mutex_unlock(&g_readers_mu);
+
+        sqlite3_exec(rdb, "ROLLBACK;", NULL, NULL, NULL);
+
+        uv_mutex_lock(&g_readers_mu);
+        memset(&g_read_leases[slot], 0, sizeof(g_read_leases[slot]));
+        g_readers[slot].in_use = false;
+        g_active_readers--;
+        uv_cond_broadcast(&g_readers_cond);
+        uv_mutex_unlock(&g_readers_mu);
+        if (out_was_timeout) *out_was_timeout = was_to;
+        h->db = NULL;
+        return false;
+    }
+    g_read_leases[slot].in_op = false;
+    uv_cond_broadcast(&g_readers_cond);
+    uv_mutex_unlock(&g_readers_mu);
+    h->db = NULL;
+    return true;
+}
+
+static void release_tx_lease_after_finish(rf_tx_handle *h) {
+    if (!h || !h->db) return;
+    if (h->holds_writer) {
+        uv_mutex_lock(&g_writer_mu);
+        memset(&g_write_lease, 0, sizeof(g_write_lease));
+        g_writer_busy = false;
+        uv_cond_broadcast(&g_writer_cond);
+        uv_mutex_unlock(&g_writer_mu);
+    } else if (h->slot >= 0) {
+        int slot = h->slot;
+        uv_mutex_lock(&g_readers_mu);
+        if (g_read_leases[slot].active) {
+            g_read_leases[slot].active = false;
+            g_active_read_leases--;
+        }
+        memset(&g_read_leases[slot], 0, sizeof(g_read_leases[slot]));
+        g_readers[slot].in_use = false;
+        g_active_readers--;
+        uv_cond_broadcast(&g_readers_cond);
+        uv_mutex_unlock(&g_readers_mu);
+    }
+    h->db = NULL;
+    h->slot = -1;
+}
+
+/* ============================================================================
  * Operation Handlers
  * ============================================================================ */
 
 static char *op_info(void) {
-    char err[512];
-    rf_read_lease lease;
-    if (!acquire_reader(&lease, 0, err, sizeof(err))) {
-        return make_error_json("%s", err);
-    }
+    reap_all_expired_idle_leases();
 
+    char err[512];
     char epoch[64] = "";
     char jmode[32] = "unknown";
     int64_t head_rev = 0;
     int64_t min_rev = 1;
     int64_t schema_ver = 0;
 
-    if (exec_simple_sql(lease.db, "BEGIN;", err, sizeof(err))) {
-        if (!meta_get_str(lease.db, "db_epoch", epoch, sizeof(epoch))) {
+    rf_tx_handle own_tx;
+    if (checkout_scope_any_lease_for_info(&own_tx)) {
+        if (!meta_get_str(own_tx.db, "db_epoch", epoch, sizeof(epoch))) {
             snprintf(epoch, sizeof(epoch), "%s", g_epoch);
         }
-        head_rev = meta_get_i64(lease.db, "head_revision", 0);
-        min_rev = meta_get_i64(lease.db, "min_retained_revision", 1);
-        schema_ver = meta_get_i64(lease.db, "schema_version", 0);
+        head_rev = meta_get_i64(own_tx.db, "head_revision", 0);
+        min_rev = meta_get_i64(own_tx.db, "min_retained_revision", 1);
+        schema_ver = meta_get_i64(own_tx.db, "schema_version", 0);
         sqlite3_stmt *s = NULL;
-        if (sqlite3_prepare_v2(lease.db, "PRAGMA journal_mode;", -1, &s, NULL) == SQLITE_OK) {
+        if (sqlite3_prepare_v2(own_tx.db, "PRAGMA journal_mode;", -1, &s, NULL) == SQLITE_OK) {
             if (sqlite3_step(s) == SQLITE_ROW) {
                 const unsigned char *jm = sqlite3_column_text(s, 0);
                 if (jm) snprintf(jmode, sizeof(jmode), "%s", (const char *)jm);
             }
             sqlite3_finalize(s);
         }
-        sqlite3_exec(lease.db, "COMMIT;", NULL, NULL, NULL);
+        checkin_tx_lease(&own_tx, false, false, false, NULL);
+    } else {
+        rf_read_lease lease;
+        if (!acquire_reader(&lease, 0, err, sizeof(err))) {
+            return make_error_json("%s", err);
+        }
+
+        if (exec_simple_sql(lease.db, "BEGIN;", err, sizeof(err))) {
+            if (!meta_get_str(lease.db, "db_epoch", epoch, sizeof(epoch))) {
+                snprintf(epoch, sizeof(epoch), "%s", g_epoch);
+            }
+            head_rev = meta_get_i64(lease.db, "head_revision", 0);
+            min_rev = meta_get_i64(lease.db, "min_retained_revision", 1);
+            schema_ver = meta_get_i64(lease.db, "schema_version", 0);
+            sqlite3_stmt *s = NULL;
+            if (sqlite3_prepare_v2(lease.db, "PRAGMA journal_mode;", -1, &s, NULL) == SQLITE_OK) {
+                if (sqlite3_step(s) == SQLITE_ROW) {
+                    const unsigned char *jm = sqlite3_column_text(s, 0);
+                    if (jm) snprintf(jmode, sizeof(jmode), "%s", (const char *)jm);
+                }
+                sqlite3_finalize(s);
+            }
+            sqlite3_exec(lease.db, "COMMIT;", NULL, NULL, NULL);
+        }
+
+        release_reader(&lease);
     }
 
     char path_copy[RF_PATH_MAX];
     snprintf(path_copy, sizeof(path_copy), "%s", g_db_path);
-
-    release_reader(&lease);
 
     uv_mutex_lock(&g_writer_mu);
     bool w_busy = g_writer_busy;
     int w_waiters = g_writer_waiters;
     int max_ww = g_max_write_waiters;
     uint64_t w_wait_ms = g_write_wait_ms;
+    bool active_w_lease = g_write_lease.active && g_write_lease.is_write;
+    int mem_r_lease = (g_write_lease.active && !g_write_lease.is_write) ? 1 : 0;
     uv_mutex_unlock(&g_writer_mu);
 
     uv_mutex_lock(&g_readers_mu);
@@ -2634,7 +3941,17 @@ static char *op_info(void) {
     int r_waiters = g_reader_waiters;
     int max_rw = g_max_read_waiters;
     uint64_t r_wait_ms = g_read_wait_ms;
+    int active_r_leases = g_active_read_leases + mem_r_lease;
     uv_mutex_unlock(&g_readers_mu);
+
+    uv_mutex_lock(&g_cache_stats_mu);
+    int sc_cap = g_stmt_cache_cap;
+    int64_t sc_entries = g_stmt_cache_entries;
+    uint64_t sc_hits = g_stmt_cache_hits;
+    uint64_t sc_misses = g_stmt_cache_misses;
+    uint64_t sc_evictions = g_stmt_cache_evictions;
+    uint64_t sc_invalidations = g_stmt_cache_invalidations;
+    uv_mutex_unlock(&g_cache_stats_mu);
 
     rf_buf b;
     buf_init(&b);
@@ -2672,6 +3989,24 @@ static char *op_info(void) {
     buf_append_i64(&b, max_ww);
     buf_append_cstr(&b, ",\"write_wait_ms\":");
     buf_append_u64(&b, w_wait_ms);
+    buf_append_cstr(&b, ",\"max_lease_ms\":");
+    buf_append_u64(&b, g_max_lease_ms);
+    buf_append_cstr(&b, ",\"active_write_lease\":");
+    buf_append_cstr(&b, active_w_lease ? "true" : "false");
+    buf_append_cstr(&b, ",\"active_read_leases\":");
+    buf_append_i64(&b, active_r_leases);
+    buf_append_cstr(&b, ",\"stmt_cache_capacity\":");
+    buf_append_i64(&b, sc_cap);
+    buf_append_cstr(&b, ",\"stmt_cache_entries\":");
+    buf_append_i64(&b, sc_entries);
+    buf_append_cstr(&b, ",\"stmt_cache_hits\":");
+    buf_append_u64(&b, sc_hits);
+    buf_append_cstr(&b, ",\"stmt_cache_misses\":");
+    buf_append_u64(&b, sc_misses);
+    buf_append_cstr(&b, ",\"stmt_cache_evictions\":");
+    buf_append_u64(&b, sc_evictions);
+    buf_append_cstr(&b, ",\"stmt_cache_invalidations\":");
+    buf_append_u64(&b, sc_invalidations);
     buf_append_cstr(&b, ",\"max_stmt_ms\":");
     buf_append_u64(&b, g_max_stmt_ms);
     buf_append_cstr(&b, ",\"max_rows\":");
@@ -2753,14 +4088,15 @@ static char *op_query(const rf_json *req, bool single_row) {
         return make_error_json("failed to begin read snapshot: %s", err);
     }
 
-    sqlite3_stmt *stmt = NULL;
-    if (!prepare_single_stmt(lease.db, sql, &stmt, RF_AUTH_READONLY, err, sizeof(err))) {
+    rf_prepared_stmt ps;
+    if (!acquire_prepared_stmt(lease.db, lease.stmt_cache, sql, RF_AUTH_READONLY, &ps, err, sizeof(err))) {
         sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
         release_reader(&lease);
         return make_error_json("%s", err);
     }
+    sqlite3_stmt *stmt = ps.stmt;
     if (!bind_params(stmt, params, err, sizeof(err))) {
-        sqlite3_finalize(stmt);
+        release_prepared_stmt(&ps, false);
         sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
         release_reader(&lease);
         return make_error_json("%s", err);
@@ -2781,7 +4117,7 @@ static char *op_query(const rf_json *req, bool single_row) {
         if (single_row) {
             if (row_count == 1) {
                 stmt_guard_stop(lease.db);
-                sqlite3_finalize(stmt);
+                release_prepared_stmt(&ps, false);
                 sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
                 release_reader(&lease);
                 buf_free(&cols_buf);
@@ -2805,7 +4141,7 @@ static char *op_query(const rf_json *req, bool single_row) {
     stmt_guard_stop(lease.db);
 
     if (guard.timed_out) {
-        sqlite3_finalize(stmt);
+        release_prepared_stmt(&ps, true);
         sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
         release_reader(&lease);
         buf_free(&cols_buf);
@@ -2814,7 +4150,7 @@ static char *op_query(const rf_json *req, bool single_row) {
                                lim.timeout_ms);
     }
     if (rows_exceeded) {
-        sqlite3_finalize(stmt);
+        release_prepared_stmt(&ps, false);
         sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
         release_reader(&lease);
         buf_free(&cols_buf);
@@ -2823,7 +4159,7 @@ static char *op_query(const rf_json *req, bool single_row) {
                                lim.max_rows);
     }
     if (cols_buf.limit_exceeded || rows_buf.limit_exceeded) {
-        sqlite3_finalize(stmt);
+        release_prepared_stmt(&ps, false);
         sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
         release_reader(&lease);
         buf_free(&cols_buf);
@@ -2833,14 +4169,14 @@ static char *op_query(const rf_json *req, bool single_row) {
     }
     if (rc != SQLITE_DONE && !rows_buf.oom) {
         snprintf(err, sizeof(err), "query execution failed: %s", sqlite3_errmsg(lease.db));
-        sqlite3_finalize(stmt);
+        release_prepared_stmt(&ps, rc == SQLITE_SCHEMA || rc == SQLITE_IOERR || rc == SQLITE_CORRUPT || rc == SQLITE_INTERRUPT);
         sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
         release_reader(&lease);
         buf_free(&cols_buf);
         buf_free(&rows_buf);
         return make_error_json("%s", err);
     }
-    sqlite3_finalize(stmt);
+    release_prepared_stmt(&ps, false);
 
     char epoch[64] = "";
     if (!meta_get_str(lease.db, "db_epoch", epoch, sizeof(epoch))) {
@@ -2912,14 +4248,15 @@ static char *op_exec(const rf_json *req) {
         return make_error_json("failed to begin transaction: %s", err);
     }
 
-    sqlite3_stmt *stmt = NULL;
-    if (!prepare_single_stmt(g_writer, sql, &stmt, RF_AUTH_DML_COMMAND, err, sizeof(err))) {
+    rf_prepared_stmt ps;
+    if (!acquire_prepared_stmt(g_writer, &g_writer_stmt_cache, sql, RF_AUTH_DML_COMMAND, &ps, err, sizeof(err))) {
         sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
         release_writer();
         return make_error_json("%s", err);
     }
+    sqlite3_stmt *stmt = ps.stmt;
     if (!bind_params(stmt, params, err, sizeof(err))) {
-        sqlite3_finalize(stmt);
+        release_prepared_stmt(&ps, false);
         sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
         release_writer();
         return make_error_json("%s", err);
@@ -2948,9 +4285,9 @@ static char *op_exec(const rf_json *req) {
     }
 
     stmt_guard_stop(g_writer);
-    sqlite3_finalize(stmt);
 
     if (guard.timed_out) {
+        release_prepared_stmt(&ps, true);
         sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
         release_writer();
         buf_free(&cols_buf);
@@ -2959,6 +4296,7 @@ static char *op_exec(const rf_json *req) {
                                lim.timeout_ms);
     }
     if (rows_exceeded) {
+        release_prepared_stmt(&ps, false);
         sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
         release_writer();
         buf_free(&cols_buf);
@@ -2967,6 +4305,7 @@ static char *op_exec(const rf_json *req) {
                                lim.max_rows);
     }
     if (cols_buf.limit_exceeded || rows_buf.limit_exceeded) {
+        release_prepared_stmt(&ps, false);
         sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
         release_writer();
         buf_free(&cols_buf);
@@ -2976,12 +4315,14 @@ static char *op_exec(const rf_json *req) {
     }
     if (rc != SQLITE_DONE && !rows_buf.oom) {
         snprintf(err, sizeof(err), "exec failed: %s", sqlite3_errmsg(g_writer));
+        release_prepared_stmt(&ps, rc == SQLITE_SCHEMA || rc == SQLITE_IOERR || rc == SQLITE_CORRUPT || rc == SQLITE_INTERRUPT);
         sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
         release_writer();
         buf_free(&cols_buf);
         buf_free(&rows_buf);
         return make_error_json("%s", err);
     }
+    release_prepared_stmt(&ps, false);
 
     int64_t changes = (int64_t)sqlite3_changes(g_writer);
     int64_t last_rowid = sqlite3_last_insert_rowid(g_writer);
@@ -3306,8 +4647,8 @@ static char *op_command(const rf_json *req) {
         }
         const rf_json *params = json_obj_get(item, "params");
 
-        sqlite3_stmt *stmt = NULL;
-        if (!prepare_single_stmt(g_writer, sql, &stmt, RF_AUTH_DML_COMMAND, err, sizeof(err))) {
+        rf_prepared_stmt ps;
+        if (!acquire_prepared_stmt(g_writer, &g_writer_stmt_cache, sql, RF_AUTH_DML_COMMAND, &ps, err, sizeof(err))) {
             sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
             release_writer();
             buf_free(&results_buf);
@@ -3316,8 +4657,9 @@ static char *op_command(const rf_json *req) {
             }
             return make_error_json("statement %zu: %s", i, err);
         }
+        sqlite3_stmt *stmt = ps.stmt;
         if (!bind_params(stmt, params, err, sizeof(err))) {
-            sqlite3_finalize(stmt);
+            release_prepared_stmt(&ps, false);
             sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
             release_writer();
             buf_free(&results_buf);
@@ -3347,9 +4689,9 @@ static char *op_command(const rf_json *req) {
             if (rows_buf.oom || rows_buf.limit_exceeded) break;
         }
         stmt_guard_stop(g_writer);
-        sqlite3_finalize(stmt);
 
         if (guard.timed_out) {
+            release_prepared_stmt(&ps, true);
             sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
             release_writer();
             buf_free(&cols_buf);
@@ -3359,6 +4701,7 @@ static char *op_command(const rf_json *req) {
                                    i, lim.timeout_ms);
         }
         if (rows_exceeded) {
+            release_prepared_stmt(&ps, false);
             sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
             release_writer();
             buf_free(&cols_buf);
@@ -3368,6 +4711,7 @@ static char *op_command(const rf_json *req) {
                                    lim.max_rows);
         }
         if (cols_buf.limit_exceeded || rows_buf.limit_exceeded) {
+            release_prepared_stmt(&ps, false);
             sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
             release_writer();
             buf_free(&cols_buf);
@@ -3378,6 +4722,7 @@ static char *op_command(const rf_json *req) {
         }
         if (rc != SQLITE_DONE && !rows_buf.oom) {
             snprintf(err, sizeof(err), "statement %zu execution failed: %s", i, sqlite3_errmsg(g_writer));
+            release_prepared_stmt(&ps, rc == SQLITE_SCHEMA || rc == SQLITE_IOERR || rc == SQLITE_CORRUPT || rc == SQLITE_INTERRUPT);
             sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
             release_writer();
             buf_free(&cols_buf);
@@ -3385,6 +4730,7 @@ static char *op_command(const rf_json *req) {
             buf_free(&results_buf);
             return make_error_json("%s", err);
         }
+        release_prepared_stmt(&ps, false);
 
         int64_t changes = (int64_t)sqlite3_changes(g_writer);
         int64_t last_rowid = sqlite3_last_insert_rowid(g_writer);
@@ -4131,11 +5477,16 @@ static char *op_migrate(const rf_json *req) {
             sqlite3_get_autocommit(g_writer) != 0 ||
             !exec_simple_sql(g_writer, "COMMIT;", err, sizeof(err))) {
             sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            stmt_cache_flush_entries(&g_writer_stmt_cache, true);
             release_writer();
             buf_free(&applied_buf);
             buf_free(&already_buf);
             return make_error_json("failed to commit migration %" PRId64 ": %s", ver, err);
         }
+
+        /* Invalidate writer cache and bump global schema epoch so readers invalidate on next use. */
+        stmt_cache_flush_entries(&g_writer_stmt_cache, true);
+        stmt_cache_bump_schema_epoch();
 
         if (!first_applied) buf_append_char(&applied_buf, ',');
         first_applied = false;
@@ -4452,7 +5803,11 @@ static char *op_restore(const rf_json *req) {
     char prev_epoch[RF_EPOCH_HEX_LEN + 1];
     snprintf(prev_epoch, sizeof(prev_epoch), "%s", g_epoch);
 
-    drain_and_close_readers_locked();
+    drain_and_close_readers_locked(false);
+
+    /* Finalize all writer cached statements and bump schema epoch before overwriting live DB. */
+    stmt_cache_destroy(&g_writer_stmt_cache, true);
+    stmt_cache_bump_schema_epoch();
 
     bool ok = run_sqlite_backup(g_writer, src, err, sizeof(err));
     sqlite3_close(src);
@@ -4571,6 +5926,758 @@ static char *op_verify(void) {
 }
 
 /* ============================================================================
+ * Interactive Request-Scoped Transaction Lease Operations (db.tx_*)
+ * ============================================================================ */
+
+static char *op_tx_begin(const rf_json *req) {
+    bool is_write = true;
+    const rf_json *mode_node = json_obj_get(req, "mode");
+    if (mode_node && mode_node->type != RF_JSON_NULL) {
+        const char *mode_s = json_as_cstr(mode_node);
+        if (!mode_s) {
+            return make_error_json("tx_begin 'mode' must be 'write' or 'read'");
+        }
+        if (strcmp(mode_s, "write") == 0) {
+            is_write = true;
+        } else if (strcmp(mode_s, "read") == 0) {
+            is_write = false;
+        } else {
+            return make_error_json("tx_begin invalid mode '%s': expected 'write' or 'read'", mode_s);
+        }
+    }
+
+    uint64_t lease_ms = g_max_lease_ms;
+    const rf_json *t_node = json_obj_get(req, "timeout_ms");
+    if (!t_node || t_node->type == RF_JSON_NULL) {
+        t_node = json_obj_get(req, "lease_ms");
+    }
+    if (t_node && t_node->type != RF_JSON_NULL) {
+        int64_t v = 0;
+        if (!json_as_i64(t_node, &v) || v <= 0) {
+            return make_error_json("tx_begin 'timeout_ms' must be a positive integer");
+        }
+        if ((uint64_t)v < lease_ms) lease_ms = (uint64_t)v;
+    }
+
+    uint64_t wait_ms = 0;
+    const rf_json *w_node = json_obj_get(req, "wait_ms");
+    if (w_node && w_node->type != RF_JSON_NULL) {
+        int64_t v = 0;
+        if (!json_as_i64(w_node, &v) || v <= 0) {
+            return make_error_json("tx_begin 'wait_ms' must be a positive integer");
+        }
+        wait_ms = (uint64_t)v;
+    }
+
+    bool has_exp_rev = false;
+    int64_t exp_rev = 0;
+    const rf_json *exp_node = json_obj_get(req, "expected_revision");
+    if (exp_node && exp_node->type != RF_JSON_NULL) {
+        if (!is_write) {
+            return make_error_json("lease_readonly: 'expected_revision' is only supported for write transaction leases");
+        }
+        if (!json_as_i64(exp_node, &exp_rev)) {
+            return make_error_json("tx_begin 'expected_revision' must be an integer or null");
+        }
+        has_exp_rev = true;
+    }
+
+    uint64_t cur_scope = 0;
+    uint64_t cur_gen = 0;
+    current_owner_identity(&cur_scope, &cur_gen);
+
+    char err[512];
+    char token[RF_LEASE_TOKEN_HEX_LEN + 1];
+    char epoch[64] = "";
+    int64_t head_rev = 0;
+
+    if (is_write) {
+        if (!acquire_writer(wait_ms, err, sizeof(err))) {
+            return make_error_json("%s", err);
+        }
+        if (!exec_simple_sql(g_writer, "BEGIN IMMEDIATE;", err, sizeof(err))) {
+            release_writer();
+            return make_error_json("failed to begin write transaction lease: %s", err);
+        }
+        head_rev = meta_get_i64(g_writer, "head_revision", 0);
+        if (has_exp_rev && head_rev != exp_rev) {
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            release_writer();
+            return make_error_json("revision_conflict: expected revision %" PRId64 ", actual %" PRId64,
+                                   exp_rev, head_rev);
+        }
+        if (!meta_get_str(g_writer, "db_epoch", epoch, sizeof(epoch))) {
+            snprintf(epoch, sizeof(epoch), "%s", g_epoch);
+        }
+        generate_lease_token_hex(token);
+        uint64_t now = uv_hrtime();
+
+        uv_mutex_lock(&g_writer_mu);
+        memset(&g_write_lease, 0, sizeof(g_write_lease));
+        g_write_lease.active = true;
+        g_write_lease.in_op = false;
+        g_write_lease.is_write = true;
+        g_write_lease.holds_writer = true;
+        g_write_lease.reader_slot = -1;
+        g_write_lease.db = g_writer;
+        snprintf(g_write_lease.token, sizeof(g_write_lease.token), "%s", token);
+        g_write_lease.owner_scope = cur_scope;
+        g_write_lease.owner_generation = cur_gen;
+        g_write_lease.started_ns = now;
+        g_write_lease.deadline_ns = now + lease_ms * 1000000ULL;
+        g_write_lease.lease_ms = lease_ms;
+        uv_mutex_unlock(&g_writer_mu);
+    } else {
+        rf_read_lease rlease;
+        if (!acquire_reader(&rlease, wait_ms, err, sizeof(err))) {
+            return make_error_json("%s", err);
+        }
+        if (!exec_simple_sql(rlease.db, "BEGIN DEFERRED;", err, sizeof(err))) {
+            release_reader(&rlease);
+            return make_error_json("failed to begin read transaction lease: %s", err);
+        }
+        /* Pin WAL read snapshot immediately by reading internal metadata inside the transaction. */
+        if (!meta_get_str(rlease.db, "db_epoch", epoch, sizeof(epoch))) {
+            snprintf(epoch, sizeof(epoch), "%s", g_epoch);
+        }
+        head_rev = meta_get_i64(rlease.db, "head_revision", 0);
+        if (sqlite3_get_autocommit(rlease.db) != 0) {
+            release_reader(&rlease);
+            return make_error_json("failed to establish read transaction snapshot");
+        }
+        generate_lease_token_hex(token);
+        uint64_t now = uv_hrtime();
+
+        if (rlease.holds_writer) {
+            uv_mutex_lock(&g_writer_mu);
+            memset(&g_write_lease, 0, sizeof(g_write_lease));
+            g_write_lease.active = true;
+            g_write_lease.in_op = false;
+            g_write_lease.is_write = false;
+            g_write_lease.holds_writer = true;
+            g_write_lease.reader_slot = -1;
+            g_write_lease.db = rlease.db;
+            snprintf(g_write_lease.token, sizeof(g_write_lease.token), "%s", token);
+            g_write_lease.owner_scope = cur_scope;
+            g_write_lease.owner_generation = cur_gen;
+            g_write_lease.started_ns = now;
+            g_write_lease.deadline_ns = now + lease_ms * 1000000ULL;
+            g_write_lease.lease_ms = lease_ms;
+            uv_mutex_unlock(&g_writer_mu);
+        } else {
+            int slot = rlease.slot;
+            uv_mutex_lock(&g_readers_mu);
+            memset(&g_read_leases[slot], 0, sizeof(g_read_leases[slot]));
+            g_read_leases[slot].active = true;
+            g_read_leases[slot].in_op = false;
+            g_read_leases[slot].is_write = false;
+            g_read_leases[slot].holds_writer = false;
+            g_read_leases[slot].reader_slot = slot;
+            g_read_leases[slot].db = rlease.db;
+            snprintf(g_read_leases[slot].token, sizeof(g_read_leases[slot].token), "%s", token);
+            g_read_leases[slot].owner_scope = cur_scope;
+            g_read_leases[slot].owner_generation = cur_gen;
+            g_read_leases[slot].started_ns = now;
+            g_read_leases[slot].deadline_ns = now + lease_ms * 1000000ULL;
+            g_read_leases[slot].lease_ms = lease_ms;
+            g_active_read_leases++;
+            uv_mutex_unlock(&g_readers_mu);
+        }
+    }
+
+    rf_buf out;
+    buf_init(&out);
+    buf_append_cstr(&out, "{\"lease\":");
+    buf_append_json_cstr(&out, token);
+    buf_append_cstr(&out, ",\"mode\":");
+    buf_append_json_cstr(&out, is_write ? "write" : "read");
+    buf_append_cstr(&out, ",\"epoch\":");
+    buf_append_json_cstr(&out, epoch);
+    buf_append_cstr(&out, ",\"revision\":");
+    buf_append_i64(&out, head_rev);
+    buf_append_cstr(&out, ",\"expires_in_ms\":");
+    buf_append_u64(&out, lease_ms);
+    buf_append_char(&out, '}');
+
+    char *res = make_ok_wrap(&out);
+    buf_free(&out);
+    return res;
+}
+
+static char *op_tx_query(const rf_json *req, bool single_row) {
+    const char *token = json_as_cstr(json_obj_get(req, "lease"));
+    if (!token || token[0] == '\0') {
+        return make_error_json("lease_invalid: tx_query requires string field 'lease'");
+    }
+    const char *sql = json_as_cstr(json_obj_get(req, "sql"));
+    if (!sql) {
+        return make_error_json("tx_query requires string field 'sql'");
+    }
+    const rf_json *params = json_obj_get(req, "params");
+    bool array_format = false;
+    const char *rfmt = json_as_cstr(json_obj_get(req, "row_format"));
+    if (rfmt) {
+        if (strcmp(rfmt, "array") == 0) array_format = true;
+        else if (strcmp(rfmt, "object") != 0) {
+            return make_error_json("invalid row_format '%s': expected 'object' or 'array'", rfmt);
+        }
+    }
+
+    char err[512];
+    rf_req_limits lim;
+    if (!parse_request_limits(req, &lim, err, sizeof(err))) {
+        return make_error_json("%s", err);
+    }
+
+    rf_tx_handle txh;
+    if (!checkout_tx_lease(token, false, &txh, err, sizeof(err))) {
+        return make_error_json("%s", err);
+    }
+
+    rf_prepared_stmt ps;
+    if (!acquire_prepared_stmt(txh.db, txh.stmt_cache, sql, RF_AUTH_READONLY, &ps, err, sizeof(err))) {
+        bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+        checkin_tx_lease(&txh, false, lost, false, NULL);
+        return make_error_json("%s", err);
+    }
+    sqlite3_stmt *stmt = ps.stmt;
+    if (!bind_params(stmt, params, err, sizeof(err))) {
+        release_prepared_stmt(&ps, false);
+        bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+        checkin_tx_lease(&txh, false, lost, false, NULL);
+        return make_error_json("%s", err);
+    }
+
+    rf_buf cols_buf, rows_buf;
+    buf_init_capped(&cols_buf, lim.max_bytes);
+    buf_init_capped(&rows_buf, lim.max_bytes);
+    append_columns_array(&cols_buf, stmt);
+
+    uint64_t now = uv_hrtime();
+    uint64_t stmt_dl = now + lim.timeout_ms * 1000000ULL;
+    uint64_t eff_dl = (txh.deadline_ns < stmt_dl) ? txh.deadline_ns : stmt_dl;
+
+    rf_progress_guard guard;
+    stmt_guard_start(txh.db, &guard, eff_dl);
+
+    int64_t row_count = 0;
+    bool rows_exceeded = false;
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (single_row) {
+            if (row_count == 1) {
+                stmt_guard_stop(txh.db);
+                release_prepared_stmt(&ps, false);
+                bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+                checkin_tx_lease(&txh, false, lost, false, NULL);
+                buf_free(&cols_buf);
+                buf_free(&rows_buf);
+                return make_error_json("query_one returned more than one row");
+            }
+            append_row(&rows_buf, stmt, array_format);
+            row_count++;
+        } else {
+            if (row_count >= lim.max_rows) {
+                rows_exceeded = true;
+                break;
+            }
+            if (row_count > 0) buf_append_char(&rows_buf, ',');
+            append_row(&rows_buf, stmt, array_format);
+            row_count++;
+        }
+        if (rows_buf.oom || rows_buf.limit_exceeded) break;
+    }
+
+    stmt_guard_stop(txh.db);
+
+    if (guard.timed_out || uv_hrtime() >= txh.deadline_ns) {
+        bool lease_expired = (uv_hrtime() >= txh.deadline_ns);
+        release_prepared_stmt(&ps, true);
+        if (lease_expired) {
+            checkin_tx_lease(&txh, false, true, true, NULL);
+            buf_free(&cols_buf);
+            buf_free(&rows_buf);
+            return make_error_json("lease_timeout: transaction lease expired during query and was rolled back");
+        }
+        bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+        checkin_tx_lease(&txh, false, lost, false, NULL);
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        return make_error_json("statement_timeout: statement exceeded duration limit of %" PRIu64 " ms",
+                               lim.timeout_ms);
+    }
+    if (rows_exceeded) {
+        release_prepared_stmt(&ps, false);
+        bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+        checkin_tx_lease(&txh, false, lost, false, NULL);
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        return make_error_json("result_rows_limit: query exceeded maximum of %" PRId64 " row(s)",
+                               lim.max_rows);
+    }
+    if (cols_buf.limit_exceeded || rows_buf.limit_exceeded) {
+        release_prepared_stmt(&ps, false);
+        bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+        checkin_tx_lease(&txh, false, lost, false, NULL);
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        return make_error_json("result_bytes_limit: query result exceeded maximum size of %zu bytes",
+                               lim.max_bytes);
+    }
+    if (rc != SQLITE_DONE && !rows_buf.oom) {
+        snprintf(err, sizeof(err), "query execution failed: %s", sqlite3_errmsg(txh.db));
+        release_prepared_stmt(&ps, rc == SQLITE_SCHEMA || rc == SQLITE_IOERR || rc == SQLITE_CORRUPT || rc == SQLITE_INTERRUPT);
+        bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+        bool was_to = false;
+        bool still_open = checkin_tx_lease(&txh, false, lost, false, &was_to);
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        if (!still_open && was_to) {
+            return make_error_json("lease_timeout: transaction lease expired during query and was rolled back");
+        }
+        return make_error_json("%s", err);
+    }
+    release_prepared_stmt(&ps, false);
+
+    char epoch[64] = "";
+    if (!meta_get_str(txh.db, "db_epoch", epoch, sizeof(epoch))) {
+        snprintf(epoch, sizeof(epoch), "%s", g_epoch);
+    }
+    int64_t head_rev = meta_get_i64(txh.db, "head_revision", 0);
+
+    if (sqlite3_get_autocommit(txh.db) != 0) {
+        checkin_tx_lease(&txh, false, true, false, NULL);
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        return make_error_json("authorizer_denied: transaction ended unexpectedly during query");
+    }
+
+    bool was_to = false;
+    if (!checkin_tx_lease(&txh, false, false, false, &was_to)) {
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        if (was_to) {
+            return make_error_json("lease_timeout: transaction lease expired and was rolled back");
+        }
+        return make_error_json("lease_invalid: transaction lease was aborted and rolled back");
+    }
+
+    rf_buf out;
+    buf_init_capped(&out, lim.max_bytes);
+    if (single_row) {
+        buf_append_cstr(&out, "{\"columns\":");
+        if (cols_buf.data) buf_append_mem(&out, cols_buf.data, cols_buf.len);
+        buf_append_cstr(&out, ",\"found\":");
+        buf_append_cstr(&out, row_count == 1 ? "true" : "false");
+        buf_append_cstr(&out, ",\"row\":");
+        if (row_count == 1 && rows_buf.data) buf_append_mem(&out, rows_buf.data, rows_buf.len);
+        else buf_append_cstr(&out, "null");
+        buf_append_cstr(&out, ",\"cursor\":{\"epoch\":");
+        buf_append_json_cstr(&out, epoch);
+        buf_append_cstr(&out, ",\"revision\":");
+        buf_append_i64(&out, head_rev);
+        buf_append_cstr(&out, "}}");
+    } else {
+        buf_append_cstr(&out, "{\"columns\":");
+        if (cols_buf.data) buf_append_mem(&out, cols_buf.data, cols_buf.len);
+        buf_append_cstr(&out, ",\"rows\":[");
+        if (rows_buf.data && rows_buf.len > 0) buf_append_mem(&out, rows_buf.data, rows_buf.len);
+        buf_append_cstr(&out, "],\"row_count\":");
+        buf_append_i64(&out, row_count);
+        buf_append_cstr(&out, ",\"cursor\":{\"epoch\":");
+        buf_append_json_cstr(&out, epoch);
+        buf_append_cstr(&out, ",\"revision\":");
+        buf_append_i64(&out, head_rev);
+        buf_append_cstr(&out, "}}");
+    }
+
+    if (cols_buf.oom || rows_buf.oom) out.oom = true;
+    buf_free(&cols_buf);
+    buf_free(&rows_buf);
+
+    char *res = make_ok_wrap_capped(&out, lim.max_bytes);
+    buf_free(&out);
+    return res;
+}
+
+static char *op_tx_exec(const rf_json *req) {
+    const char *token = json_as_cstr(json_obj_get(req, "lease"));
+    if (!token || token[0] == '\0') {
+        return make_error_json("lease_invalid: tx_exec requires string field 'lease'");
+    }
+    const char *sql = json_as_cstr(json_obj_get(req, "sql"));
+    if (!sql) {
+        return make_error_json("tx_exec requires string field 'sql'");
+    }
+    const rf_json *params = json_obj_get(req, "params");
+    const rf_json *ev = json_obj_get(req, "event");
+
+    char err[512];
+    rf_req_limits lim;
+    if (!parse_request_limits(req, &lim, err, sizeof(err))) {
+        return make_error_json("%s", err);
+    }
+
+    rf_tx_handle txh;
+    if (!checkout_tx_lease(token, true, &txh, err, sizeof(err))) {
+        return make_error_json("%s", err);
+    }
+
+    rf_prepared_stmt ps;
+    if (!acquire_prepared_stmt(txh.db, txh.stmt_cache, sql, RF_AUTH_DML_COMMAND, &ps, err, sizeof(err))) {
+        bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+        checkin_tx_lease(&txh, false, lost, false, NULL);
+        return make_error_json("%s", err);
+    }
+    sqlite3_stmt *stmt = ps.stmt;
+    if (!bind_params(stmt, params, err, sizeof(err))) {
+        release_prepared_stmt(&ps, false);
+        bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+        checkin_tx_lease(&txh, false, lost, false, NULL);
+        return make_error_json("%s", err);
+    }
+
+    rf_buf cols_buf, rows_buf;
+    buf_init_capped(&cols_buf, lim.max_bytes);
+    buf_init_capped(&rows_buf, lim.max_bytes);
+    append_columns_array(&cols_buf, stmt);
+
+    uint64_t now = uv_hrtime();
+    uint64_t stmt_dl = now + lim.timeout_ms * 1000000ULL;
+    uint64_t eff_dl = (txh.deadline_ns < stmt_dl) ? txh.deadline_ns : stmt_dl;
+
+    rf_progress_guard guard;
+    stmt_guard_start(txh.db, &guard, eff_dl);
+
+    int64_t row_count = 0;
+    bool rows_exceeded = false;
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (row_count >= lim.max_rows) {
+            rows_exceeded = true;
+            break;
+        }
+        if (row_count > 0) buf_append_char(&rows_buf, ',');
+        append_row(&rows_buf, stmt, false);
+        row_count++;
+        if (rows_buf.oom || rows_buf.limit_exceeded) break;
+    }
+
+    stmt_guard_stop(txh.db);
+
+    if (guard.timed_out || uv_hrtime() >= txh.deadline_ns) {
+        bool lease_expired = (uv_hrtime() >= txh.deadline_ns);
+        release_prepared_stmt(&ps, true);
+        if (lease_expired) {
+            checkin_tx_lease(&txh, false, true, true, NULL);
+            buf_free(&cols_buf);
+            buf_free(&rows_buf);
+            return make_error_json("lease_timeout: transaction lease expired during exec and was rolled back");
+        }
+        bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+        checkin_tx_lease(&txh, false, lost, false, NULL);
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        return make_error_json("statement_timeout: statement exceeded duration limit of %" PRIu64 " ms",
+                               lim.timeout_ms);
+    }
+    if (rows_exceeded) {
+        release_prepared_stmt(&ps, false);
+        bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+        checkin_tx_lease(&txh, false, lost, false, NULL);
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        return make_error_json("result_rows_limit: exec RETURNING exceeded maximum of %" PRId64 " row(s)",
+                               lim.max_rows);
+    }
+    if (cols_buf.limit_exceeded || rows_buf.limit_exceeded) {
+        release_prepared_stmt(&ps, false);
+        bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+        checkin_tx_lease(&txh, false, lost, false, NULL);
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        return make_error_json("result_bytes_limit: exec result exceeded maximum size of %zu bytes",
+                               lim.max_bytes);
+    }
+    if (rc != SQLITE_DONE && !rows_buf.oom) {
+        snprintf(err, sizeof(err), "exec failed: %s", sqlite3_errmsg(txh.db));
+        release_prepared_stmt(&ps, rc == SQLITE_SCHEMA || rc == SQLITE_IOERR || rc == SQLITE_CORRUPT || rc == SQLITE_INTERRUPT);
+        bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+        bool was_to = false;
+        bool still_open = checkin_tx_lease(&txh, false, lost, false, &was_to);
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        if (!still_open && was_to) {
+            return make_error_json("lease_timeout: transaction lease expired during exec and was rolled back");
+        }
+        return make_error_json("%s", err);
+    }
+    release_prepared_stmt(&ps, false);
+
+    int64_t changes = (int64_t)sqlite3_changes(txh.db);
+    int64_t last_rowid = sqlite3_last_insert_rowid(txh.db);
+    int64_t head_rev = meta_get_i64(txh.db, "head_revision", 0);
+
+    rf_buf ev_buf;
+    buf_init_capped(&ev_buf, lim.max_bytes);
+    bool first_ev = true;
+    if (ev && ev->type != RF_JSON_NULL) {
+        int64_t ev_rev = 0;
+        if (!insert_event_in_tx(txh.db, ev, NULL, NULL, &ev_buf, &first_ev, &ev_rev, err, sizeof(err))) {
+            bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+            checkin_tx_lease(&txh, false, lost, false, NULL);
+            buf_free(&cols_buf);
+            buf_free(&rows_buf);
+            buf_free(&ev_buf);
+            return make_error_json("%s", err);
+        }
+        if (ev_rev > head_rev) {
+            head_rev = ev_rev;
+            if (!meta_set_i64(txh.db, "head_revision", head_rev, err, sizeof(err))) {
+                bool lost = (sqlite3_get_autocommit(txh.db) != 0);
+                checkin_tx_lease(&txh, false, lost, false, NULL);
+                buf_free(&cols_buf);
+                buf_free(&rows_buf);
+                buf_free(&ev_buf);
+                return make_error_json("%s", err);
+            }
+        }
+    }
+
+    if (sqlite3_get_autocommit(txh.db) != 0) {
+        checkin_tx_lease(&txh, false, true, false, NULL);
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        buf_free(&ev_buf);
+        return make_error_json("authorizer_denied: transaction ended unexpectedly during exec");
+    }
+
+    char epoch_copy[RF_EPOCH_HEX_LEN + 1];
+    snprintf(epoch_copy, sizeof(epoch_copy), "%s", g_epoch);
+
+    bool was_to = false;
+    if (!checkin_tx_lease(&txh, true, false, false, &was_to)) {
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        buf_free(&ev_buf);
+        if (was_to) {
+            return make_error_json("lease_timeout: transaction lease expired and was rolled back");
+        }
+        return make_error_json("lease_invalid: transaction lease was aborted and rolled back");
+    }
+
+    rf_buf out;
+    buf_init_capped(&out, lim.max_bytes);
+    buf_append_cstr(&out, "{\"changes\":");
+    buf_append_i64(&out, changes);
+    buf_append_cstr(&out, ",\"last_insert_rowid\":");
+    buf_append_i64(&out, last_rowid);
+    buf_append_cstr(&out, ",\"columns\":");
+    if (cols_buf.data) buf_append_mem(&out, cols_buf.data, cols_buf.len);
+    buf_append_cstr(&out, ",\"rows\":[");
+    if (rows_buf.data && rows_buf.len > 0) buf_append_mem(&out, rows_buf.data, rows_buf.len);
+    buf_append_cstr(&out, "],\"revision\":");
+    buf_append_i64(&out, head_rev);
+    buf_append_cstr(&out, ",\"epoch\":");
+    buf_append_json_cstr(&out, epoch_copy);
+    buf_append_cstr(&out, ",\"events\":[");
+    if (ev_buf.data && ev_buf.len > 0) buf_append_mem(&out, ev_buf.data, ev_buf.len);
+    buf_append_cstr(&out, "]}");
+
+    if (cols_buf.oom || rows_buf.oom || ev_buf.oom) out.oom = true;
+    if (cols_buf.limit_exceeded || rows_buf.limit_exceeded || ev_buf.limit_exceeded) out.limit_exceeded = true;
+    buf_free(&cols_buf);
+    buf_free(&rows_buf);
+    buf_free(&ev_buf);
+
+    char *res = make_ok_wrap_capped(&out, lim.max_bytes);
+    buf_free(&out);
+    return res;
+}
+
+static char *op_tx_commit(const rf_json *req) {
+    const char *token = json_as_cstr(json_obj_get(req, "lease"));
+    if (!token || token[0] == '\0') {
+        return make_error_json("lease_invalid: tx_commit requires string field 'lease'");
+    }
+
+    const rf_json *events = json_obj_get(req, "events");
+    if (events && events->type != RF_JSON_NULL && events->type != RF_JSON_ARRAY) {
+        return make_error_json("tx_commit 'events' must be an array or null");
+    }
+
+    bool has_exp_rev = false;
+    int64_t exp_rev = 0;
+    const rf_json *exp_node = json_obj_get(req, "expected_revision");
+    if (exp_node && exp_node->type != RF_JSON_NULL) {
+        if (!json_as_i64(exp_node, &exp_rev)) {
+            return make_error_json("tx_commit 'expected_revision' must be an integer or null");
+        }
+        has_exp_rev = true;
+    }
+
+    char err[512];
+    rf_req_limits lim;
+    if (!parse_request_limits(req, &lim, err, sizeof(err))) {
+        return make_error_json("%s", err);
+    }
+
+    rf_tx_handle txh;
+    if (!checkout_tx_lease(token, false, &txh, err, sizeof(err))) {
+        return make_error_json("%s", err);
+    }
+
+    if (!txh.is_write) {
+        if ((events && events->type == RF_JSON_ARRAY && events->u.arr.count > 0) || has_exp_rev) {
+            checkin_tx_lease(&txh, false, false, false, NULL);
+            return make_error_json("lease_readonly: read-only transaction commit cannot specify events or expected_revision");
+        }
+        if (uv_hrtime() >= txh.deadline_ns) {
+            checkin_tx_lease(&txh, false, true, true, NULL);
+            return make_error_json("lease_timeout: transaction lease expired before commit and was rolled back");
+        }
+        char epoch[64] = "";
+        if (!meta_get_str(txh.db, "db_epoch", epoch, sizeof(epoch))) {
+            snprintf(epoch, sizeof(epoch), "%s", g_epoch);
+        }
+        int64_t head_rev = meta_get_i64(txh.db, "head_revision", 0);
+        sqlite3_exec(txh.db, "COMMIT;", NULL, NULL, NULL);
+        release_tx_lease_after_finish(&txh);
+
+        rf_buf out;
+        buf_init(&out);
+        buf_append_cstr(&out, "{\"committed\":true,\"mode\":\"read\",\"epoch\":");
+        buf_append_json_cstr(&out, epoch);
+        buf_append_cstr(&out, ",\"revision\":");
+        buf_append_i64(&out, head_rev);
+        buf_append_cstr(&out, ",\"events\":[]}");
+        char *res = make_ok_wrap(&out);
+        buf_free(&out);
+        return res;
+    }
+
+    /* Write lease commit */
+    if (sqlite3_get_autocommit(txh.db) != 0) {
+        release_tx_lease_after_finish(&txh);
+        return make_error_json("authorizer_denied: transaction ended unexpectedly before commit");
+    }
+
+    int64_t head_rev = meta_get_i64(txh.db, "head_revision", 0);
+    if (has_exp_rev && head_rev != exp_rev) {
+        sqlite3_exec(txh.db, "ROLLBACK;", NULL, NULL, NULL);
+        release_tx_lease_after_finish(&txh);
+        return make_error_json("revision_conflict: expected revision %" PRId64 ", actual %" PRId64,
+                               exp_rev, head_rev);
+    }
+
+    rf_buf ev_buf;
+    buf_init_capped(&ev_buf, lim.max_bytes);
+    bool first_ev = true;
+    int64_t new_rev = head_rev;
+
+    if (events && events->type == RF_JSON_ARRAY) {
+        for (size_t i = 0; i < events->u.arr.count; i++) {
+            int64_t ev_rev = 0;
+            if (!insert_event_in_tx(txh.db, events->u.arr.items[i], NULL, NULL,
+                                    &ev_buf, &first_ev, &ev_rev, err, sizeof(err))) {
+                sqlite3_exec(txh.db, "ROLLBACK;", NULL, NULL, NULL);
+                release_tx_lease_after_finish(&txh);
+                buf_free(&ev_buf);
+                return make_error_json("event %zu: %s", i, err);
+            }
+            if (ev_buf.limit_exceeded) {
+                sqlite3_exec(txh.db, "ROLLBACK;", NULL, NULL, NULL);
+                release_tx_lease_after_finish(&txh);
+                buf_free(&ev_buf);
+                return make_error_json("result_bytes_limit: commit events exceeded maximum size of %zu bytes",
+                                       lim.max_bytes);
+            }
+            if (ev_rev > new_rev) new_rev = ev_rev;
+        }
+        if (new_rev > head_rev) {
+            if (!meta_set_i64(txh.db, "head_revision", new_rev, err, sizeof(err))) {
+                sqlite3_exec(txh.db, "ROLLBACK;", NULL, NULL, NULL);
+                release_tx_lease_after_finish(&txh);
+                buf_free(&ev_buf);
+                return make_error_json("failed to update head_revision: %s", err);
+            }
+        }
+    }
+
+    /* Final expiry / abort check immediately prior to durable COMMIT. */
+    uv_mutex_lock(&g_writer_mu);
+    uint64_t now = uv_hrtime();
+    bool aborted = g_write_lease.abort_requested || (now >= g_write_lease.deadline_ns);
+    bool was_to = g_write_lease.timed_out || (now >= g_write_lease.deadline_ns);
+    uv_mutex_unlock(&g_writer_mu);
+
+    if (aborted) {
+        checkin_tx_lease(&txh, false, true, was_to, NULL);
+        buf_free(&ev_buf);
+        if (was_to) {
+            return make_error_json("lease_timeout: transaction lease expired before commit and was rolled back");
+        }
+        return make_error_json("lease_invalid: transaction lease was aborted before commit and was rolled back");
+    }
+
+    if (!exec_simple_sql(txh.db, "COMMIT;", err, sizeof(err))) {
+        sqlite3_exec(txh.db, "ROLLBACK;", NULL, NULL, NULL);
+        release_tx_lease_after_finish(&txh);
+        buf_free(&ev_buf);
+        return make_error_json("commit failed: %s", err);
+    }
+
+    char epoch_copy[RF_EPOCH_HEX_LEN + 1];
+    snprintf(epoch_copy, sizeof(epoch_copy), "%s", g_epoch);
+    release_tx_lease_after_finish(&txh);
+
+    rf_buf out;
+    buf_init_capped(&out, lim.max_bytes);
+    buf_append_cstr(&out, "{\"committed\":true,\"mode\":\"write\",\"epoch\":");
+    buf_append_json_cstr(&out, epoch_copy);
+    buf_append_cstr(&out, ",\"revision\":");
+    buf_append_i64(&out, new_rev);
+    buf_append_cstr(&out, ",\"events\":[");
+    if (ev_buf.data && ev_buf.len > 0) buf_append_mem(&out, ev_buf.data, ev_buf.len);
+    buf_append_cstr(&out, "]}");
+
+    if (ev_buf.oom) out.oom = true;
+    if (ev_buf.limit_exceeded) out.limit_exceeded = true;
+    buf_free(&ev_buf);
+
+    char *res = make_ok_wrap_capped(&out, lim.max_bytes);
+    buf_free(&out);
+    return res;
+}
+
+static char *op_tx_rollback(const rf_json *req) {
+    const char *token = json_as_cstr(json_obj_get(req, "lease"));
+    if (!token || token[0] == '\0') {
+        return make_error_json("lease_invalid: tx_rollback requires string field 'lease'");
+    }
+
+    char err[512];
+    rf_tx_handle txh;
+    if (!checkout_tx_lease(token, false, &txh, err, sizeof(err))) {
+        return make_error_json("%s", err);
+    }
+
+    const char *mode_s = txh.is_write ? "write" : "read";
+    sqlite3_exec(txh.db, "ROLLBACK;", NULL, NULL, NULL);
+    release_tx_lease_after_finish(&txh);
+
+    rf_buf out;
+    buf_init(&out);
+    buf_append_cstr(&out, "{\"rolled_back\":true,\"mode\":");
+    buf_append_json_cstr(&out, mode_s);
+    buf_append_char(&out, '}');
+
+    char *res = make_ok_wrap(&out);
+    buf_free(&out);
+    return res;
+}
+
+/* ============================================================================
  * Public Entrypoint: rf_storage
  * ============================================================================ */
 
@@ -4617,6 +6724,18 @@ char *rf_storage(const char *operation, const char *json) {
         result = op_exec(req);
     } else if (strcmp(op, "command") == 0) {
         result = op_command(req);
+    } else if (strcmp(op, "tx_begin") == 0) {
+        result = op_tx_begin(req);
+    } else if (strcmp(op, "tx_query") == 0) {
+        result = op_tx_query(req, false);
+    } else if (strcmp(op, "tx_query_one") == 0) {
+        result = op_tx_query(req, true);
+    } else if (strcmp(op, "tx_exec") == 0) {
+        result = op_tx_exec(req);
+    } else if (strcmp(op, "tx_commit") == 0) {
+        result = op_tx_commit(req);
+    } else if (strcmp(op, "tx_rollback") == 0) {
+        result = op_tx_rollback(req);
     } else if (strcmp(op, "events") == 0) {
         result = op_events(req);
     } else if (strcmp(op, "prune_events") == 0) {

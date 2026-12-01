@@ -13,3 +13,4 @@ node_modules/
 *.obj
 *.dSYM/
 examples/authoring/generated/*.json
+tests/fixtures/*/generated/*.json

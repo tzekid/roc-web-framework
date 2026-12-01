@@ -1270,6 +1270,193 @@ static void test_malformed_and_release_race(const char *base) {
     rf_upload_store_destroy(store);
 }
 
+/* =========================================================================
+ * Test 11: Request-Scoped One-Shot Staged Chunk Reader (RAW + Multipart)
+ * ========================================================================= */
+
+static void test_staged_part_reader(const char *base) {
+    char stage_dir[1024], pub_dir[1024], err[256];
+    snprintf(stage_dir, sizeof(stage_dir), "%s/t11_stage", base);
+    snprintf(pub_dir, sizeof(pub_dir), "%s/t11_pub", base);
+    mkdir(pub_dir, 0700);
+
+    rf_upload_config cfg;
+    rf_upload_config_init(&cfg);
+    snprintf(cfg.stage_path, sizeof(cfg.stage_path), "/upload");
+    snprintf(cfg.staging_root, sizeof(cfg.staging_root), "%s", stage_dir);
+    rf_upload_store *store = rf_upload_store_create(&cfg, err, sizeof(err));
+    CHECK(store != NULL, "t11 store create");
+
+    /* 1. Large raw staged body read in narrowed chunks + repeatable End + one-shot checks */
+    const size_t raw_len = 250000;
+    uint8_t *raw = (uint8_t *)malloc(raw_len);
+    uint8_t *reasm = (uint8_t *)malloc(raw_len);
+    CHECK(raw != NULL && reasm != NULL, "t11 alloc raw buffers");
+    fill_pattern(raw, raw_len, 0x51A6ED01u);
+
+    rf_upload_writer *w = NULL;
+    rf_upload_handle *h = NULL;
+    CHECK(rf_upload_writer_begin(store, sl("application/octet-stream"), (int64_t)raw_len, &w, err, sizeof(err)) == RF_UPLOAD_OK, "t11 raw begin");
+    CHECK(rf_upload_writer_feed(w, raw, raw_len, err, sizeof(err)) == RF_UPLOAD_OK, "t11 raw feed");
+    CHECK(rf_upload_writer_finish(w, &h, err, sizeof(err)) == RF_UPLOAD_OK && h != NULL, "t11 raw finish");
+
+    const char *tok = rf_upload_handle_token(h);
+    uint64_t part_bytes = 0;
+    CHECK(rf_upload_reader_open(store, tok, 0, &part_bytes, err, sizeof(err)) == RF_UPLOAD_OK,
+          "t11 raw reader open");
+    CHECK(part_bytes == raw_len, "t11 raw reader reports exact bytes");
+
+    /* One-shot mutual exclusion: second open, publish, discard all fail ALREADY_CONSUMED */
+    CHECK(rf_upload_reader_open(store, tok, 0, NULL, err, sizeof(err)) == RF_UPLOAD_ERR_ALREADY_CONSUMED,
+          "t11 second reader open rejected");
+    rf_upload_publish_opts po = { pub_dir, "dup.bin", NULL, true, false };
+    CHECK(rf_upload_publish(store, tok, 0, &po, NULL, err, sizeof(err)) == RF_UPLOAD_ERR_ALREADY_CONSUMED,
+          "t11 publish after reader open rejected");
+    CHECK(rf_upload_discard_part(store, tok, 0, err, sizeof(err)) == RF_UPLOAD_ERR_ALREADY_CONSUMED,
+          "t11 discard after reader open rejected");
+
+    /* Read in 17000-byte chunks and reassemble */
+    size_t got_total = 0;
+    uint8_t chunk[17000];
+    int iters = 0;
+    uint64_t off = 0;
+    for (;;) {
+        size_t n = 0;
+        bool is_end = false;
+        rf_upload_status st = rf_upload_reader_read(store, tok, 0, sizeof(chunk), (uint64_t)raw_len,
+                                                    chunk, sizeof(chunk), &n, &is_end, &off, err, sizeof(err));
+        CHECK(st == RF_UPLOAD_OK, "t11 raw chunk read ok");
+        if (is_end) {
+            CHECK(n == 0 && off == raw_len, "t11 raw End has 0 bytes at EOF offset");
+            break;
+        }
+        CHECK(n > 0 && got_total + n <= raw_len, "t11 raw chunk bounded");
+        memcpy(reasm + got_total, chunk, n);
+        got_total += n;
+        CHECK(off == got_total, "t11 raw offset advances monotonically");
+        iters++;
+    }
+    CHECK(got_total == raw_len && memcmp(raw, reasm, raw_len) == 0, "t11 raw reassembled byte-for-byte");
+    CHECK(iters >= 14, "t11 raw read across multiple chunks");
+
+    /* Repeatable End (3 consecutive calls) */
+    for (int k = 0; k < 3; k++) {
+        size_t n = 99;
+        bool is_end = false;
+        CHECK(rf_upload_reader_read(store, tok, 0, sizeof(chunk), UINT64_MAX,
+                                    chunk, sizeof(chunk), &n, &is_end, &off, err, sizeof(err)) == RF_UPLOAD_OK &&
+              is_end && n == 0,
+              "t11 repeatable End");
+    }
+
+    char saved_tok[65];
+    snprintf(saved_tok, sizeof(saved_tok), "%s", tok);
+    rf_upload_release(h);
+
+    /* Scoped lifetime: after rf_upload_release(h), reader_read fails with NOT_FOUND */
+    {
+        size_t n = 0;
+        bool is_end = false;
+        CHECK(rf_upload_reader_read(store, saved_tok, 0, 64, UINT64_MAX,
+                                    chunk, 64, &n, &is_end, &off, err, sizeof(err)) == RF_UPLOAD_ERR_NOT_FOUND,
+              "t11 reader expires on release");
+    }
+
+    /* 2. Multipart: field part + file part (narrowed cap TooLarge) + file part (effect JSON + monotonic narrow) */
+    uint8_t file_a[2048], file_b[1000];
+    fill_pattern(file_a, sizeof(file_a), 0x11223344u);
+    fill_pattern(file_b, sizeof(file_b), 0x55667788u);
+
+    const char *p0 = "--m11\r\nContent-Disposition: form-data; name=\"meta\"\r\n\r\nhello-field\r\n"
+                     "--m11\r\nContent-Disposition: form-data; name=\"f1\"; filename=\"f1.bin\"\r\n\r\n";
+    const char *p1 = "\r\n--m11\r\nContent-Disposition: form-data; name=\"f2\"; filename=\"f2.bin\"\r\n\r\n";
+    const char *p2 = "\r\n--m11\r\nContent-Disposition: form-data; name=\"f3\"; filename=\"f3.bin\"\r\n\r\nPUB\r\n--m11--";
+
+    CHECK(rf_upload_writer_begin(store, sl("multipart/form-data; boundary=m11"), -1, &w, err, sizeof(err)) == RF_UPLOAD_OK, "t11 mp begin");
+    CHECK(rf_upload_writer_feed(w, (const uint8_t *)p0, strlen(p0), err, sizeof(err)) == RF_UPLOAD_OK, "t11 mp p0");
+    CHECK(rf_upload_writer_feed(w, file_a, sizeof(file_a), err, sizeof(err)) == RF_UPLOAD_OK, "t11 mp file_a");
+    CHECK(rf_upload_writer_feed(w, (const uint8_t *)p1, strlen(p1), err, sizeof(err)) == RF_UPLOAD_OK, "t11 mp p1");
+    CHECK(rf_upload_writer_feed(w, file_b, sizeof(file_b), err, sizeof(err)) == RF_UPLOAD_OK, "t11 mp file_b");
+    CHECK(rf_upload_writer_feed(w, (const uint8_t *)p2, strlen(p2), err, sizeof(err)) == RF_UPLOAD_OK, "t11 mp p2");
+    CHECK(rf_upload_writer_finish(w, &h, err, sizeof(err)) == RF_UPLOAD_OK && h != NULL, "t11 mp finish");
+    tok = rf_upload_handle_token(h);
+
+    /* Part 0 (in-memory FIELD): read via JSON effect adapter in 5-byte chunks + End */
+    char req[1024];
+    snprintf(req, sizeof(req), "{\"handle\":\"%s\",\"part\":0}", tok);
+    char *r = rf_upload_effect(store, "upload.open_reader", req);
+    CHECK(r && strstr(r, "\"ok\":{") != NULL && strstr(r, "\"bytes\":11") != NULL, "t11 effect open_reader field");
+    free(r);
+
+    snprintf(req, sizeof(req), "{\"handle\":\"%s\",\"part\":0,\"max_chunk_bytes\":5}", tok);
+    r = rf_upload_effect(store, "upload.read_chunk", req);
+    CHECK(r && strstr(r, "\"bytes\":5") != NULL && strstr(r, "\"eof\":false") != NULL, "t11 effect field chunk 1");
+    free(r);
+    r = rf_upload_effect(store, "upload.read_chunk", req);
+    CHECK(r && strstr(r, "\"bytes\":5") != NULL && strstr(r, "\"eof\":false") != NULL, "t11 effect field chunk 2");
+    free(r);
+    r = rf_upload_effect(store, "upload.read_chunk", req);
+    CHECK(r && strstr(r, "\"bytes\":1") != NULL && strstr(r, "\"eof\":false") != NULL, "t11 effect field chunk 3");
+    free(r);
+    r = rf_upload_effect(store, "upload.read_chunk", req);
+    CHECK(r && strstr(r, "\"bytes\":0") != NULL && strstr(r, "\"eof\":true") != NULL, "t11 effect field End");
+    free(r);
+    r = rf_upload_effect(store, "upload.read_chunk", req);
+    CHECK(r && strstr(r, "\"bytes\":0") != NULL && strstr(r, "\"eof\":true") != NULL, "t11 effect field repeat End");
+    free(r);
+
+    /* Part 1 (2048-byte file): narrowed total cap 500 -> first 300 ok, next 300 fails TOO_LARGE */
+    CHECK(rf_upload_reader_open(store, tok, 1, NULL, err, sizeof(err)) == RF_UPLOAD_OK, "t11 f1 open");
+    {
+        size_t n = 0;
+        bool is_end = false;
+        CHECK(rf_upload_reader_read(store, tok, 1, 300, 500, chunk, sizeof(chunk),
+                                    &n, &is_end, &off, err, sizeof(err)) == RF_UPLOAD_OK &&
+              n == 300 && !is_end && memcmp(chunk, file_a, 300) == 0,
+              "t11 f1 partial read 300 under cap 500");
+        /* Attempt to widen max_total_bytes to 99999 on next call MUST NOT widen past 500! */
+        rf_upload_status st = rf_upload_reader_read(store, tok, 1, 300, 99999, chunk, sizeof(chunk),
+                                                    &n, &is_end, &off, err, sizeof(err));
+        CHECK(st == RF_UPLOAD_ERR_TOO_LARGE && strstr(err, "limit_bytes=500") != NULL,
+              "t11 f1 monotonic narrow enforced (cannot widen 500 -> 99999)");
+    }
+
+    /* Part 2 (1000-byte file): partial read 250 then read remainder via effect JSON */
+    snprintf(req, sizeof(req), "{\"handle\":\"%s\",\"part\":2}", tok);
+    r = rf_upload_effect(store, "upload.open_reader", req);
+    CHECK(r && strstr(r, "\"bytes\":1000") != NULL, "t11 f2 effect open");
+    free(r);
+    snprintf(req, sizeof(req), "{\"handle\":\"%s\",\"part\":2,\"max_chunk_bytes\":250,\"max_total_bytes\":1000}", tok);
+    r = rf_upload_effect(store, "upload.read_chunk", req);
+    CHECK(r && strstr(r, "\"bytes\":250") != NULL && strstr(r, "\"eof\":false") != NULL, "t11 f2 effect partial 250");
+    free(r);
+    snprintf(req, sizeof(req), "{\"handle\":\"%s\",\"part\":2,\"max_chunk_bytes\":4096,\"max_total_bytes\":1000}", tok);
+    r = rf_upload_effect(store, "upload.read_chunk", req);
+    CHECK(r && strstr(r, "\"bytes\":750") != NULL && strstr(r, "\"eof\":false") != NULL, "t11 f2 effect remainder 750");
+    free(r);
+    r = rf_upload_effect(store, "upload.read_chunk", req);
+    CHECK(r && strstr(r, "\"bytes\":0") != NULL && strstr(r, "\"eof\":true") != NULL, "t11 f2 effect End");
+    free(r);
+
+    /* Part 3: publish first, then open_reader rejected ALREADY_CONSUMED */
+    rf_upload_publish_opts po3 = { pub_dir, "f3.bin", NULL, true, false };
+    CHECK(rf_upload_publish(store, tok, 3, &po3, NULL, err, sizeof(err)) == RF_UPLOAD_OK, "t11 f3 publish ok");
+    CHECK(rf_upload_reader_open(store, tok, 3, NULL, err, sizeof(err)) == RF_UPLOAD_ERR_ALREADY_CONSUMED,
+          "t11 f3 open_reader after publish rejected");
+
+    rf_upload_release(h);
+
+    rf_upload_stats stats;
+    rf_upload_store_stats(store, &stats);
+    CHECK(stats.active_sessions == 0 && stats.staged_disk_bytes == 0 && stats.staged_files == 0,
+          "t11 zero leaks after release");
+    CHECK(count_dir_entries(stage_dir) == 0, "t11 staging dir empty");
+
+    free(raw);
+    free(reasm);
+    rf_upload_store_destroy(store);
+}
+
 int main(void) {
     char base[1024];
     make_temp_base(base, sizeof(base));
@@ -1284,6 +1471,7 @@ int main(void) {
     test_effect_adapter_and_sweep(base);
     test_concurrency_stress(base);
     test_malformed_and_release_race(base);
+    test_staged_part_reader(base);
 
     rm_rf(base);
 

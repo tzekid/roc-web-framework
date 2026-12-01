@@ -765,8 +765,8 @@ def _read_sidecar_sha256(archive_path: pathlib.Path) -> str | None:
     sidecar = pathlib.Path(str(archive_path) + ".sha256")
     if not sidecar.is_file():
         return None
-    line = sidecar.read_text(encoding="utf-8").strip().splitlines()[0].strip()
-    token = line.split()[0].lower()
+    tokens = sidecar.read_text(encoding="utf-8").split()
+    token = tokens[0].lower() if tokens else ""
     if re.fullmatch(r"[0-9a-f]{64}", token):
         return token
     raise SdkError(f"Malformed checksum file `{sidecar}`")
@@ -789,18 +789,31 @@ def install_sdk(
     if want_sha is not None and actual_sha != want_sha:
         raise SdkError(f"Archive SHA-256 mismatch for `{arc.name}`: expected {want_sha}, found {actual_sha}")
 
+    if dest_dir.is_symlink():
+        raise SdkError(f"Choose an installation directory instead of a symlink: {dest_dir}")
     dest = dest_dir.resolve()
-    if dest.exists() and not force:
-        raise SdkError(f"Destination `{dest}` already exists (pass --force to replace)")
-
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if __package__:
+        from .build_lock import locked
+    else:
+        from build_lock import locked
     with tempfile.TemporaryDirectory(prefix=".rf-sdk-install-", dir=str(dest.parent)) as stage_tmp:
         extracted = safe_extract_archive(arc, pathlib.Path(stage_tmp))
         verified = verify_sdk_dir(extracted, expected_target=expected_target, require_qualified=True)
-        if dest.exists():
+        with locked(dest.parent / ("." + dest.name + ".install.lock")):
             backup = pathlib.Path(stage_tmp) / "previous"
-            dest.rename(backup)
-        extracted.rename(dest)
+            if dest.exists():
+                if not force:
+                    raise SdkError(f"Destination `{dest}` already exists (pass --force to replace)")
+                if not (dest / MANIFEST_FILENAME).is_file():
+                    raise SdkError(f"Destination `{dest}` is not an installed framework SDK")
+                dest.rename(backup)
+            try:
+                extracted.rename(dest)
+            except OSError:
+                if backup.exists():
+                    backup.rename(dest)
+                raise
 
     verified["sdk_dir"] = str(dest)
     verified["archive"] = str(arc)
@@ -829,7 +842,7 @@ def build_link_command(
     host_obj = str(root / native_sec["host_object"])
     objs = [str(root / rel) for rel in native_sec["objects"]]
     libs = [str(root / rel) for rel in native_sec["static_libs"]]
-    sys_flags = list(native_sec.get("system_link_flags") or spec.system_link_flags)
+    sys_flags = list(spec.system_link_flags)
 
     if spec.os_family == "windows":
         # Roc and Zig ship weak COFF runtime aliases. Use MSVC's linker, the

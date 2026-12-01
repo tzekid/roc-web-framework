@@ -2,7 +2,9 @@
 #define ROC_WEB_TRANSPORT_INTERNAL_H
 
 #include "rf.h"
+#include "cancel.h"
 #include "transport_scheduler.h"
+#include "inbound.h"
 #include "upload.h"
 
 #include <stdbool.h>
@@ -23,12 +25,19 @@
 #define RF_MAX_WORKER_THREADS 16u
 #define RF_MAX_HEADERS 256u
 #define RF_MAX_HEADER_BYTES (64u * 1024u)
+#define RF_MAX_TRAILERS 64u
+#define RF_MAX_TRAILER_BYTES (16u * 1024u)
+#define RF_MAX_H1_LEFTOVER_BYTES (128u * 1024u)
 #define RF_WRITE_CHUNK_BYTES (64u * 1024u)
 #define RF_WRITE_LOW_WATER_BYTES (32u * 1024u)
+#define RF_WIRE_BUF_IDLE_KEEP_BYTES (8u * 1024u)
 #define RF_PULL_CHUNK_BYTES (16u * 1024u)
 #define RF_STAGE_MAX_PENDING_BYTES (256u * 1024u)
 #define RF_STAGE_LOW_WATER_BYTES (128u * 1024u)
 #define RF_SHUTDOWN_GRACE_MS 5000u
+#define RF_OBS_PATH_MAX 256u
+#define RF_OBS_OBSERVED 1u
+#define RF_OBS_CAPTURED 2u
 
 /* Bounded heartbeat range for RF_WAIT_REVISION streams when no commit arrives. */
 #define RF_DEFAULT_REV_HEARTBEAT_MS 30000u
@@ -92,9 +101,12 @@ struct rf_job {
     rf_server *server;
     rf_conn *conn;
     int32_t stream_id; /* 0 for H1; >0 for H2 stream */
+    rf_cancel_token *cancel; /* refcounted request cancellation token (owned until job freed) */
 
     /* Handler job fields (RF_JOB_HANDLER) */
     uint64_t req_start_ms;
+    uint8_t obs_method;
+    uint8_t obs_protocol;
     rf_buf method_buf;
     rf_buf target_buf;
     rf_buf body_buf;
@@ -102,7 +114,8 @@ struct rf_job {
     rf_header *headers_view;
     rf_request request;
     rf_response response;
-    rf_upload_handle *upload_handle; /* released on worker immediately after handler returns */
+    rf_upload_handle *upload_handle;     /* released on worker immediately after handler returns */
+    rf_inbound_stream *inbound_stream;   /* released on worker immediately after handler returns */
 
     /* Producer pull job fields (RF_JOB_PULL): producer is exclusively owned here while pulling. */
     rf_producer *producer;
@@ -206,6 +219,8 @@ typedef struct {
     bool reject_bad_request;
     unsigned reject_upload_status;
     const char *reject_upload_code;
+    unsigned reject_inbound_status;
+    const char *reject_inbound_code;
     bool expect_100_continue;
     bool keep_alive;
     bool is_head;
@@ -217,15 +232,26 @@ typedef struct {
     rf_buf cur_hdr_value;
     rf_header_list headers;
 
+    /* Bounded chunked trailer accounting (trailers are discarded, never merged into headers) */
+    size_t trailer_count;
+    size_t trailer_bytes;
+
     /* Incremental inbound body staging (NULL for regular routes) */
     rf_upload_stage *stage;
     bool waiting_stage;
 
-    /* Leftover bytes after llhttp_pause for pipelining */
+    /* Direct incremental inbound body stream (NULL for regular/staged routes) */
+    rf_inbound_stream *inbound_stream;
+    bool inbound_active;
+    bool inbound_early_return;
+
+    /* Leftover bytes after llhttp_pause for pipelining (consumed in O(1) via leftover_off) */
     rf_buf leftover;
+    size_t leftover_off;
 
     /* Outbound response state (owned until write finishes) */
     bool waiting_job;
+    rf_cancel_token *cancel;
     bool has_active_response;
     bool sending_body;
     rf_response active_response;
@@ -241,8 +267,12 @@ typedef struct {
 
     /* Observation & duration state */
     uint64_t req_start_ms;
-    unsigned response_status;
     uint64_t response_bytes_sent;
+    char *obs_path;
+    unsigned response_status;
+    uint8_t obs_method;
+    uint8_t obs_protocol;
+    uint8_t obs_route_class;
     bool response_observed;
 } rf_h1_conn;
 
@@ -258,6 +288,10 @@ struct rf_h2_stream {
     rf_buf body_buf;
     rf_header_list headers;
 
+    /* Bounded trailing HEADERS accounting (trailers are discarded, never merged into headers) */
+    size_t trailer_count;
+    size_t trailer_bytes;
+
     bool has_host_header;
     bool has_content_length;
     int64_t declared_content_length;
@@ -271,11 +305,17 @@ struct rf_h2_stream {
     bool responded;
     bool waiting_stage;
     bool waiting_job;
+    rf_cancel_token *cancel;
     bool has_response;
 
     /* Incremental inbound body staging (NULL for regular routes) */
     rf_upload_stage *stage;
     size_t stage_unconsumed_bytes;
+
+    /* Direct incremental inbound body stream (NULL for regular/staged routes) */
+    rf_inbound_stream *inbound;
+    size_t inbound_unconsumed_bytes;
+    bool inbound_early_response;
 
     rf_response response;
     size_t body_offset;
@@ -296,8 +336,12 @@ struct rf_h2_stream {
     uint64_t stall_since_ms;
 
     /* Observation state */
-    unsigned response_status;
     uint64_t response_bytes_sent;
+    char *obs_path;
+    unsigned response_status;
+    uint8_t obs_method;
+    uint8_t obs_protocol;
+    uint8_t obs_route_class;
     bool response_observed;
 };
 
@@ -324,6 +368,7 @@ struct rf_conn {
     bool reading;
     bool read_paused_backpressure;
     bool read_paused_stage;
+    bool read_paused_inbound;
     bool peer_eof;
     bool closing;
     bool tcp_closed;
@@ -362,6 +407,7 @@ struct rf_server {
     uv_signal_t sigterm;
     uv_async_t job_done_async;
     uv_async_t wake_async;
+    uv_async_t inbound_async;
     uv_timer_t shutdown_timer;
     uv_timer_t sweep_timer;
 
@@ -371,6 +417,7 @@ struct rf_server {
     bool sigterm_open;
     bool async_open;
     bool wake_async_open;
+    bool inbound_async_open;
     bool wake_pending;
     bool application_stop_pending;
     void (*on_drain)(void);
@@ -380,6 +427,8 @@ struct rf_server {
 
     rf_handler handler;
     rf_observer observe;
+    rf_detail_observer observe_detail;
+    unsigned observe_flags;
     size_t max_body_bytes;
 
     uint64_t header_timeout_ms;
@@ -398,6 +447,10 @@ struct rf_server {
     unsigned max_stage_jobs;
     rf_upload_stage *stage_ready_head;
     rf_upload_stage *stage_ready_tail;
+
+    /* Direct incremental inbound body streaming (NULL mgr when ROC_WEB_STREAM_PATH is unset) */
+    rf_inbound_manager *inbound_mgr;
+    size_t max_inbound_streams;
 
     /* Zig-owned deterministic admission, stream scheduler & finite-enum metrics */
     rf_scheduler sched;
@@ -420,6 +473,7 @@ void rf_buf_move(rf_buf *dst, rf_buf *src);
 
 /* Header list, producer & validation helpers (transport_jobs.c) */
 void rf_producer_free(rf_producer *p);
+void rf_response_release_headers(rf_response *res, bool release_body);
 void rf_header_list_init(rf_header_list *list);
 void rf_header_list_free(rf_header_list *list);
 bool rf_header_list_push(rf_header_list *list,
@@ -433,6 +487,10 @@ bool rf_header_name_valid(const uint8_t *p, size_t len);
 bool rf_header_value_valid(const uint8_t *p, size_t len);
 bool rf_parse_uint64_strict(const uint8_t *p, size_t len, uint64_t *out);
 const char *rf_status_reason(unsigned status);
+uint8_t rf_classify_method(const uint8_t *p, size_t len);
+uint8_t rf_classify_response_route(const rf_response *res);
+size_t rf_obs_sanitize_path(const uint8_t *src, size_t len, char *dst, size_t cap);
+char *rf_obs_dup_sanitized_path(const uint8_t *src, size_t len);
 
 /* Job pool & job helpers (transport_jobs.c) */
 bool rf_job_pool_start(rf_server *server, unsigned worker_count);
@@ -462,8 +520,10 @@ void rf_stage_release_handle_async(rf_server *server, rf_upload_handle *handle);
 void rf_server_drain_stage_ready(rf_server *server);
 
 /* Connection I/O, timer, wake, queue, observer & lifecycle callbacks (transport.c) */
+void rf_server_wake_inbound(void *server_ptr);
 uint64_t rf_server_now_ms(rf_server *server);
-void rf_server_observe(rf_server *server, unsigned status, uint64_t bytes, rf_terminal_code terminal);
+void rf_report(rf_conn *,unsigned,uint64_t,rf_terminal_code,uint64_t,uint8_t,uint8_t,uint8_t,rf_slice);
+void rf_server_observe(rf_server *server, const rf_observation *ev);
 rf_wait_timer *rf_wait_timer_start(rf_conn *conn, int32_t stream_id, unsigned delay_ms);
 void rf_wait_timer_cancel(rf_wait_timer **slot);
 void rf_server_drain_pull_ready(rf_server *server);
@@ -484,6 +544,8 @@ void rf_tls_ctx_destroy(SSL_CTX *ctx);
 bool rf_tls_conn_init(rf_conn *conn);
 void rf_tls_conn_cleanup(rf_conn *conn);
 bool rf_tls_conn_on_wire_data(rf_conn *conn, const uint8_t *data, size_t len);
+bool rf_tls_has_pending_input(const rf_conn *conn);
+bool rf_tls_conn_drain_plaintext(rf_conn *conn);
 bool rf_tls_conn_write(rf_conn *conn, const uint8_t *data, size_t len);
 void rf_tls_conn_send_shutdown(rf_conn *conn);
 
@@ -495,6 +557,7 @@ void rf_h1_on_eof(rf_conn *conn);
 void rf_h1_on_job_done(rf_conn *conn, rf_response *res);
 void rf_h1_on_pull_done(rf_conn *conn, rf_job *job);
 void rf_h1_on_stage_done(rf_conn *conn, rf_upload_stage *stage, rf_job *job, size_t staged_bytes);
+void rf_h1_on_inbound_resume(rf_conn *conn);
 void rf_h1_on_wait_timer(rf_conn *conn);
 bool rf_h1_on_revision_wake(rf_conn *conn);
 bool rf_h1_try_submit_pull(rf_conn *conn);
@@ -506,9 +569,11 @@ void rf_h1_on_server_shutdown(rf_conn *conn);
 bool rf_h2_init(rf_conn *conn);
 void rf_h2_cleanup(rf_conn *conn);
 void rf_h2_on_data(rf_conn *conn, const uint8_t *data, size_t len);
-void rf_h2_on_job_done(rf_conn *conn, int32_t stream_id, rf_response *res);
+void rf_h2_on_job_done(rf_conn *conn, int32_t stream_id, rf_response *res, uint64_t req_start_ms,
+                       uint8_t obs_method, uint8_t obs_protocol, rf_slice obs_path);
 void rf_h2_on_pull_done(rf_conn *conn, rf_job *job);
 void rf_h2_on_stage_done(rf_conn *conn, rf_upload_stage *stage, rf_job *job, size_t staged_bytes);
+void rf_h2_check_drain_complete(rf_conn *conn);
 void rf_h2_on_wait_timer(rf_conn *conn, int32_t stream_id);
 bool rf_h2_on_revision_wake(rf_conn *conn, int32_t stream_id);
 bool rf_h2_try_submit_pull(rf_conn *conn, int32_t stream_id);

@@ -859,6 +859,12 @@ typedef struct {
     bool consumed;
     bool busy;
 
+    /* One-shot sequential reader state for request-scoped chunked reads. */
+    bool reader_opened;
+    uint64_t read_offset;
+    uint64_t read_total_limit;
+    rfu_fd_t read_fd;
+
     char *name;
     char *safe_filename;
     char *content_type;
@@ -1102,6 +1108,7 @@ static void rfu_unlink_staged_file(rf_upload_store *store, const char *temp_name
  * ========================================================================= */
 
 static void rfu_part_free_fields(rfu_part *p) {
+    rfu_fd_close(&p->read_fd);
     free(p->name);
     free(p->safe_filename);
     free(p->content_type);
@@ -2101,6 +2108,8 @@ static rf_upload_status rfu_writer_open_part(rf_upload_writer *w,
     memset(p, 0, sizeof(*p));
     p->index = w->part_count;
     p->kind = kind;
+    p->read_fd = RFU_INVALID_FD;
+    p->read_total_limit = UINT64_MAX;
     p->name = rfu_strdup(name ? name : "");
     p->safe_filename = rfu_strdup(safe_filename ? safe_filename : "");
     p->content_type = rfu_strdup(content_type ? content_type : "application/octet-stream");
@@ -3125,6 +3134,9 @@ static size_t rfu_detach_unbusy_temps_locked(rf_upload_store *store,
 
     for (size_t i = 0; i < h->part_count; i++) {
         rfu_part *p = &h->parts[i];
+        if (!p->busy) {
+            rfu_fd_close(&p->read_fd);
+        }
         if (!p->busy && p->temp_name[0] != '\0') {
             if (items) {
                 memcpy(items[idx].name, p->temp_name, sizeof(p->temp_name));
@@ -3880,7 +3892,7 @@ rf_upload_status rf_upload_publish(rf_upload_store *store,
         rfu_set_err(err, err_cap, "cannot publish a form field part as a file");
         return RF_UPLOAD_ERR_INVALID;
     }
-    if (p->consumed || p->busy || p->temp_name[0] == '\0') {
+    if (p->consumed || p->busy || p->reader_opened || p->temp_name[0] == '\0') {
         rfu_mutex_unlock(&store->mu);
         rfu_set_err(err, err_cap, "upload part already consumed or in use");
         return RF_UPLOAD_ERR_ALREADY_CONSUMED;
@@ -3972,7 +3984,7 @@ rf_upload_status rf_upload_discard_part(rf_upload_store *store,
         return RF_UPLOAD_ERR_NOT_FOUND;
     }
     rfu_part *p = &h->parts[part_index];
-    if (p->consumed || p->busy) {
+    if (p->consumed || p->busy || p->reader_opened) {
         rfu_mutex_unlock(&store->mu);
         rfu_set_err(err, err_cap, "upload part already consumed or in use");
         return RF_UPLOAD_ERR_ALREADY_CONSUMED;
@@ -4023,6 +4035,337 @@ rf_upload_status rf_upload_revoke_token(rf_upload_store *store,
 
     rfu_unlink_detached_temps(store, to_unlink, unlink_n);
     return RF_UPLOAD_OK;
+}
+
+/* =========================================================================
+ * Request-Scoped One-Shot Sequential Chunk Reader
+ * ========================================================================= */
+
+static rf_upload_status rfu_open_staged_ro(rf_upload_store *store,
+                                           const char *temp_name,
+                                           uint64_t seek_offset,
+                                           rfu_fd_t *out_fd,
+                                           char *err,
+                                           size_t err_cap) {
+    *out_fd = RFU_INVALID_FD;
+#ifdef _WIN32
+    wchar_t *name_w = rfu_utf8_to_wide(temp_name);
+    if (!name_w) return RF_UPLOAD_ERR_OOM;
+    wchar_t *full_w = rfu_join_wide(store->staging_root_w, name_w);
+    free(name_w);
+    if (!full_w) return RF_UPLOAD_ERR_OOM;
+    HANDLE h = CreateFileW(
+        full_w,
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL);
+    DWORD gle = GetLastError();
+    free(full_w);
+    if (h == INVALID_HANDLE_VALUE) {
+        rfu_set_errf(err, err_cap, "cannot open staged part for reading (win32 error %lu)",
+                     (unsigned long)gle);
+        return RF_UPLOAD_ERR_IO;
+    }
+    if (seek_offset > 0) {
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG)seek_offset;
+        if (!SetFilePointerEx(h, li, NULL, FILE_BEGIN)) {
+            DWORD sgle = GetLastError();
+            CloseHandle(h);
+            rfu_set_errf(err, err_cap, "seek failed on staged part (win32 error %lu)",
+                         (unsigned long)sgle);
+            return RF_UPLOAD_ERR_IO;
+        }
+    }
+    *out_fd = h;
+    return RF_UPLOAD_OK;
+#else
+    int fd = openat(store->staging_dir_fd, temp_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        rfu_set_errf(err, err_cap, "cannot open staged part for reading (errno %d)", errno);
+        return RF_UPLOAD_ERR_IO;
+    }
+    if (seek_offset > 0) {
+        if (lseek(fd, (off_t)seek_offset, SEEK_SET) < 0) {
+            int e = errno;
+            rfu_fd_close(&fd);
+            rfu_set_errf(err, err_cap, "lseek failed on staged part (errno %d)", e);
+            return RF_UPLOAD_ERR_IO;
+        }
+    }
+    *out_fd = fd;
+    return RF_UPLOAD_OK;
+#endif
+}
+
+static rf_upload_status rfu_fd_read_exact(rfu_fd_t fd,
+                                          uint8_t *buf,
+                                          size_t want,
+                                          size_t *out_got,
+                                          char *err,
+                                          size_t err_cap) {
+    size_t done = 0;
+    while (done < want) {
+#ifdef _WIN32
+        DWORD chunk = (want - done) > (16u * 1024u * 1024u)
+                          ? (DWORD)(16u * 1024u * 1024u)
+                          : (DWORD)(want - done);
+        DWORD got = 0;
+        if (!ReadFile(fd, buf + done, chunk, &got, NULL)) {
+            DWORD gle = GetLastError();
+            rfu_set_errf(err, err_cap, "ReadFile failed on staged part (win32 error %lu)",
+                         (unsigned long)gle);
+            return RF_UPLOAD_ERR_IO;
+        }
+        if (got == 0) {
+            break;
+        }
+        done += (size_t)got;
+#else
+        ssize_t r = read(fd, buf + done, want - done);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            rfu_set_errf(err, err_cap, "read failed on staged part (errno %d)", errno);
+            return RF_UPLOAD_ERR_IO;
+        }
+        if (r == 0) {
+            break;
+        }
+        done += (size_t)r;
+#endif
+    }
+    *out_got = done;
+    return RF_UPLOAD_OK;
+}
+
+rf_upload_status rf_upload_reader_open(rf_upload_store *store,
+                                       const char *token,
+                                       size_t part_index,
+                                       uint64_t *out_part_bytes,
+                                       char *err,
+                                       size_t err_cap) {
+    if (!store || !token) {
+        rfu_set_err(err, err_cap, "invalid arguments to rf_upload_reader_open");
+        return RF_UPLOAD_ERR_INVALID;
+    }
+
+    rfu_mutex_lock(&store->mu);
+    rf_upload_handle *h = rfu_find_handle_locked(store, token);
+    if (!h) {
+        rfu_mutex_unlock(&store->mu);
+        rfu_set_err(err, err_cap, "upload handle not found or expired");
+        return RF_UPLOAD_ERR_NOT_FOUND;
+    }
+    if (part_index >= h->part_count) {
+        rfu_mutex_unlock(&store->mu);
+        rfu_set_err(err, err_cap, "part index out of range");
+        return RF_UPLOAD_ERR_NOT_FOUND;
+    }
+    rfu_part *p = &h->parts[part_index];
+    if (p->consumed || p->busy || p->reader_opened) {
+        rfu_mutex_unlock(&store->mu);
+        rfu_set_err(err, err_cap, "upload part already consumed or reader already opened");
+        return RF_UPLOAD_ERR_ALREADY_CONSUMED;
+    }
+    if (p->kind != RF_UPLOAD_PART_FIELD && p->temp_name[0] == '\0') {
+        rfu_mutex_unlock(&store->mu);
+        rfu_set_err(err, err_cap, "upload part already consumed");
+        return RF_UPLOAD_ERR_ALREADY_CONSUMED;
+    }
+
+    p->reader_opened = true;
+    p->read_offset = 0;
+    p->read_total_limit = UINT64_MAX;
+    p->read_fd = RFU_INVALID_FD;
+    uint64_t total = p->bytes;
+    rfu_mutex_unlock(&store->mu);
+
+    if (out_part_bytes) {
+        *out_part_bytes = total;
+    }
+    return RF_UPLOAD_OK;
+}
+
+rf_upload_status rf_upload_reader_read(rf_upload_store *store,
+                                       const char *token,
+                                       size_t part_index,
+                                       size_t max_chunk_bytes,
+                                       uint64_t max_total_bytes,
+                                       uint8_t *out_buf,
+                                       size_t out_cap,
+                                       size_t *out_bytes,
+                                       bool *out_eof,
+                                       uint64_t *out_offset,
+                                       char *err,
+                                       size_t err_cap) {
+    if (out_bytes) *out_bytes = 0;
+    if (out_eof) *out_eof = false;
+    if (out_offset) *out_offset = 0;
+
+    if (!store || !token || !out_buf) {
+        rfu_set_err(err, err_cap, "invalid arguments to rf_upload_reader_read");
+        return RF_UPLOAD_ERR_INVALID;
+    }
+    if (max_chunk_bytes == 0 || max_chunk_bytes > RF_UPLOAD_MAX_READ_CHUNK_BYTES ||
+        out_cap < max_chunk_bytes) {
+        rfu_set_errf(err, err_cap, "max_chunk_bytes must be between 1 and %u",
+                     (unsigned)RF_UPLOAD_MAX_READ_CHUNK_BYTES);
+        return RF_UPLOAD_ERR_INVALID;
+    }
+
+    rfu_mutex_lock(&store->mu);
+    rf_upload_handle *h = rfu_find_handle_locked(store, token);
+    if (!h) {
+        rfu_mutex_unlock(&store->mu);
+        rfu_set_err(err, err_cap, "upload handle not found or expired");
+        return RF_UPLOAD_ERR_NOT_FOUND;
+    }
+    if (part_index >= h->part_count) {
+        rfu_mutex_unlock(&store->mu);
+        rfu_set_err(err, err_cap, "part index out of range");
+        return RF_UPLOAD_ERR_NOT_FOUND;
+    }
+    rfu_part *p = &h->parts[part_index];
+    if (!p->reader_opened) {
+        rfu_mutex_unlock(&store->mu);
+        rfu_set_err(err, err_cap, "reader not opened for this part");
+        return RF_UPLOAD_ERR_INVALID;
+    }
+    if (p->consumed || p->busy) {
+        rfu_mutex_unlock(&store->mu);
+        rfu_set_err(err, err_cap, "upload part already consumed or read in progress");
+        return RF_UPLOAD_ERR_ALREADY_CONSUMED;
+    }
+
+    /* Strictly narrow total limit; never widen beyond any prior limit. */
+    if (max_total_bytes < p->read_total_limit) {
+        p->read_total_limit = max_total_bytes;
+    }
+    uint64_t eff_limit = p->read_total_limit;
+
+    if (p->read_offset > eff_limit) {
+        uint64_t off = p->read_offset;
+        rfu_mutex_unlock(&store->mu);
+        rfu_set_errf(err, err_cap, "limit_bytes=%llu received_at_least=%llu",
+                     (unsigned long long)eff_limit, (unsigned long long)off);
+        return RF_UPLOAD_ERR_TOO_LARGE;
+    }
+
+    /* Repeated EOF is stable and closes any remaining read FD. */
+    if (p->read_offset >= p->bytes) {
+        rfu_fd_close(&p->read_fd);
+        uint64_t off = p->read_offset;
+        rfu_mutex_unlock(&store->mu);
+        if (out_bytes) *out_bytes = 0;
+        if (out_eof) *out_eof = true;
+        if (out_offset) *out_offset = off;
+        return RF_UPLOAD_OK;
+    }
+
+    if (p->read_offset == eff_limit) {
+        uint64_t at_least = p->read_offset + 1ULL;
+        rfu_mutex_unlock(&store->mu);
+        rfu_set_errf(err, err_cap, "limit_bytes=%llu received_at_least=%llu",
+                     (unsigned long long)eff_limit, (unsigned long long)at_least);
+        return RF_UPLOAD_ERR_TOO_LARGE;
+    }
+
+    uint64_t rem_part = p->bytes - p->read_offset;
+    uint64_t rem_budget = eff_limit - p->read_offset;
+    size_t want = rem_part < (uint64_t)max_chunk_bytes ? (size_t)rem_part : max_chunk_bytes;
+    if ((uint64_t)want > rem_budget) {
+        uint64_t at_least = eff_limit + 1ULL;
+        rfu_mutex_unlock(&store->mu);
+        rfu_set_errf(err, err_cap, "limit_bytes=%llu received_at_least=%llu",
+                     (unsigned long long)eff_limit, (unsigned long long)at_least);
+        return RF_UPLOAD_ERR_TOO_LARGE;
+    }
+
+    if (p->kind == RF_UPLOAD_PART_FIELD) {
+        memcpy(out_buf, p->field_data + p->read_offset, want);
+        p->read_offset += (uint64_t)want;
+        uint64_t new_off = p->read_offset;
+        rfu_mutex_unlock(&store->mu);
+        if (out_bytes) *out_bytes = want;
+        if (out_eof) *out_eof = false;
+        if (out_offset) *out_offset = new_off;
+        return RF_UPLOAD_OK;
+    }
+
+    if (p->temp_name[0] == '\0') {
+        rfu_mutex_unlock(&store->mu);
+        rfu_set_err(err, err_cap, "upload part already consumed");
+        return RF_UPLOAD_ERR_ALREADY_CONSUMED;
+    }
+
+    /* Detach read_fd and mark busy so blocking disk read runs outside store->mu. */
+    p->busy = true;
+    h->in_flight_ops++;
+    rfu_fd_t fd = p->read_fd;
+    p->read_fd = RFU_INVALID_FD;
+    char temp_name[RFU_TEMP_NAME_LEN + 1];
+    memcpy(temp_name, p->temp_name, sizeof(temp_name));
+    uint64_t cur_offset = p->read_offset;
+    uint64_t part_total = p->bytes;
+    rfu_mutex_unlock(&store->mu);
+
+    rf_upload_status st = RF_UPLOAD_OK;
+    size_t got = 0;
+    if (fd == RFU_INVALID_FD) {
+        st = rfu_open_staged_ro(store, temp_name, cur_offset, &fd, err, err_cap);
+    }
+    if (st == RF_UPLOAD_OK) {
+        st = rfu_fd_read_exact(fd, out_buf, want, &got, err, err_cap);
+        if (st == RF_UPLOAD_OK && got < want) {
+            rfu_set_err(err, err_cap, "unexpected short read on staged part file");
+            st = RF_UPLOAD_ERR_IO;
+        }
+    }
+    if (st != RF_UPLOAD_OK || (cur_offset + (uint64_t)got) >= part_total) {
+        rfu_fd_close(&fd);
+    }
+
+    rfu_temp_item *to_unlink = NULL;
+    size_t unlink_n = 0;
+    bool free_now = false;
+    uint64_t new_off = cur_offset;
+
+    rfu_mutex_lock(&store->mu);
+    p->busy = false;
+    if (st == RF_UPLOAD_OK) {
+        p->read_offset += (uint64_t)got;
+        new_off = p->read_offset;
+    }
+    if (h->token_revoked || h->released) {
+        rfu_fd_close(&fd);
+        unlink_n = rfu_detach_unbusy_temps_locked(store, h, &to_unlink);
+    } else {
+        p->read_fd = fd;
+    }
+
+    h->in_flight_ops--;
+    if (h->released && h->in_flight_ops == 0) {
+        if (store->active_handles > 0) store->active_handles--;
+        if (store->active_sessions > 0) store->active_sessions--;
+        free_now = true;
+    }
+    rfu_mutex_unlock(&store->mu);
+
+    rfu_unlink_detached_temps(store, to_unlink, unlink_n);
+    if (free_now) {
+        rfu_handle_destroy_unlocked_files(store, h->parts, h->part_count);
+        free(h);
+    }
+
+    if (st == RF_UPLOAD_OK) {
+        if (out_bytes) *out_bytes = got;
+        if (out_eof) *out_eof = false;
+        if (out_offset) *out_offset = new_off;
+    }
+    return st;
 }
 
 /* =========================================================================
@@ -4281,6 +4624,10 @@ typedef struct {
     char *expected_sha256;
     bool overwrite;
     bool create_dirs;
+    bool has_max_chunk_bytes;
+    size_t max_chunk_bytes;
+    bool has_max_total_bytes;
+    uint64_t max_total_bytes;
 } rfu_effect_args;
 
 static void rfu_effect_args_free(rfu_effect_args *a) {
@@ -4372,6 +4719,24 @@ static bool rfu_parse_effect_args(const char *json, rfu_effect_args *a, char *er
             if (!rfu_jp_parse_bool(&jp, &a->overwrite)) { ok = false; rfu_set_err(err, err_cap, "overwrite must be boolean"); break; }
         } else if (strcmp(k, "create_dirs") == 0) {
             if (!rfu_jp_parse_bool(&jp, &a->create_dirs)) { ok = false; rfu_set_err(err, err_cap, "create_dirs must be boolean"); break; }
+        } else if (strcmp(k, "max_chunk_bytes") == 0) {
+            uint64_t u = 0;
+            if (!rfu_jp_parse_u64(&jp, &u) || u > (uint64_t)SIZE_MAX) {
+                ok = false;
+                rfu_set_err(err, err_cap, "max_chunk_bytes must be a non-negative integer");
+                break;
+            }
+            a->max_chunk_bytes = (size_t)u;
+            a->has_max_chunk_bytes = true;
+        } else if (strcmp(k, "max_total_bytes") == 0) {
+            uint64_t u = 0;
+            if (!rfu_jp_parse_u64(&jp, &u)) {
+                ok = false;
+                rfu_set_err(err, err_cap, "max_total_bytes must be a non-negative integer");
+                break;
+            }
+            a->max_total_bytes = u;
+            a->has_max_total_bytes = true;
         } else {
             if (!rfu_jp_skip_value(&jp, 0)) {
                 ok = false;
@@ -4492,6 +4857,72 @@ char *rf_upload_effect(rf_upload_store *store, const char *operation, const char
                           rfu_buf_append_cstr(&b, "}}");
                 if (ok) resp = (char *)b.data;
                 else rfu_buf_free(&b);
+            }
+        }
+    } else if (strcmp(operation, "upload.open_reader") == 0) {
+        if (!args.handle || !args.has_part) {
+            resp = rfu_json_error(RF_UPLOAD_ERR_INVALID, "handle and part are required");
+        } else {
+            uint64_t part_bytes = 0;
+            rf_upload_status st = rf_upload_reader_open(store, args.handle, args.part,
+                                                        &part_bytes, err, sizeof(err));
+            if (st != RF_UPLOAD_OK) {
+                resp = rfu_json_error(st, err);
+            } else {
+                rfu_buf b;
+                rfu_buf_init(&b);
+                bool ok = rfu_buf_append_cstr(&b, "{\"ok\":{\"part\":") &&
+                          rfu_buf_append_u64(&b, (uint64_t)args.part) &&
+                          rfu_buf_append_cstr(&b, ",\"bytes\":") &&
+                          rfu_buf_append_u64(&b, part_bytes) &&
+                          rfu_buf_append_cstr(&b, "}}");
+                if (ok) resp = (char *)b.data;
+                else rfu_buf_free(&b);
+            }
+        }
+    } else if (strcmp(operation, "upload.read_chunk") == 0) {
+        if (!args.handle || !args.has_part) {
+            resp = rfu_json_error(RF_UPLOAD_ERR_INVALID, "handle and part are required");
+        } else {
+            size_t chunk_cap = args.has_max_chunk_bytes
+                                   ? args.max_chunk_bytes
+                                   : RF_UPLOAD_DEFAULT_READ_CHUNK_BYTES;
+            uint64_t total_lim = args.has_max_total_bytes ? args.max_total_bytes : UINT64_MAX;
+            if (chunk_cap == 0 || chunk_cap > RF_UPLOAD_MAX_READ_CHUNK_BYTES) {
+                resp = rfu_json_error(RF_UPLOAD_ERR_INVALID,
+                                      "max_chunk_bytes must be between 1 and 1048576");
+            } else {
+                uint8_t *buf = (uint8_t *)malloc(chunk_cap);
+                if (!buf) {
+                    resp = NULL;
+                } else {
+                    size_t got = 0;
+                    bool eof = false;
+                    uint64_t off = 0;
+                    rf_upload_status st = rf_upload_reader_read(
+                        store, args.handle, args.part, chunk_cap, total_lim,
+                        buf, chunk_cap, &got, &eof, &off, err, sizeof(err));
+                    if (st != RF_UPLOAD_OK) {
+                        resp = rfu_json_error(st, err);
+                    } else {
+                        rfu_buf b;
+                        rfu_buf_init(&b);
+                        bool ok = rfu_buf_append_cstr(&b, "{\"ok\":{\"part\":") &&
+                                  rfu_buf_append_u64(&b, (uint64_t)args.part) &&
+                                  rfu_buf_append_cstr(&b, ",\"bytes\":") &&
+                                  rfu_buf_append_u64(&b, (uint64_t)got) &&
+                                  rfu_buf_append_cstr(&b, ",\"offset\":") &&
+                                  rfu_buf_append_u64(&b, off) &&
+                                  rfu_buf_append_cstr(&b, ",\"eof\":") &&
+                                  rfu_buf_append_cstr(&b, eof ? "true" : "false") &&
+                                  rfu_buf_append_cstr(&b, ",\"chunk_base64\":\"") &&
+                                  rfu_buf_append_base64(&b, buf, got) &&
+                                  rfu_buf_append_cstr(&b, "\"}}");
+                        if (ok) resp = (char *)b.data;
+                        else rfu_buf_free(&b);
+                    }
+                    free(buf);
+                }
             }
         }
     } else if (strcmp(operation, "upload.release") == 0) {

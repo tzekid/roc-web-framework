@@ -8,10 +8,10 @@
 static void rf_h2_observe_once(rf_conn *conn, rf_h2_stream *st, rf_terminal_code terminal) {
     if (!st->response_observed && st->response_status != 0) {
         st->response_observed = true;
-        uint64_t now = rf_server_now_ms(conn->server);
-        uint64_t start = st->stream_start_ms ? st->stream_start_ms : now;
-        rf_sched_record_request_duration(&conn->server->sched, now >= start ? now - start : 0);
-        rf_server_observe(conn->server, st->response_status, st->response_bytes_sent, terminal);
+        const char *path = st->obs_path;
+        rf_report(conn, st->response_status, st->response_bytes_sent, terminal,
+                  st->stream_start_ms, st->obs_method, st->obs_protocol, st->obs_route_class,
+                  (rf_slice){(const uint8_t *)path, path ? strlen(path) : 0});
     }
 }
 
@@ -22,6 +22,8 @@ static rf_h2_stream *rf_h2_stream_create(rf_conn *conn, int32_t stream_id) {
     }
     uint64_t now = rf_server_now_ms(conn->server);
     st->stream_id = stream_id;
+    st->obs_protocol=conn->use_tls ? RF_PROTOCOL_H2 : RF_PROTOCOL_H2C;
+    st->obs_route_class=RF_ROUTE_TRANSPORT;
     st->declared_content_length = -1;
     st->producer_length = -1;
     st->stream_start_ms = now;
@@ -44,12 +46,25 @@ static void rf_h2_stream_destroy(rf_conn *conn, rf_h2_stream *st) {
     if (!st) {
         return;
     }
+    if (st->cancel) {
+        rf_cancel_fire(st->cancel);
+        rf_cancel_unref(&st->cancel);
+    }
     if (st->stage_unconsumed_bytes > 0 && conn->h2.session && !conn->closing) {
         (void)nghttp2_session_consume_connection(conn->h2.session, st->stage_unconsumed_bytes);
     }
     st->stage_unconsumed_bytes = 0;
     rf_stage_abort_and_detach(&st->stage);
     st->waiting_stage = false;
+    if (st->inbound_unconsumed_bytes > 0 && conn->h2.session && !conn->closing) {
+        (void)nghttp2_session_consume_connection(conn->h2.session, st->inbound_unconsumed_bytes);
+    }
+    st->inbound_unconsumed_bytes = 0;
+    if (st->inbound) {
+        rf_inbound_cancel(st->inbound, RF_INBOUND_ERR_CANCELED,
+                          "HTTP/2 stream reset or connection closed");
+        rf_inbound_transport_detach(&st->inbound);
+    }
     (void)rf_sched_stream_close(&conn->server->sched, &st->sched_stream, 1u);
     rf_wait_timer_cancel(&st->wait_timer);
     if (st->responded && !st->response_observed) {
@@ -71,6 +86,7 @@ static void rf_h2_stream_destroy(rf_conn *conn, rf_h2_stream *st) {
         conn->h2.active_streams--;
     }
 
+    free(st->obs_path);
     rf_buf_free(&st->method_buf);
     rf_buf_free(&st->target_buf);
     rf_buf_free(&st->authority_buf);
@@ -112,7 +128,7 @@ static nghttp2_ssize h2_data_read_cb(nghttp2_session *session,
             st->response_bytes_sent += to_copy;
             st->stall_since_ms = 0;
             if (st->pull_offset >= st->pull_buf.len) {
-                rf_buf_clear(&st->pull_buf);
+                rf_buf_free(&st->pull_buf);
                 st->pull_offset = 0;
                 if (st->sched_stream.state == RF_STREAM_EOF) {
                     *data_flags |= NGHTTP2_DATA_FLAG_EOF;
@@ -328,6 +344,7 @@ static bool rf_h2_submit_stream_response(rf_conn *conn, rf_h2_stream *st) {
                                   st->stream_id, NGHTTP2_INTERNAL_ERROR);
         return false;
     }
+    rf_response_release_headers(&st->response, st->producer_mode);
     return true;
 }
 
@@ -423,6 +440,7 @@ bool rf_h2_try_submit_pull(rf_conn *conn, int32_t stream_id) {
     }
 
     /* Transfer exclusive producer ownership to pull job until it returns. */
+    job->cancel = rf_cancel_ref(st->cancel);
     st->response.producer = NULL;
     if (!rf_job_pool_submit_pull(server, job, &st->sched_stream)) {
         st->response.producer = job->producer;
@@ -488,6 +506,7 @@ void rf_h2_on_pull_done(rf_conn *conn, rf_job *job) {
         rf_sched_pull_complete_orphaned(&server->sched);
         rf_producer_free(job->producer);
         job->producer = NULL;
+        rf_h2_check_drain_complete(conn);
         return;
     }
 
@@ -501,6 +520,7 @@ void rf_h2_on_pull_done(rf_conn *conn, rf_job *job) {
     if (act.kind == RF_PULL_ACT_DROP_LATE) {
         rf_producer_free(job->producer);
         job->producer = NULL;
+        rf_h2_check_drain_complete(conn);
         return;
     }
 
@@ -598,8 +618,36 @@ static int h2_on_header_cb(nghttp2_session *session,
                            void *user_data) {
     (void)flags;
     rf_conn *conn = (rf_conn *)user_data;
-    if (frame->hd.type != NGHTTP2_HEADERS ||
-        frame->headers.cat != NGHTTP2_HCAT_REQUEST) {
+    if (frame->hd.type != NGHTTP2_HEADERS) {
+        return 0;
+    }
+
+    if (frame->headers.cat == NGHTTP2_HCAT_HEADERS) {
+        rf_h2_stream *st = (rf_h2_stream *)nghttp2_session_get_stream_user_data(
+            session, frame->hd.stream_id);
+        if (!st) {
+            return 0;
+        }
+        st->last_rx_ms = rf_server_now_ms(conn->server);
+        /*
+         * Trailing HEADERS block (RFC 9113 §8.1): enforce symmetric bounds with
+         * HTTP/1.1 chunked trailers and discard without altering initial headers.
+         */
+        if (!st->hdr_too_large) {
+            size_t field_bytes = namelen + valuelen;
+            if (st->trailer_count >= RF_MAX_TRAILERS ||
+                field_bytes > RF_MAX_TRAILER_BYTES ||
+                st->trailer_bytes > RF_MAX_TRAILER_BYTES - field_bytes) {
+                st->hdr_too_large = true;
+            } else {
+                st->trailer_count++;
+                st->trailer_bytes += field_bytes;
+            }
+        }
+        return 0;
+    }
+
+    if (frame->headers.cat != NGHTTP2_HCAT_REQUEST) {
         return 0;
     }
 
@@ -640,8 +688,9 @@ static int h2_on_header_cb(nghttp2_session *session,
         return 0;
     }
 
-    /* Always strip spoofable reserved upload handle headers on all requests. */
-    if (rf_upload_is_reserved_header((rf_slice){namelen ? name : rf_empty_bytes, namelen})) {
+    /* Always strip spoofable reserved upload & inbound handle headers on all requests. */
+    rf_slice hname_sl = {namelen ? name : rf_empty_bytes, namelen};
+    if (rf_upload_is_reserved_header(hname_sl) || rf_inbound_is_reserved_header(hname_sl)) {
         return 0;
     }
 
@@ -666,34 +715,78 @@ static int h2_on_header_cb(nghttp2_session *session,
     return 0;
 }
 
-static void rf_h2_submit_handler_job(rf_conn *conn, rf_h2_stream *st,
-                                     rf_upload_handle *upload_handle) {
+static bool rf_h2_submit_handler_job(rf_conn *conn, rf_h2_stream *st,
+                                     rf_upload_handle *upload_handle,
+                                     rf_inbound_stream *inbound_stream) {
     if (!st->has_host_header && st->authority_buf.len > 0) {
         (void)rf_header_list_push(&st->headers,
                                   (const uint8_t *)"host", 4,
                                   st->authority_buf.data, st->authority_buf.len);
         st->has_host_header = true;
     }
+    rf_buf_free(&st->authority_buf);
 
+    st->obs_method=rf_classify_method(st->method_buf.data,st->method_buf.len);
+    if (conn->server->observe_flags & RF_OBSERVE_INCLUDE_PATH)
+        st->obs_path=rf_obs_dup_sanitized_path(st->target_buf.data,st->target_buf.len);
     st->is_head = rf_slice_eq_ci(st->method_buf.data, st->method_buf.len, "head");
     rf_job *job = rf_job_create(conn->server, conn, st->stream_id,
                                 &st->method_buf, &st->target_buf, &st->body_buf,
                                 &st->headers);
     if (!job) {
         rf_stage_release_handle_async(conn->server, upload_handle);
+        if (inbound_stream) {
+            if (st->inbound == inbound_stream) {
+                rf_inbound_abort_unstarted(&st->inbound);
+            } else {
+                rf_inbound_handler_release(inbound_stream);
+            }
+            st->stage_failed = true;
+        }
         rf_h2_submit_simple_response(conn, st, 500, "Internal Server Error");
-        return;
+        return false;
+    }
+    rf_cancel_token *cancel = rf_cancel_create();
+    if (!cancel) {
+        rf_job_destroy(job);
+        rf_stage_release_handle_async(conn->server, upload_handle);
+        if (inbound_stream) {
+            if (st->inbound == inbound_stream) {
+                rf_inbound_abort_unstarted(&st->inbound);
+            } else {
+                rf_inbound_handler_release(inbound_stream);
+            }
+            st->stage_failed = true;
+        }
+        rf_h2_submit_simple_response(conn, st, 500, "Internal Server Error");
+        return false;
     }
     job->req_start_ms = st->stream_start_ms;
     job->upload_handle = upload_handle;
+    job->inbound_stream = inbound_stream;
+    job->cancel = rf_cancel_ref(cancel);
+    job->request.cancel = job->cancel;
     if (!rf_job_pool_submit(conn->server, job)) {
         job->upload_handle = NULL;
+        job->inbound_stream = NULL;
         rf_job_destroy(job);
+        rf_cancel_unref(&cancel);
         rf_stage_release_handle_async(conn->server, upload_handle);
+        if (inbound_stream) {
+            if (st->inbound == inbound_stream) {
+                rf_inbound_abort_unstarted(&st->inbound);
+            } else {
+                rf_inbound_handler_release(inbound_stream);
+            }
+            st->stage_failed = true;
+        }
         rf_h2_submit_simple_response(conn, st, 503, "Service Unavailable");
-        return;
+        return false;
     }
+    rf_cancel_unref(&st->cancel);
+    st->cancel = cancel;
     st->waiting_job = true;
+    return true;
 }
 
 static int h2_on_data_chunk_recv_cb(nghttp2_session *session,
@@ -719,6 +812,25 @@ static int h2_on_data_chunk_recv_cb(nghttp2_session *session,
         return 0;
     }
     st->last_rx_ms = rf_server_now_ms(conn->server);
+
+    if (st->inbound) {
+        if (len > 0) {
+            rf_inbound_status ist = rf_inbound_push(st->inbound, data, len, NULL);
+            if (ist == RF_INBOUND_OK) {
+                /* Withhold H2 receive credit until worker reads bytes from ring. */
+                st->inbound_unconsumed_bytes += len;
+            } else {
+                if (ist == RF_INBOUND_ERR_TOO_LARGE) {
+                    rf_sched_record_drop(&conn->server->sched, RF_DROP_BODY_TOO_LARGE);
+                }
+                size_t to_consume = len + st->inbound_unconsumed_bytes;
+                st->inbound_unconsumed_bytes = 0;
+                (void)nghttp2_session_consume(session, stream_id, to_consume);
+                rf_inbound_transport_detach(&st->inbound);
+            }
+        }
+        return 0;
+    }
 
     if (st->stage) {
         rf_upload_stage *stage = st->stage;
@@ -826,8 +938,48 @@ static int h2_on_frame_recv_cb(nghttp2_session *session,
                 st->target_buf.len ? st->target_buf.data : rf_empty_bytes,
                 st->target_buf.len
             };
-            if (conn->server->upload_store &&
-                rf_upload_should_stage(conn->server->upload_store, method_sl, target_sl)) {
+            if (conn->server->inbound_mgr &&
+                rf_inbound_should_stream(conn->server->inbound_mgr, method_sl, target_sl)) {
+                int64_t decl = st->has_content_length ? st->declared_content_length : -1;
+                rf_inbound_stream *inb = NULL;
+                char err[192];
+                err[0] = '\0';
+                rf_inbound_status ist = rf_inbound_stream_begin(
+                    conn->server->inbound_mgr, decl, conn->server->max_inbound_streams,
+                    conn->server->body_timeout_ms, rf_server_wake_inbound, conn->server,
+                    &inb, err, sizeof(err));
+                if (ist != RF_INBOUND_OK) {
+                    unsigned http_code = rf_inbound_http_status(ist);
+                    if (http_code == 413u) {
+                        rf_sched_record_drop(&conn->server->sched, RF_DROP_BODY_TOO_LARGE);
+                    } else if (http_code == 503u) {
+                        rf_sched_record_drop(&conn->server->sched, RF_DROP_MAX_STREAMS);
+                    }
+                    st->stage_failed = true;
+                    rf_h2_submit_simple_response(conn, st, http_code, rf_inbound_status_code(ist));
+                } else {
+                    const char *tok = rf_inbound_stream_token(inb);
+                    if (!tok || !rf_header_list_push_reserved(
+                                    &st->headers,
+                                    (const uint8_t *)RF_INBOUND_HANDLE_HEADER,
+                                    strlen(RF_INBOUND_HANDLE_HEADER),
+                                    (const uint8_t *)tok, strlen(tok))) {
+                        rf_inbound_abort_unstarted(&inb);
+                        st->stage_failed = true;
+                        rf_h2_submit_simple_response(conn, st, 500, "Internal Server Error");
+                    } else {
+                        rf_buf_free(&st->body_buf);
+                        st->inbound = inb;
+                        if (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) {
+                            st->request_complete = true;
+                            rf_inbound_finish_eof(inb);
+                            rf_inbound_transport_detach(&st->inbound);
+                        }
+                        (void)rf_h2_submit_handler_job(conn, st, NULL, inb);
+                    }
+                }
+            } else if (conn->server->upload_store &&
+                       rf_upload_should_stage(conn->server->upload_store, method_sl, target_sl)) {
                 rf_slice ct_sl = {rf_empty_bytes, 0};
                 for (size_t i = 0; i < st->headers.len; i++) {
                     rf_header_owned *ho = &st->headers.items[i];
@@ -870,6 +1022,22 @@ static int h2_on_frame_recv_cb(nghttp2_session *session,
     if ((frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA) &&
         (frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
         st->request_complete = true;
+        if (st->inbound) {
+            if (st->hdr_too_large) {
+                rf_sched_record_drop(&conn->server->sched, RF_DROP_HEADER_TOO_LARGE);
+                if (st->inbound_unconsumed_bytes > 0) {
+                    (void)nghttp2_session_consume(session, st->stream_id,
+                                                  st->inbound_unconsumed_bytes);
+                    st->inbound_unconsumed_bytes = 0;
+                }
+                rf_inbound_cancel(st->inbound, RF_INBOUND_ERR_CANCELED,
+                                  "request trailers too large");
+                rf_inbound_transport_detach(&st->inbound);
+            } else {
+                rf_inbound_finish_eof(st->inbound);
+                rf_inbound_transport_detach(&st->inbound);
+            }
+        }
         if (st->responded || st->waiting_job || st->waiting_stage) {
             return 0;
         }
@@ -879,6 +1047,14 @@ static int h2_on_frame_recv_cb(nghttp2_session *session,
             return 0;
         }
         if (st->hdr_too_large) {
+            if (st->stage) {
+                if (st->stage_unconsumed_bytes > 0) {
+                    (void)nghttp2_session_consume(session, st->stream_id, st->stage_unconsumed_bytes);
+                    st->stage_unconsumed_bytes = 0;
+                }
+                st->stage_failed = true;
+                rf_stage_abort_and_detach(&st->stage);
+            }
             rf_sched_record_drop(&conn->server->sched, RF_DROP_HEADER_TOO_LARGE);
             rf_h2_submit_simple_response(conn, st, 431, "Request Header Fields Too Large");
             return 0;
@@ -908,7 +1084,7 @@ static int h2_on_frame_recv_cb(nghttp2_session *session,
             }
             return 0;
         }
-        rf_h2_submit_handler_job(conn, st, NULL);
+        (void)rf_h2_submit_handler_job(conn, st, NULL, NULL);
     }
     return 0;
 }
@@ -946,6 +1122,7 @@ void rf_h2_on_stage_done(rf_conn *conn, rf_upload_stage *stage, rf_job *job, siz
         } else {
             rf_stage_free(stage);
         }
+        rf_h2_check_drain_complete(conn);
         return;
     }
 
@@ -1001,7 +1178,7 @@ void rf_h2_on_stage_done(rf_conn *conn, rf_upload_stage *stage, rf_job *job, siz
         }
         /* Leave request body empty; handler inspects/publishes via handle header. */
         rf_buf_free(&st->body_buf);
-        rf_h2_submit_handler_job(conn, st, handle);
+        (void)rf_h2_submit_handler_job(conn, st, handle, NULL);
         rf_h2_pump_send(conn);
         return;
     }
@@ -1038,7 +1215,8 @@ static int h2_on_frame_send_cb(nghttp2_session *session,
         (frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
         rf_h2_stream *st = (rf_h2_stream *)nghttp2_session_get_stream_user_data(
             session, frame->hd.stream_id);
-        if (st && (st->too_large || st->hdr_too_large || st->stage_failed || st->timed_out)) {
+        if (st && (st->too_large || st->hdr_too_large || st->stage_failed || st->timed_out ||
+                   st->inbound_early_response)) {
             nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE,
                                       frame->hd.stream_id, NGHTTP2_NO_ERROR);
         }
@@ -1051,11 +1229,24 @@ static bool rf_h2_has_inflight_work(const rf_conn *conn) {
         return true;
     }
     for (const rf_h2_stream *st = conn->h2.streams_head; st != NULL; st = st->next) {
-        if (st->waiting_job || st->waiting_stage || st->stage != NULL || st->has_response) {
+        if (st->waiting_job || st->waiting_stage || st->stage != NULL ||
+            st->inbound != NULL || st->has_response) {
             return true;
         }
     }
     return false;
+}
+
+void rf_h2_check_drain_complete(rf_conn *conn) {
+    if (!conn || conn->closing || conn->proto != RF_PROTO_H2) {
+        return;
+    }
+    if (conn->h2.goaway_sent && !rf_h2_has_inflight_work(conn)) {
+        rf_h2_pump_send(conn);
+        if (!conn->closing) {
+            rf_conn_initiate_close_after_write(conn);
+        }
+    }
 }
 
 static int h2_on_stream_close_cb(nghttp2_session *session,
@@ -1083,6 +1274,7 @@ static int h2_on_stream_close_cb(nghttp2_session *session,
         }
         if (complete) {
             (void)rf_sched_stream_close(&conn->server->sched, &st->sched_stream, 0u);
+            rf_cancel_unref(&st->cancel);
         }
         nghttp2_session_set_stream_user_data(session, stream_id, NULL);
         rf_h2_stream_destroy(conn, st);
@@ -1215,11 +1407,11 @@ void rf_h2_on_data(rf_conn *conn, const uint8_t *data, size_t len) {
     rf_h2_pump_send(conn);
 }
 
-void rf_h2_on_job_done(rf_conn *conn, int32_t stream_id, rf_response *res) {
+void rf_h2_on_job_done(rf_conn *conn, int32_t stream_id, rf_response *res, uint64_t req_start_ms, uint8_t obs_method, uint8_t obs_protocol, rf_slice obs_path) {
     unsigned status = (res->status >= 100u && res->status <= 999u) ? res->status : 500u;
     if (conn->closing || !conn->h2.session) {
         rf_sched_finish_handler_job(&conn->server->sched, 1u);
-        rf_server_observe(conn->server, status, 0, RF_TERMINAL_DISCONNECT);
+        rf_report(conn,status,0,RF_TERMINAL_DISCONNECT,req_start_ms,obs_method,obs_protocol,rf_classify_response_route(res),obs_path);
         rf_response_free(res);
         return;
     }
@@ -1228,18 +1420,40 @@ void rf_h2_on_job_done(rf_conn *conn, int32_t stream_id, rf_response *res) {
         conn->h2.session, stream_id);
     if (!st) {
         rf_sched_finish_handler_job(&conn->server->sched, 1u);
-        rf_server_observe(conn->server, status, 0, RF_TERMINAL_DISCONNECT);
+        rf_report(conn,status,0,RF_TERMINAL_DISCONNECT,req_start_ms,obs_method,obs_protocol,rf_classify_response_route(res),obs_path);
         rf_response_free(res);
+        rf_h2_check_drain_complete(conn);
         return;
     }
 
     rf_sched_finish_handler_job(&conn->server->sched, 0u);
+    st->obs_route_class=rf_classify_response_route(res);
     st->waiting_job = false;
+
+    if (st->inbound != NULL || st->inbound_unconsumed_bytes > 0 || !st->request_complete) {
+        if (st->inbound != NULL) {
+            rf_inbound_cancel(st->inbound, RF_INBOUND_ERR_CLOSED,
+                              "handler returned response early");
+            rf_inbound_transport_detach(&st->inbound);
+        }
+        if (st->inbound_unconsumed_bytes > 0) {
+            (void)nghttp2_session_consume(conn->h2.session, st->stream_id,
+                                          st->inbound_unconsumed_bytes);
+            st->inbound_unconsumed_bytes = 0;
+        }
+        if (!st->request_complete) {
+            st->inbound_early_response = true;
+        }
+    }
 
     bool no_body_status = (status < 200u || status == 204u || status == 304u);
     bool want_stream = (res->producer != NULL && !no_body_status && !st->is_head);
+    if (!want_stream) {
+        rf_cancel_unref(&st->cancel);
+    }
     if (want_stream &&
         !rf_sched_stream_admit(&conn->server->sched, &st->sched_stream, conn, st->stream_id)) {
+        rf_cancel_unref(&st->cancel);
         rf_response_free(res);
         rf_h2_submit_simple_response(conn, st, 503, "Service Unavailable");
         rf_h2_pump_send(conn);
@@ -1294,7 +1508,23 @@ void rf_h2_on_sweep(rf_conn *conn, uint64_t now_ms) {
                                                 st->stream_id, NGHTTP2_CANCEL);
                 need_pump = true;
             }
-        } else if (!st->request_complete && !st->responded && !st->waiting_stage) {
+        } else if (!st->request_complete && !st->responded && st->inbound != NULL) {
+            if (!rf_inbound_is_high_water(st->inbound) &&
+                (now_ms - st->last_rx_ms) >= server->body_timeout_ms) {
+                st->timed_out = true;
+                rf_sched_record_drop(&server->sched, RF_DROP_BODY_TIMEOUT);
+                if (st->inbound_unconsumed_bytes > 0) {
+                    (void)nghttp2_session_consume(conn->h2.session, st->stream_id,
+                                                  st->inbound_unconsumed_bytes);
+                    st->inbound_unconsumed_bytes = 0;
+                    need_pump = true;
+                }
+                rf_inbound_cancel(st->inbound, RF_INBOUND_ERR_TIMEOUT,
+                                  "request body read timeout");
+                rf_inbound_transport_detach(&st->inbound);
+            }
+        } else if (!st->request_complete && !st->responded && !st->waiting_stage &&
+                   !st->waiting_job && !st->timed_out) {
             bool staging_busy = (st->stage != NULL && (st->stage->job_in_flight || st->stage->queued));
             if (!staging_busy && (now_ms - st->last_rx_ms) >= server->body_timeout_ms) {
                 st->timed_out = true;

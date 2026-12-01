@@ -15,6 +15,7 @@ char *rf_inspect_database(void) {
     result = "{\"state\":\"unavailable\",\"tables\":[]}";
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
       sqlite3_busy_timeout(db, 100);
+      sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 1024 * 1024);
       const char *sql =
           "SELECT "
           "json_object('state','open','tables',json_group_array(json_object("

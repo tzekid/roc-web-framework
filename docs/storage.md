@@ -6,12 +6,13 @@ This document specifies the portable SQLite storage engine, resource limits, sin
 
 | File | Role |
 | --- | --- |
-| `native/storage.h` | C ABI boundary (`rf_storage`, `rf_storage_free`, `rf_storage_shutdown`) and env configuration reference. |
-| `native/storage.c` | Portable C11 SQLite storage engine backed by `libuv` (macOS, Linux, native Windows x64): JSON parser/builder, FIPS 180-4 SHA-256, WAL single writer + bounded reader pool, bounded read/write wait queues with deadlines, statement duration/row/byte caps, SQLite authorizer, idempotency, event log, migrations, online backup/restore. |
-| `platform/Db.roc` | Exposed Roc 0.1.0 `Db` module wired to private `Host.perform! : Str, Str => Str`. |
+| `native/storage.h` | C ABI boundary (`rf_storage`, `rf_storage_free`, `rf_storage_scope_enter`, `rf_storage_scope_leave`, `rf_storage_abort_generation`, `rf_storage_scope_has_lease`, `rf_storage_shutdown`) and env configuration reference. |
+| `native/storage.c` | Portable C11 SQLite storage engine backed by `libuv` (macOS, Linux, native Windows x64): JSON parser/builder, FIPS 180-4 SHA-256, WAL single writer + bounded reader pool, bounded read/write wait queues with deadlines, request-scoped interactive read/write transaction leases, statement duration/row/byte caps, SQLite authorizer, idempotency, event log, migrations, online backup/restore. |
+| `platform/Db.roc` | Exposed Roc 0.1.0 `Db` module wired to private `Host.perform! : Str, Str => Str`, including `Db.with_transaction!` interactive transaction lease callbacks. |
 | `tools/db.py` | Zero-dependency Python stdlib CLI for SQL checking, typed Roc 0.1.0 codegen (with nested JSON & tag-union types), schema ledger verification, strict append-only rehearsal, deterministic append-only transforms, migrations, and verified backups/restores. |
 | `tests/storage_c_test.c` | Portable `libuv` C test suite covering authorizer enforcement, collision-resistant digests, resource limits, bounded wait queues, multi-threaded stress, and seeded SQLite disk fault VFS injection (ASan/UBSan/TSan clean). |
 | `tests/storage_e2e.py` | Cross-layer E2E suite covering benign writing/replay/restart, v1→v4 upgrades, rehearsal, deterministic transforms, corrupted-backup rejection, bad-SQL/drift checks, Roc 0.1.0 nested JSON/tag-union live wire tests, and Windows x64 / Linux musl cross-compilation gates. |
+| `tests/leases.py` | Native C (ASan/UBSan + TSan + 4-target cross-compile) and compiled Roc HTTP E2E suite (`tests/fixtures/lease/main.roc`) verifying interactive read/write leases, read-branched commits, rollbacks, concurrency conflicts, lease timeout reaping, ownership isolation, and exit/disconnect cleanup. |
 | `tests/storage_example/` | Complete working example: 4 append-only migrations, `seed_v1.sql`, `transform_backfill_history.sql`, `queries.sql`, `schema.ledger.json`, and generated `TaskQueries.roc`. |
 
 ---
@@ -21,9 +22,13 @@ This document specifies the portable SQLite storage engine, resource limits, sin
 The host routes any operation beginning with `"db."` directly to `rf_storage`:
 
 ```c
-char *rf_storage(const char *operation, const char *json);
-void  rf_storage_free(char *ptr);
-void  rf_storage_shutdown(void);
+char    *rf_storage(const char *operation, const char *json);
+void     rf_storage_free(char *ptr);
+uint64_t rf_storage_scope_enter(uint64_t generation_id);
+void     rf_storage_scope_leave(uint64_t scope_id);
+void     rf_storage_abort_generation(uint64_t generation_id);
+int      rf_storage_scope_has_lease(void);
+void     rf_storage_shutdown(void);
 ```
 
 - **Return value**: Always a `malloc`-owned UTF-8 JSON string (release with `free()` or `rf_storage_free()`), strictly one of `{"ok": <json-value>}` or `{"error": "<message>"}`.
@@ -44,11 +49,14 @@ void  rf_storage_shutdown(void);
 | Env Var | Default | Bounds | Meaning |
 | --- | --- | --- | --- |
 | `ROC_WEB_DB` | `roc_web.db` | path / URI | SQLite file path or URI (supports `:memory:` and `file:...?vfs=...`). |
+| `ROC_WEB_DB_SYNCHRONOUS` | `FULL` | `FULL` \| `NORMAL` | WAL durability mode (read back via `PRAGMA synchronous` before accepting work). |
 | `ROC_WEB_DB_MAX_READERS` | `4` | `1..16` | Maximum open read-only connections in the reader pool. |
 | `ROC_WEB_DB_MAX_READ_WAITERS` | `32` | `0..1024` | Bounded reader wait queue capacity (`read_queue_full:`). |
 | `ROC_WEB_DB_READ_WAIT_MS` | `5000` | `1..300000` | Monotonic deadline for waiting on a reader slot (`read_queue_timeout:`). |
 | `ROC_WEB_DB_MAX_WRITE_WAITERS` | `32` | `0..1024` | Bounded writer wait queue capacity (`write_queue_full:`). |
 | `ROC_WEB_DB_WRITE_WAIT_MS` | `5000` | `1..300000` | Monotonic deadline for waiting on the single writer (`write_queue_timeout:`). |
+| `ROC_WEB_DB_MAX_LEASE_MS` | `5000` | `1..300000` | Hard upper bound on interactive read/write transaction lease duration (`lease_timeout:`). |
+| `ROC_WEB_DB_STMT_CACHE_SIZE` | `64` | `0..256` | Per-connection bounded LRU prepared statement cache (`0` disables caching). |
 | `ROC_WEB_DB_MAX_STMT_MS` | `5000` | `1..300000` | Per-statement / per-command execution duration cap via `sqlite3_progress_handler` (`statement_timeout:`). |
 | `ROC_WEB_DB_MAX_ROWS` | `10000` | `1..1000000` | Maximum rows returned per query or command (`result_rows_limit:`). |
 | `ROC_WEB_DB_MAX_RESULT_BYTES` | `4194304` | `1024..67108864` | Maximum serialized JSON result bytes (`result_bytes_limit:`). |
@@ -64,6 +72,15 @@ Every application-supplied SQL statement is prepared with `sqlite3_set_authorize
 - **`db.migrate` (`RF_AUTH_MIGRATION`)**: Allows application DDL and DML while still denying `TRANSACTION`, `SAVEPOINT`, `ATTACH`/`DETACH`, `PRAGMA`, and modifications to `_rf_*` internal tables.
 
 Denied statements return `"authorizer_denied: ..."` (mapped to `Db.DbError.AuthorizerDenied` in Roc) and roll back any open atomic transaction cleanly.
+
+### Per-Connection Bounded Prepared Statement Cache
+
+Each SQLite connection (`g_writer` and each pooled reader connection) maintains its own bounded LRU cache of prepared statements (`ROC_WEB_DB_STMT_CACHE_SIZE`, default `64`, `0..256`, skipping statements larger than 16 KiB and `RF_AUTH_MIGRATION`):
+
+- **Policy isolation**: Cache keys include `(auth_mode, sql_hash, sql_len, sql)`, so `RF_AUTH_READONLY` and `RF_AUTH_DML_COMMAND` entries never share prepared statements even on the same connection.
+- **Clean binding & authorizer reset**: `prepare_single_stmt` clears `sqlite3_set_authorizer(db, NULL, NULL)` immediately after preparation; every statement release runs `sqlite3_reset` and `sqlite3_clear_bindings` (and discards entries on timeout, interrupt, or `SQLITE_SCHEMA`/`SQLITE_IOERR`/`SQLITE_CORRUPT`).
+- **Invalidation & teardown**: Caches automatically invalidate on `db.migrate`, `db.restore`, and any external out-of-band DDL (detected inside each transaction via SQLite's `PRAGMA schema_version` cookie before reusing a cached statement). All cached statements are finalized before `sqlite3_close()` on reader drain, restore, and `rf_storage_shutdown()`.
+- **Observability**: `db.info` (`Db.InfoResult`) reports `stmt_cache_capacity`, `stmt_cache_entries`, `stmt_cache_hits`, `stmt_cache_misses`, `stmt_cache_evictions`, and `stmt_cache_invalidations`.
 
 ---
 
@@ -88,6 +105,7 @@ All SQL execution uses prepared statements and real `sqlite3_bind_*` calls. `par
 - `db.query` / `db.query_one` — Read-only queries on the bounded reader pool returning snapshot-consistent `cursor: {epoch, revision}`.
 - `db.exec` — Single atomic write statement with optional `RETURNING` rows and optional same-transaction `event`.
 - `db.command` — Atomic multi-statement command with scoped `(scope, key)` idempotency, collision-resistant SHA-256 request digest, optional optimistic `expected_revision`, `RETURNING` rows, and same-transaction `events` + monotonic `revision`.
+- `db.tx_begin` / `db.tx_query` / `db.tx_query_one` / `db.tx_exec` / `db.tx_commit` / `db.tx_rollback` — Request-scoped interactive read and write transaction leases (see section 3a below).
 - `db.events` — Cursor catch-up (`status: "ok" | "gap" | "reset"`), `stream`/`event_type` filtering, and pagination (`limit`, `has_more`, `next_cursor`).
 - `db.prune_events` — Event retention compaction (`before_revision` or `keep_last`) advancing `min_retained_revision`.
 - `db.migrate` / `db.migrations` — Ordered atomic migrations with SHA-256 ledger verification and pre-commit `PRAGMA foreign_key_check`.
@@ -101,6 +119,75 @@ When `idempotency.digest` is omitted, `native/storage.c` computes a domain-separ
 - Object keys are canonically sorted and deduplicated (last-wins), so key-reordered replays match identically.
 - Types carry distinct tags (`'N'` null, `'B'` bool, `'I'` 64-bit LE int, `'D'` IEEE-754 LE double with `-0.0` normalized to `+0.0`, `'S'` length-prefixed string, `'A'` length-prefixed array, `'O'` length-prefixed object), preventing type-confusion (`40` vs `40.0` vs `"40"`) and string-boundary concatenation collisions (`["ab","c"]` vs `["a","bc"]`).
 - Digest comparisons use constant-time equality (`ct_str_eq`).
+
+### 3a. Request-Scoped Interactive Read & Write Transaction Leases (`Db.with_transaction!`)
+
+While `Db.command!` batches a fixed list of SQL statements atomically, interactive workflows frequently need to read state, branch in Roc application code, and then conditionally write, emit events, commit, or roll back inside one SQLite transaction.
+
+#### Native Operations (`db.tx_*`)
+
+- **`db.tx_begin`**: `{"mode": "write" | "read", "timeout_ms": <opt>, "wait_ms": <opt>, "expected_revision": <opt write-only>}`
+  - Returns `{"ok": {"lease": "<64-hex>", "mode": "write"|"read", "epoch": "...", "revision": N, "expires_in_ms": M}}`.
+  - Write leases acquire the single writer via the bounded write wait queue (`ROC_WEB_DB_MAX_WRITE_WAITERS`, `ROC_WEB_DB_WRITE_WAIT_MS`) and start `BEGIN IMMEDIATE;`.
+  - Read leases acquire a pooled read-only connection via the bounded read wait queue (`ROC_WEB_DB_MAX_READERS`, `ROC_WEB_DB_MAX_READ_WAITERS`, `ROC_WEB_DB_READ_WAIT_MS`), start `BEGIN DEFERRED;`, and immediately pin the WAL read snapshot by reading internal metadata before returning.
+- **`db.tx_query` / `db.tx_query_one`**: Execute read-only queries (`RF_AUTH_READONLY`) inside an active read or write lease (seeing uncommitted writes on a write lease, or the pinned snapshot on a read lease) with per-statement deadlines clamped to the remaining lease deadline.
+- **`db.tx_exec`**: Execute a single DML statement (`RF_AUTH_DML_COMMAND`, optional `RETURNING`, optional same-transaction `event`) on an active **write** lease. Rejected on read leases with `lease_readonly:` (`Db.DbError.AuthorizerDenied`).
+- **`db.tx_commit`**: Commit the active lease (write leases accept optional commit-time `events` and `expected_revision`; triggers `rf_notify_commit()` in the host to wake waiting SSE streams) and release the connection.
+- **`db.tx_rollback`**: Roll back the active lease and release the connection.
+
+#### Guarantees & Safety Invariants
+
+- **Bounded lease duration & expiry reaping**: Every lease duration is clamped to `ROC_WEB_DB_MAX_LEASE_MS` (default `5000` ms). Statement progress guards are clamped to the remaining lease budget. Waiting writers/readers and `db.restore`/`db.info` actively reap idle expired leases by issuing `ROLLBACK;` outside the mutex and releasing the slot; late calls using a reaped lease token receive `lease_timeout:` (`Db.DbError.Timeout`).
+- **Rollback on error, timeout, exit, and disconnect**:
+  - `Db.with_transaction!` / `Db.with_transaction_events!` / `Db.with_write_transaction!` / `Db.with_read_transaction!` automatically call `Db.tx_rollback!` whenever the callback returns `Err(...)`.
+  - The host binds a request scope via `rf_storage_scope_enter(generation_id)` and releases it via `rf_storage_scope_leave(scope_id)` upon handler return, SSE stream step exit/disconnect, `init!`, or `shutdown!`. Any unclosed lease is immediately rolled back and released.
+  - `rf_storage_shutdown()` aborts any abandoned interactive leases cleanly without hanging.
+- **Isolated ownership across requests and generations**: Each lease token is 32 CSPRNG bytes (64 hex chars, compared in constant time) bound to `(owner_scope, owner_generation)`. Any other request or reload generation attempting to query, exec, commit, or roll back with that token is rejected with `lease_ownership:`.
+- **No lock inversion**: Strict lock order (`g_init_mu -> g_writer_mu -> g_readers_mu`) is preserved and neither lock is held across SQLite I/O. Nested leases (`read -> write`, `write -> read`, `read -> read`, `write -> write`) and non-transactional `db.*` calls (other than `db.info`/`db.ping`) while holding a lease are rejected immediately with `lease_conflict:` (`Db.DbError.Conflict`). `db.tx_*` bypasses `native/data_lane.c`'s single worker thread so queued `db.command` calls can never block an active write lease's `db.tx_exec` or `db.tx_commit`.
+
+#### Roc Usage (`platform/Db.roc`)
+
+```roc
+result = Db.with_transaction_events!(
+    Db.tx_write,
+    |tx| {
+        row = Db.lift_db(
+            Db.tx_query_one_with!(
+                tx,
+                Db.stmt("SELECT id, balance FROM accounts WHERE id = :id;", [("id", Db.Param.Text(from_id))]),
+                decode_account_one,
+            ),
+        )?
+        acct = match row.row {
+            Found(a) => a
+            NotFound => return Err(AppErr("not_found"))
+        }
+        if acct.balance < amount {
+            return Err(AppErr("insufficient_funds"))
+        }
+        _ = Db.lift_db(
+            Db.tx_exec!(
+                tx,
+                Db.stmt(
+                    "UPDATE accounts SET balance = balance - :amt WHERE id = :id;",
+                    [("amt", Db.Param.Int(amount)), ("id", Db.Param.Text(from_id))],
+                ),
+            ),
+        )?
+        Ok({
+            value: acct.balance - amount,
+            events: [
+                Db.event({
+                    stream: "ledger",
+                    type: "debit",
+                    entity_id: Db.NullStr.Value(from_id),
+                    payload_json: Encoding.Json.to_str({ amount }),
+                }),
+            ],
+        })
+    },
+)
+```
 
 ---
 
@@ -203,6 +290,11 @@ python3 tools/db.py restore --db app.sqlite --from app.backup.sqlite --expected-
 # round-trips, append-only rehearsal/transforms, and Windows x64 + Linux musl cross-compile)
 python3 tests/storage_e2e.py
 
+# Interactive read/write transaction lease suite (ASan+UBSan, TSan, 4-target cross-compile,
+# and compiled Roc HTTP E2E for read-branched commit, rollback, concurrency, timeout reaping,
+# ownership isolation, and exit/disconnect cleanup)
+python3 tests/leases.py
+
 # Native C suite with ASan + UBSan (includes seeded SQLite disk fault VFS tests)
 cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow -g -O1 \
    -fsanitize=address,undefined native/storage.c tests/storage_c_test.c \
@@ -222,3 +314,13 @@ zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror -Wpedantic -Wsh
 # Check platform/Db.roc directly against platform/Host.roc
 roc check platform/Db.roc
 ```
+
+
+### Writer scheduling and durability
+
+Use `Db.command!` for interactive work and `Db.ingest!` for background batches. Both accept the same typed transaction and idempotency contract. A waiting ingest batch receives a turn after at most four interactive dequeues. The writer admits up to 64 queued commands, including up to 16 ingest commands. A queued command can time out before it starts. An executing transaction returns its actual commit or rollback result.
+
+Disk databases default to WAL with `FULL` synchronization. Set `ROC_WEB_DB_SYNCHRONOUS=NORMAL` to opt into SQLite's lower durability setting. Following a power failure, acknowledged transactions can be lost under NORMAL. The writer reads back the selected pragma before accepting work. Pre-ledger snapshots live in the database's `.before-ledger` directory. The four newest completed framework snapshots are retained.
+
+
+On native disk databases a separate SQLite connection runs passive WAL checkpoints at the 1,000-page threshold. Each `FULL` writer commit retains its own WAL sync. The checkpointer never waits for a reader to release a snapshot. Later writes give it another opportunity to advance. Custom SQLite VFS implementations retain SQLite's inline checkpoint behavior.

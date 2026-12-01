@@ -50,7 +50,12 @@ def run_cmd(cmd: list[str], *, cwd: Path = ROOT, check: bool = True) -> subproce
 def http_read_response(sock: socket.socket) -> tuple[int, dict[str, str], bytes]:
     chunks = []
     while True:
-        data = sock.recv(65536)
+        try:
+            data = sock.recv(65536)
+        except ConnectionResetError:
+            if chunks:
+                break
+            raise
         if not data:
             break
         chunks.append(data)
@@ -371,10 +376,19 @@ def test_tcp_e2e_harness(tmp: Path) -> None:
                     f"Connection: close\r\n\r\n"
                 ).encode("ascii")
             )
-            try:
-                s2.sendall(chunk_2_0m)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            import select as _select
+            off = 0
+            while off < len(chunk_2_0m):
+                r_ready, _, _ = _select.select([s2], [], [], 0)
+                if r_ready:
+                    break
+                try:
+                    sent = s2.send(chunk_2_0m[off : off + 65536])
+                    if sent <= 0:
+                        break
+                    off += sent
+                except (BrokenPipeError, ConnectionResetError):
+                    break
             status2, _, body2 = http_read_response(s2)
             assert status2 == 507, f"Expected HTTP 507 on aggregate quota, got {status2}: {body2!r}"
 

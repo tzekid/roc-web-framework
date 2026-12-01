@@ -879,6 +879,94 @@ comptime {
     }
 }
 
+/// Element type for __AnonStruct_65d81d67f7833788
+pub const __AnonStruct_65d81d67f7833788 = if (@sizeOf(usize) == 4) extern struct {
+    @"delay_ms": u64,
+    @"job": RocErasedCallable,
+    /// Recursively decrement Roc-owned fields.
+    pub fn decref(self: @This(), roc_host: *RocHost) void {
+        const value = self;
+        decrefErasedCallable(value.@"job", roc_host);
+    }
+
+    /// Increment Roc-owned fields.
+    pub fn incref(self: @This(), amount: isize) void {
+        const value = self;
+        increfErasedCallable(value.@"job", amount);
+    }
+} else extern struct {
+    @"delay_ms": u64,
+    @"job": RocErasedCallable,
+    /// Recursively decrement Roc-owned fields.
+    pub fn decref(self: @This(), roc_host: *RocHost) void {
+        const value = self;
+        decrefErasedCallable(value.@"job", roc_host);
+    }
+
+    /// Increment Roc-owned fields.
+    pub fn incref(self: @This(), amount: isize) void {
+        const value = self;
+        increfErasedCallable(value.@"job", amount);
+    }
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(__AnonStruct_65d81d67f7833788) != 16) @compileError("__AnonStruct_65d81d67f7833788 size mismatch");
+        if (@alignOf(__AnonStruct_65d81d67f7833788) != 8) @compileError("__AnonStruct_65d81d67f7833788 alignment mismatch");
+    }
+    if (@sizeOf(usize) == 4) {
+        if (@sizeOf(__AnonStruct_65d81d67f7833788) != 16) @compileError("__AnonStruct_65d81d67f7833788 size mismatch");
+        if (@alignOf(__AnonStruct_65d81d67f7833788) != 8) @compileError("__AnonStruct_65d81d67f7833788 alignment mismatch");
+    }
+}
+
+/// Element type for __AnonStruct_4cb64332d3fafe9c
+pub const __AnonStruct_4cb64332d3fafe9c = if (@sizeOf(usize) == 4) extern struct {
+    @"job": RocErasedCallable,
+    @"message": RocStr,
+    /// Recursively decrement Roc-owned fields.
+    pub fn decref(self: @This(), roc_host: *RocHost) void {
+        const value = self;
+        decrefErasedCallable(value.@"job", roc_host);
+        value.@"message".decref(roc_host);
+    }
+
+    /// Increment Roc-owned fields.
+    pub fn incref(self: @This(), amount: isize) void {
+        const value = self;
+        increfErasedCallable(value.@"job", amount);
+        value.@"message".incref(amount);
+    }
+} else extern struct {
+    @"job": RocErasedCallable,
+    @"message": RocStr,
+    /// Recursively decrement Roc-owned fields.
+    pub fn decref(self: @This(), roc_host: *RocHost) void {
+        const value = self;
+        decrefErasedCallable(value.@"job", roc_host);
+        value.@"message".decref(roc_host);
+    }
+
+    /// Increment Roc-owned fields.
+    pub fn incref(self: @This(), amount: isize) void {
+        const value = self;
+        increfErasedCallable(value.@"job", amount);
+        value.@"message".incref(amount);
+    }
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(__AnonStruct_4cb64332d3fafe9c) != 32) @compileError("__AnonStruct_4cb64332d3fafe9c size mismatch");
+        if (@alignOf(__AnonStruct_4cb64332d3fafe9c) != 8) @compileError("__AnonStruct_4cb64332d3fafe9c alignment mismatch");
+    }
+    if (@sizeOf(usize) == 4) {
+        if (@sizeOf(__AnonStruct_4cb64332d3fafe9c) != 16) @compileError("__AnonStruct_4cb64332d3fafe9c size mismatch");
+        if (@alignOf(__AnonStruct_4cb64332d3fafe9c) != 4) @compileError("__AnonStruct_4cb64332d3fafe9c alignment mismatch");
+    }
+}
+
 /// Element type for __AnonStruct_a14cd3b7d5755441
 pub const __AnonStruct_a14cd3b7d5755441 = if (@sizeOf(usize) == 4) extern struct {
     @"body": RocListWith(u8, false),
@@ -1174,6 +1262,74 @@ comptime {
     }
 }
 
+/// Tag discriminant for Host.JobStep.
+pub const HostJobStepTag = enum(u8) {
+    @"ContinueJob" = 0,
+    @"ErrorJob" = 1,
+    @"StopJob" = 2,
+};
+
+/// Payload union for Host.JobStep.
+pub const HostJobStepPayload = extern union {
+        @"continue_job": __AnonStruct_65d81d67f7833788,
+        @"error_job": __AnonStruct_4cb64332d3fafe9c,
+        @"stop_job": [0]u8,
+};
+
+/// Tag union: Host.JobStep
+pub const HostJobStep = if (@sizeOf(usize) == 4) extern struct {
+    payload: [16]u8 align(8),
+    tag: HostJobStepTag,
+    pub fn payload_continue_job(self: *const @This()) __AnonStruct_65d81d67f7833788 {
+        const ptr: *const __AnonStruct_65d81d67f7833788 = @ptrCast(@alignCast(&self.payload));
+        return ptr.*;
+    }
+    pub fn payload_error_job(self: *const @This()) __AnonStruct_4cb64332d3fafe9c {
+        const ptr: *const __AnonStruct_4cb64332d3fafe9c = @ptrCast(@alignCast(&self.payload));
+        return ptr.*;
+    }
+    /// Recursively decrement Roc-owned payloads.
+    pub fn decref(self: @This(), roc_host: *RocHost) void {
+        decrefHostJobStep(self, roc_host);
+    }
+
+    /// Increment Roc-owned payloads.
+    pub fn incref(self: @This(), amount: isize) void {
+        increfHostJobStep(self, amount);
+    }
+} else extern struct {
+    payload: HostJobStepPayload,
+    tag: HostJobStepTag,
+    pub fn payload_continue_job(self: *const @This()) __AnonStruct_65d81d67f7833788 {
+        return self.payload.@"continue_job";
+    }
+    pub fn payload_error_job(self: *const @This()) __AnonStruct_4cb64332d3fafe9c {
+        return self.payload.@"error_job";
+    }
+    /// Recursively decrement Roc-owned payloads.
+    pub fn decref(self: @This(), roc_host: *RocHost) void {
+        decrefHostJobStep(self, roc_host);
+    }
+
+    /// Increment Roc-owned payloads.
+    pub fn incref(self: @This(), amount: isize) void {
+        increfHostJobStep(self, amount);
+    }
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(HostJobStep) != 40) @compileError("HostJobStep size mismatch");
+        if (@alignOf(HostJobStep) != 8) @compileError("HostJobStep alignment mismatch");
+        if (@offsetOf(HostJobStep, "tag") != 32) @compileError("HostJobStep tag offset mismatch");
+    }
+    if (@sizeOf(usize) == 4) {
+        if (@sizeOf(HostJobStep) != 24) @compileError("HostJobStep size mismatch");
+        if (@alignOf(HostJobStep) != 8) @compileError("HostJobStep alignment mismatch");
+        if (@offsetOf(HostJobStep, "tag") != 16) @compileError("HostJobStep tag offset mismatch");
+    }
+}
+
 /// Tag discriminant for Try.
 pub const Init_for_hostResultTag = enum(u8) {
     @"Err" = 0,
@@ -1359,6 +1515,15 @@ pub const HostPerformArgs = extern struct {
     arg1: RocStr,
 };
 
+/// Arguments for Host.schedule!
+/// Roc signature: Str, U64, Host.Job => Str
+/// Refcounted fields are owned by the hosted function.
+pub const HostScheduleArgs = extern struct {
+    arg0: RocStr,
+    arg1: u64,
+    arg2: RocErasedCallable,
+};
+
 /// Arguments for Host.schema!
 /// Roc signature: Str, Str => Str
 /// Refcounted fields are owned by the hosted function.
@@ -1405,6 +1570,8 @@ pub const Respond_for_hostArg0 = __AnonStruct_a34e63d3c78e2f5f;
 pub const Respond_for_hostArg0Headers = __AnonStruct_82a96c5d55d63488;
 pub const Respond_for_host = __AnonStruct_a14cd3b7d5755441;
 pub const Respond_for_hostHeaders = __AnonStruct_82a96c5d55d63488;
+pub const HostJobStepContinueJob = __AnonStruct_65d81d67f7833788;
+pub const HostJobStepErrorJob = __AnonStruct_4cb64332d3fafe9c;
 
 // Generated Refcount Helpers
 
@@ -1484,6 +1651,48 @@ pub const TryType20Release = struct {
     }
 };
 
+fn decrefHostJobStep(value: HostJobStep, roc_host: *RocHost) void {
+    switch (value.tag) {
+        .@"ContinueJob" => {
+        value.payload_continue_job().decref(roc_host);
+        },
+        .@"ErrorJob" => {
+        value.payload_error_job().decref(roc_host);
+        },
+        .@"StopJob" => {},
+    }
+}
+
+fn increfHostJobStep(value: HostJobStep, amount: isize) void {
+    switch (value.tag) {
+        .@"ContinueJob" => {
+        value.payload_continue_job().incref(amount);
+        },
+        .@"ErrorJob" => {
+        value.payload_error_job().incref(amount);
+        },
+        .@"StopJob" => {},
+    }
+}
+
+pub const HostJobStepRelease = struct {
+    pub fn release(value: HostJobStep, roc_host: *RocHost) void {
+        value.decref(roc_host);
+    }
+};
+
+pub const __AnonStruct_65d81d67f7833788Release = struct {
+    pub fn release(value: __AnonStruct_65d81d67f7833788, roc_host: *RocHost) void {
+        value.decref(roc_host);
+    }
+};
+
+pub const __AnonStruct_4cb64332d3fafe9cRelease = struct {
+    pub fn release(value: __AnonStruct_4cb64332d3fafe9c, roc_host: *RocHost) void {
+        value.decref(roc_host);
+    }
+};
+
 fn increfInit_for_hostResult(value: Init_for_hostResult, amount: isize) void {
     switch (value.tag) {
         .@"Err" => {
@@ -1558,6 +1767,9 @@ fn rocReleasePolicy(comptime T: type) type {
     if (T == RocListWith(u8, false)) return RocListSpineRelease(RocListWith(u8, false));
     if (T == __AnonStruct_b6d6207b145a3b52) return __AnonStruct_b6d6207b145a3b52Release;
     if (T == TryType20) return TryType20Release;
+    if (T == HostJobStep) return HostJobStepRelease;
+    if (T == __AnonStruct_65d81d67f7833788) return __AnonStruct_65d81d67f7833788Release;
+    if (T == __AnonStruct_4cb64332d3fafe9c) return __AnonStruct_4cb64332d3fafe9cRelease;
     if (T == __AnonStruct_a14cd3b7d5755441) return __AnonStruct_a14cd3b7d5755441Release;
     if (T == RocList(__AnonStruct_82a96c5d55d63488)) return RocListRelease(RocList(__AnonStruct_82a96c5d55d63488), __AnonStruct_82a96c5d55d63488Release);
     if (T == __AnonStruct_82a96c5d55d63488) return __AnonStruct_82a96c5d55d63488Release;
@@ -1643,6 +1855,15 @@ pub extern fn rf_roc_log(arg0: RocStr) callconv(.c) void;
 ///     arg1.decref(roc_host);
 /// The result is owned by Roc: return exactly one owned reference.
 pub extern fn rf_roc_perform(arg0: RocStr, arg1: RocStr) callconv(.c) RocStr;
+
+/// Hosted symbol for Host.schedule!
+/// Roc signature: Str, U64, Host.Job => Str
+/// Owned arguments. Release each exactly once before returning, unless it is
+/// moved into storage or into the result:
+///     arg0.decref(roc_host);
+///     decrefErasedCallable(arg2, roc_host);
+/// The result is owned by Roc: return exactly one owned reference.
+pub extern fn rf_roc_schedule(arg0: RocStr, arg1: u64, arg2: RocErasedCallable) callconv(.c) RocStr;
 
 /// Hosted symbol for Host.schema!
 /// Roc signature: Str, Str => Str
@@ -1830,6 +2051,9 @@ pub fn makeRocHost(env: *RocEnv) RocHost {
 /// Entrypoint: advance!
 pub extern fn rf_roc_advance(arg0: RocErasedCallable, arg1: u64) callconv(.c) SseStepToHost;
 
+/// Entrypoint: drop_job!
+pub extern fn rf_roc_drop_job(arg0: RocErasedCallable) callconv(.c) void;
+
 /// Entrypoint: drop_source!
 pub extern fn rf_roc_drop_source(arg0: RocErasedCallable) callconv(.c) void;
 
@@ -1841,6 +2065,9 @@ pub extern fn rf_roc_init() callconv(.c) Init_for_hostResult;
 
 /// Entrypoint: respond_for_host!
 pub extern fn rf_roc_respond(arg0: __AnonStruct_a34e63d3c78e2f5f, arg1: RocBox) callconv(.c) __AnonStruct_a14cd3b7d5755441;
+
+/// Entrypoint: run_job!
+pub extern fn rf_roc_run_job(arg0: RocErasedCallable, arg1: u64) callconv(.c) HostJobStep;
 
 /// Entrypoint: shutdown_for_host!
 pub extern fn rf_roc_shutdown(arg0: RocBox) callconv(.c) void;

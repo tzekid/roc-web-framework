@@ -5,6 +5,7 @@
 #include "upload.h"
 
 #include <ctype.h>
+#include <openssl/ssl.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -12,6 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+extern void rf_heap_pressure(uint64_t active);
+extern void rf_request_stop(void);
 
 static atomic_uint_fast64_t g_total_requests = 0;
 static atomic_uint_fast64_t g_in_flight = 0;
@@ -27,6 +31,13 @@ static atomic_uint_fast64_t g_total_pulls = 0;
 static atomic_uint_fast64_t g_timer_pulls = 0;
 static atomic_uint_fast64_t g_pub_revision = 0;
 static atomic_uint_fast64_t g_tls_cfg_calls = 0;
+static atomic_uint_fast64_t g_drain_calls = 0;
+static atomic_uint_fast64_t g_pressure_calls = 0;
+static atomic_uint_fast64_t g_pressure_peak = 0;
+static atomic_uint_fast64_t g_pressure_last = 0;
+
+static SSL_CTX *g_rot_ctxs[2] = {NULL, NULL};
+static atomic_int g_rot_active = 0;
 
 static void test_observe(unsigned status, uint64_t bytes, unsigned terminal) {
     (void)status;
@@ -40,9 +51,54 @@ static void test_observe(unsigned status, uint64_t bytes, unsigned terminal) {
     }
 }
 
+static void test_on_drain(void) {
+    atomic_fetch_add(&g_drain_calls, 1);
+}
+
+static void test_heap_pressure(uint64_t active) {
+    atomic_fetch_add(&g_pressure_calls, 1);
+    atomic_store(&g_pressure_last, active);
+    uint64_t prev = atomic_load(&g_pressure_peak);
+    while (active > prev &&
+           !atomic_compare_exchange_weak(&g_pressure_peak, &prev, active)) {
+    }
+    rf_heap_pressure(active);
+}
+
+static int test_select_cert_cb(SSL *ssl, void *arg) {
+    (void)arg;
+    int idx = atomic_load(&g_rot_active) & 1;
+    SSL_CTX *ctx = g_rot_ctxs[idx];
+    if (!ctx) {
+        return 0;
+    }
+    STACK_OF(X509) *chain = NULL;
+    SSL_CTX_get0_chain_certs(ctx, &chain);
+    SSL_certs_clear(ssl);
+    return SSL_use_cert_and_key(ssl, SSL_CTX_get0_certificate(ctx),
+                                SSL_CTX_get0_privatekey(ctx), chain, 1);
+}
+
+static SSL_CTX *load_cert_pair(const char *cert_path, const char *key_path) {
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx) {
+        return NULL;
+    }
+    if (SSL_CTX_use_certificate_chain_file(ctx, cert_path) != 1 ||
+        SSL_CTX_use_PrivateKey_file(ctx, key_path, SSL_FILETYPE_PEM) != 1 ||
+        SSL_CTX_check_private_key(ctx) != 1) {
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
 static void test_configure_tls(void *ssl_ctx) {
     if (ssl_ctx != NULL) {
         atomic_fetch_add(&g_tls_cfg_calls, 1);
+        if (g_rot_ctxs[0] && g_rot_ctxs[1]) {
+            SSL_CTX_set_cert_cb((SSL_CTX *)ssl_ctx, test_select_cert_cb, NULL);
+        }
     }
 }
 
@@ -704,6 +760,23 @@ static void test_handler(const rf_request *req, rf_response *res) {
                 }
             }
         }
+    } else if (slice_starts_with(req->target, "/stop")) {
+        unsigned ms = (unsigned)parse_query_u64(req->target, "ms", 0);
+        if (ms > 0) {
+            sleep_ms(ms);
+        }
+        rf_request_stop();
+        res->status = 200;
+        add_header_str(res, &hcap, "Content-Type", "text/plain");
+        res->body = dup_str_slice("stopping\n");
+    } else if (slice_eq(req->target, "/rotate-cert")) {
+        int next_idx = (atomic_load(&g_rot_active) + 1) & 1;
+        atomic_store(&g_rot_active, next_idx);
+        res->status = 200;
+        add_header_str(res, &hcap, "Content-Type", "text/plain");
+        char rbuf[32];
+        snprintf(rbuf, sizeof(rbuf), "active=%d\n", next_idx);
+        res->body = dup_str_slice(rbuf);
     } else if (slice_eq(req->target, "/metrics")) {
         size_t need = rf_transport_metrics_format(NULL, 0, 1u);
         uint8_t *buf = (uint8_t *)malloc(need + 1u);
@@ -721,10 +794,11 @@ static void test_handler(const rf_request *req, rf_response *res) {
     } else if (slice_eq(req->target, "/stats")) {
         res->status = 200;
         add_header_str(res, &hcap, "Content-Type", "text/plain");
-        char body[384];
+        char body[512];
         snprintf(body, sizeof(body),
                  "requests=%llu peak=%llu active=%llu obs_ok=%llu obs_disc=%llu obs_err=%llu "
-                 "obs_bytes=%llu prod_open=%lld pulls=%llu timer_pulls=%llu tls_cfg=%llu epoch=%llu\n",
+                 "obs_bytes=%llu prod_open=%lld pulls=%llu timer_pulls=%llu tls_cfg=%llu epoch=%llu "
+                 "drain=%llu p_calls=%llu p_peak=%llu p_last=%llu\n",
                  (unsigned long long)req_num,
                  (unsigned long long)atomic_load(&g_peak_in_flight),
                  (unsigned long long)cur,
@@ -736,7 +810,11 @@ static void test_handler(const rf_request *req, rf_response *res) {
                  (unsigned long long)atomic_load(&g_total_pulls),
                  (unsigned long long)atomic_load(&g_timer_pulls),
                  (unsigned long long)atomic_load(&g_tls_cfg_calls),
-                 (unsigned long long)rf_wake_epoch());
+                 (unsigned long long)rf_wake_epoch(),
+                 (unsigned long long)atomic_load(&g_drain_calls),
+                 (unsigned long long)atomic_load(&g_pressure_calls),
+                 (unsigned long long)atomic_load(&g_pressure_peak),
+                 (unsigned long long)atomic_load(&g_pressure_last));
         res->body = dup_str_slice(body);
     } else {
         res->status = 200;
@@ -824,6 +902,9 @@ static int run_self_test(void) {
     }
     rf_sched_release_conn(&sched);
     rf_sched_release_conn(&sched);
+    if (rf_sched_take_pressure_peak(&sched) != 2u || rf_sched_take_pressure_peak(&sched) != 0u) {
+        return 1;
+    }
     rf_sched_record_request_duration(&sched, 7);
     rf_transport_metrics m;
     rf_sched_snapshot_metrics(&sched, &m);
@@ -867,6 +948,11 @@ int main(int argc, char **argv) {
     cfg.max_jobs = env_uint("ROC_WEB_JOBS", 0);
     cfg.observe = test_observe;
     cfg.configure_tls = test_configure_tls;
+    cfg.on_drain = test_on_drain;
+    cfg.heap_pressure = test_heap_pressure;
+
+    const char *cert2 = NULL;
+    const char *key2 = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--self-test") == 0) {
@@ -879,6 +965,10 @@ int main(int argc, char **argv) {
             cfg.certificate = argv[++i];
         } else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) {
             cfg.private_key = argv[++i];
+        } else if (strcmp(argv[i], "--cert2") == 0 && i + 1 < argc) {
+            cert2 = argv[++i];
+        } else if (strcmp(argv[i], "--key2") == 0 && i + 1 < argc) {
+            key2 = argv[++i];
         } else if (strcmp(argv[i], "--max-body") == 0 && i + 1 < argc) {
             cfg.max_body_bytes = (size_t)strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--max-conns") == 0 && i + 1 < argc) {
@@ -891,10 +981,28 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (cert2 && key2 && cfg.certificate && cfg.private_key) {
+        g_rot_ctxs[0] = load_cert_pair(cfg.certificate, cfg.private_key);
+        g_rot_ctxs[1] = load_cert_pair(cert2, key2);
+        if (!g_rot_ctxs[0] || !g_rot_ctxs[1]) {
+            SSL_CTX_free(g_rot_ctxs[0]);
+            SSL_CTX_free(g_rot_ctxs[1]);
+            g_rot_ctxs[0] = g_rot_ctxs[1] = NULL;
+            return 4;
+        }
+        atomic_store(&g_rot_active, 0);
+    }
+
     int rc = rf_serve(&cfg, test_handler);
+
+    SSL_CTX_free(g_rot_ctxs[0]);
+    SSL_CTX_free(g_rot_ctxs[1]);
+    g_rot_ctxs[0] = g_rot_ctxs[1] = NULL;
+
     if (atomic_load(&g_producers_open) != 0) {
         fprintf(stderr, "LEAKED PRODUCERS: %lld\n", (long long)atomic_load(&g_producers_open));
         return 3;
     }
+    fprintf(stderr, "DRAIN_COUNT=%llu\n", (unsigned long long)atomic_load(&g_drain_calls));
     return rc == 0 ? 0 : 1;
 }

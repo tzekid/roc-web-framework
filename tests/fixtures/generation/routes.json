@@ -1,0 +1,8 @@
+{
+  "module": "Routes",
+  "routes": [
+    { "name": "home", "method": "GET", "path": "/" },
+    { "name": "info", "method": "GET", "path": "/info" },
+    { "name": "stream", "method": "GET", "path": "/stream/{id:Str}" }
+  ]
+}

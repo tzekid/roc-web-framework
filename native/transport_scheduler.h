@@ -160,6 +160,8 @@ typedef struct {
     uint8_t publish_global;
     uint8_t _pad[5];
 
+    uint64_t pressure_window_peak;
+
     rf_sched_stream *rev_head;
     rf_sched_stream *rev_tail;
     rf_sched_stream *pull_ready_head;
@@ -187,9 +189,10 @@ void rf_sched_begin_shutdown(rf_scheduler *s);
 void rf_sched_set_pool_stopped(rf_scheduler *s);
 uint8_t rf_sched_can_complete_shutdown(const rf_scheduler *s, uint32_t open_wait_timers);
 
-/* Connection admission */
+/* Connection admission & pressure-window peak sampling */
 uint8_t rf_sched_admit_conn(rf_scheduler *s);
 void rf_sched_release_conn(rf_scheduler *s);
+uint64_t rf_sched_take_pressure_peak(rf_scheduler *s);
 
 /* Handler job admission & completion */
 uint8_t rf_sched_admit_handler_job(rf_scheduler *s);

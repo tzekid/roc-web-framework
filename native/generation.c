@@ -1,4 +1,5 @@
 #include "views.h"
+#include "feed_cache.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,11 +13,14 @@ typedef struct generation {
   void *state;
   uv_lib_t library;
   int dynamic;
-  void *symbols[7];
+  void *symbols[9];
 } generation;
 
 extern void *rf_create_app(void **symbols);
 extern void rf_destroy_app(void *app);
+extern int rf_app_start_jobs(void *app);
+extern void rf_app_stop_jobs(void *app);
+extern void rf_jobs_reset_drain(void);
 static generation *current;
 static uv_mutex_t mutex, reload_mutex;
 #ifdef RF_DEV_HOST
@@ -33,8 +37,9 @@ static generation *create(uv_lib_t *lib) {
     const char *names[] = {"rf_roc_init",          "rf_roc_respond",
                            "rf_roc_shutdown",      "rf_roc_advance",
                            "rf_roc_drop_source",   "rf_roc_transform",
-                           "rf_roc_drop_transform"};
-    for (unsigned i = 0; i < 7; i++)
+                           "rf_roc_drop_transform", "rf_roc_run_job",
+                           "rf_roc_drop_job"};
+    for (unsigned i = 0; i < 9; i++)
       if (uv_dlsym(lib, names[i], &g->symbols[i])) {
         free(g);
         return NULL;
@@ -55,8 +60,14 @@ int rf_generation_start(void) {
     uv_mutex_destroy(&mutex);
     return 1;
   }
+  rf_jobs_reset_drain();
   current = create(NULL);
-  return !current;
+  if (!current) {
+    uv_mutex_destroy(&reload_mutex);
+    uv_mutex_destroy(&mutex);
+    return 1;
+  }
+  return 0;
 }
 void rf_generation_ref(generation *g) {
   uv_mutex_lock(&mutex);
@@ -75,6 +86,18 @@ void rf_generation_unref(generation *g) {
       uv_dlclose(&g->library);
     free(g);
   }
+}
+int rf_generation_start_jobs(void) {
+  uv_mutex_lock(&mutex);
+  generation *g = current;
+  if (g)
+    g->refs++;
+  uv_mutex_unlock(&mutex);
+  if (!g)
+    return 0;
+  int rc = rf_app_start_jobs(g->state);
+  rf_generation_unref(g);
+  return rc;
 }
 static void poll_generation(void) {
 #ifdef RF_DEV_HOST
@@ -104,14 +127,26 @@ static void poll_generation(void) {
         if (g) {
           uv_mutex_lock(&mutex);
           generation *old = current;
+          if (!old) {
+            uv_mutex_unlock(&mutex);
+            rf_generation_unref(g);
+            uv_mutex_unlock(&reload_mutex);
+            return;
+          }
+          rf_feed_invalidate();
           current = g;
+          g->refs++;
           char payload[96];
           snprintf(payload, sizeof(payload), "{\"generation\":%llu}",
                    strtoull(generation_text, NULL, 10));
           char *view_ack = rf_view("view.set_generation", payload);
           rf_view_free(view_ack);
           uv_mutex_unlock(&mutex);
+          rf_app_stop_jobs(old->state);
           rf_generation_unref(old);
+          if (rf_app_start_jobs(g->state) != 0)
+            fprintf(stderr, "reload: failed to start background jobs\n");
+          rf_generation_unref(g);
         } else {
           fprintf(stderr, "reload: incompatible module or failed init\n");
           uv_dlclose(&library);
@@ -137,7 +172,10 @@ void rf_generation_stop(void) {
   generation *g = current;
   current = NULL;
   uv_mutex_unlock(&mutex);
-  rf_generation_unref(g);
+  if (g) {
+    rf_app_stop_jobs(g->state);
+    rf_generation_unref(g);
+  }
   uv_mutex_destroy(&reload_mutex);
   uv_mutex_destroy(&mutex);
 }

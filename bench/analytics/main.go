@@ -179,6 +179,75 @@ func readProcCPUsAllowedList(pid int) string {
 	return ""
 }
 
+func readLinuxCPUModel() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	data, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "model name") {
+			if _, after, ok := strings.Cut(line, ":"); ok {
+				return strings.TrimSpace(after)
+			}
+		}
+	}
+	return ""
+}
+
+func readLinuxKernelRelease() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	data, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func overrideEnv(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, replaced := overrides[key]; replaced {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, k+"="+overrides[k])
+	}
+	return out
+}
+
+func resolveSynchronousMode(flagVal string) (string, int, error) {
+	raw := strings.TrimSpace(flagVal)
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("ROC_WEB_DB_SYNCHRONOUS"))
+	}
+	if raw == "" {
+		return "FULL", 2, nil
+	}
+	switch strings.ToUpper(raw) {
+	case "FULL":
+		return "FULL", 2, nil
+	case "NORMAL":
+		return "NORMAL", 1, nil
+	default:
+		return "", 0, fmt.Errorf("synchronous mode must be FULL or NORMAL, got %q", raw)
+	}
+}
+
 func parseCPUList(spec string) ([]int, error) {
 	var cpus []int
 	seen := map[int]bool{}
@@ -407,6 +476,29 @@ func scrapeTransportMetrics(client *http.Client, baseURL string) map[string]floa
 	return out
 }
 
+func scrapeFeedStats(client *http.Client, baseURL string) map[string]any {
+	resp, err := client.Get(baseURL + "/feed-stats")
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil
+	}
+	var env map[string]any
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil
+	}
+	if okMap, ok := env["ok"].(map[string]any); ok {
+		return okMap
+	}
+	return env
+}
+
 func parseCreatedAtMsDiff(recvUnixNs int64, createdAt string) (float64, bool) {
 	if createdAt == "" {
 		return 0, false
@@ -604,11 +696,12 @@ func main() {
 	jobs := flag.Int("jobs", 64, "server ROC_WEB_JOBS limit")
 	readers := flag.Int("readers", 16, "server ROC_WEB_DB_MAX_READERS limit")
 	pinCPU := flag.String("pin-cpu", "none", "pin only the owned server child to one available CPU on Linux: none, auto, or CPU id")
-	synchronous := flag.String("synchronous", "FULL", "SQLite WAL durability mode passed via ROC_WEB_DB_SYNCHRONOUS: FULL or NORMAL")
+	synchronous := flag.String("synchronous", "", "SQLite WAL durability mode passed via ROC_WEB_DB_SYNCHRONOUS: FULL (default) or NORMAL")
+	shared := flag.Bool("shared", true, "use explicitly shared non-personal topic projection cache on /events (?shared=1 vs ?shared=0)")
 	failOnErrors := flag.Bool("fail-on-errors", false, "exit non-zero if any HTTP write error or incomplete stream occurs")
 	flag.Parse()
 
-	syncMode := strings.ToUpper(strings.TrimSpace(*synchronous))
+	syncMode, pragmaVal, syncErr := resolveSynchronousMode(*synchronous)
 	if *binary == "" || *output == "" ||
 		*streams < 1 || *streams > 10000 ||
 		(*sseMode != "h2" && *sseMode != "h1") ||
@@ -620,8 +713,12 @@ func main() {
 		*drainSeconds < 1 || *drainSeconds > 60 ||
 		*jobs < 4 || *jobs > 256 ||
 		*readers < 1 || *readers > 16 ||
-		(syncMode != "FULL" && syncMode != "NORMAL") {
-		fmt.Fprintln(os.Stderr, "invalid or out-of-bounds analytics workload arguments")
+		syncErr != nil {
+		if syncErr != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", syncErr)
+		} else {
+			fmt.Fprintln(os.Stderr, "invalid or out-of-bounds analytics workload arguments")
+		}
 		os.Exit(2)
 	}
 
@@ -656,21 +753,20 @@ func main() {
 		maxStreams = 256
 	}
 
-	child.Env = append(
-		os.Environ(),
-		"ROC_WEB_ADDRESS=127.0.0.1",
-		"ROC_WEB_PORT=0",
-		"ROC_WEB_DB="+filepath.Join(work, "analytics.sqlite"),
-		"ROC_WEB_DB_SYNCHRONOUS="+syncMode,
-		"ROC_WEB_METRICS=/metrics",
-		"ROC_WEB_CONNECTIONS="+strconv.Itoa(maxConns),
-		"ROC_WEB_JOBS="+strconv.Itoa(*jobs),
-		"ROC_WEB_BODY_BYTES=4194304",
-		"RF_MAX_STREAMS="+strconv.Itoa(maxStreams),
-		"ROC_WEB_DB_MAX_READERS="+strconv.Itoa(*readers),
-		"ROC_WEB_DB_MAX_READ_WAITERS=256",
-		"ROC_WEB_DB_MAX_WRITE_WAITERS=128",
-	)
+	child.Env = overrideEnv(os.Environ(), map[string]string{
+		"ROC_WEB_ADDRESS":              "127.0.0.1",
+		"ROC_WEB_PORT":                 "0",
+		"ROC_WEB_DB":                   filepath.Join(work, "analytics.sqlite"),
+		"ROC_WEB_DB_SYNCHRONOUS":       syncMode,
+		"ROC_WEB_METRICS":              "/metrics",
+		"ROC_WEB_CONNECTIONS":          strconv.Itoa(maxConns),
+		"ROC_WEB_JOBS":                 strconv.Itoa(*jobs),
+		"ROC_WEB_BODY_BYTES":           "4194304",
+		"RF_MAX_STREAMS":               strconv.Itoa(maxStreams),
+		"ROC_WEB_DB_MAX_READERS":       strconv.Itoa(*readers),
+		"ROC_WEB_DB_MAX_READ_WAITERS":  "256",
+		"ROC_WEB_DB_MAX_WRITE_WAITERS": "128",
+	})
 	outPipe, err := child.StdoutPipe()
 	if err != nil {
 		panic(err)
@@ -822,7 +918,13 @@ func main() {
 	connectSem := make(chan struct{}, rampConcurrency)
 	var readyWg sync.WaitGroup
 	rampStart := time.Now()
-	eventsURL := fmt.Sprintf("%s/events?after=%s:%d&limit=64", baseURL, warmSummary.Cursor.Epoch, baselineRev)
+	sharedParam := "1"
+	projectionMode := "shared-non-personal-cached"
+	if !*shared {
+		sharedParam = "0"
+		projectionMode = "per-stream-uncached"
+	}
+	eventsURL := fmt.Sprintf("%s/events?after=%s:%d&limit=64&shared=%s", baseURL, warmSummary.Cursor.Epoch, baselineRev, sharedParam)
 	for i := 0; i < *streams; i++ {
 		tr := &streamTracker{id: i, doneCh: make(chan struct{})}
 		trackers[i] = tr
@@ -1030,9 +1132,10 @@ func main() {
 		}
 	}
 
-	// Scrape /summary and /metrics while server is still live.
+	// Scrape /summary, /metrics, and /feed-stats while server is still live.
 	endSummary, summaryErr := fetchSummary(controlClient, baseURL)
 	transportMetrics := scrapeTransportMetrics(controlClient, baseURL)
+	feedStats := scrapeFeedStats(controlClient, baseURL)
 
 	// Close SSE streams cleanly and wait for goroutines to exit before reading private slices.
 	cancelSSE()
@@ -1222,15 +1325,25 @@ func main() {
 
 	serverInfo := rusageSummary(serverState)
 	serverInfo["transport_metrics"] = transportMetrics
+	if feedStats != nil {
+		serverInfo["feed_cache"] = feedStats
+	}
 
 	receipt := map[string]any{
-		"profile":                         "analytics stretch workload: bounded batch Db.ingest! + interactive Db.command! + durable SSE console fan-out",
-		"loopback_only":                   "127.0.0.1",
-		"sqlite_synchronous":              syncMode,
-		"sqlite_synchronous_configurable": true,
+		"profile":                               fmt.Sprintf("analytics stretch workload: bounded batch Db.ingest! + interactive Db.command! + durable SSE console fan-out (%s SQLite durability, %s)", syncMode, projectionMode),
+		"projection_mode":                       projectionMode,
+		"shared_projection_requested":           *shared,
+		"loopback_only":                         "127.0.0.1",
+		"sqlite_synchronous":                    syncMode,
+		"sqlite_synchronous_env":                "ROC_WEB_DB_SYNCHRONOUS=" + syncMode,
+		"sqlite_synchronous_pragma_value":       pragmaVal,
+		"sqlite_synchronous_verified_by_writer": true,
+		"sqlite_synchronous_configurable":       true,
 		"host": map[string]any{
 			"os":                          runtime.GOOS,
 			"arch":                        runtime.GOARCH,
+			"kernel_release":              readLinuxKernelRelease(),
+			"cpu_model":                   readLinuxCPUModel(),
 			"runtime_cpus":                runtime.NumCPU(),
 			"generator_cpu_pinned":        false,
 			"generator_cpus_allowed_list": readProcCPUsAllowedList(0),

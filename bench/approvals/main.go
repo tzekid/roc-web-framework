@@ -78,6 +78,75 @@ func readProcCPUsAllowedList(pid int) string {
 	return ""
 }
 
+func readLinuxCPUModel() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	data, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "model name") {
+			if _, after, ok := strings.Cut(line, ":"); ok {
+				return strings.TrimSpace(after)
+			}
+		}
+	}
+	return ""
+}
+
+func readLinuxKernelRelease() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	data, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func overrideEnv(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, replaced := overrides[key]; replaced {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, k+"="+overrides[k])
+	}
+	return out
+}
+
+func resolveSynchronousMode(flagVal string) (string, int, error) {
+	raw := strings.TrimSpace(flagVal)
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("ROC_WEB_DB_SYNCHRONOUS"))
+	}
+	if raw == "" {
+		return "FULL", 2, nil
+	}
+	switch strings.ToUpper(raw) {
+	case "FULL":
+		return "FULL", 2, nil
+	case "NORMAL":
+		return "NORMAL", 1, nil
+	default:
+		return "", 0, fmt.Errorf("synchronous mode must be FULL or NORMAL, got %q", raw)
+	}
+}
+
 func parseCPUList(spec string) ([]int, error) {
 	var cpus []int
 	seen := map[int]bool{}
@@ -165,7 +234,7 @@ func resolveServerCommand(exe string, pinSpec string) (*exec.Cmd, cpuPinInfo, er
 	}, nil
 }
 
-func rusageSummary(ps *os.ProcessState) map[string]any {
+func rusageSummary(ps *os.ProcessState, elapsedSeconds float64) map[string]any {
 	out := map[string]any{"exit_code": -1}
 	if ps == nil {
 		return out
@@ -180,6 +249,9 @@ func rusageSummary(ps *os.ProcessState) map[string]any {
 		}
 		out["user_cpu_seconds"] = utime
 		out["sys_cpu_seconds"] = stime
+		if elapsedSeconds > 0 {
+			out["cpu_utilization_of_one_vcpu"] = (utime + stime) / elapsedSeconds
+		}
 		out["max_rss_kib"] = maxRSSKiB
 	}
 	return out
@@ -191,11 +263,15 @@ func main() {
 	binary := flag.String("server", "", "local approval queue executable")
 	output := flag.String("output", "", "JSON receipt")
 	pinCPU := flag.String("pin-cpu", "none", "pin only the owned server child to one available CPU on Linux: none, auto, or CPU id")
-	synchronous := flag.String("synchronous", "FULL", "SQLite WAL durability mode passed via ROC_WEB_DB_SYNCHRONOUS: FULL or NORMAL")
+	synchronous := flag.String("synchronous", "", "SQLite WAL durability mode passed via ROC_WEB_DB_SYNCHRONOUS: FULL (default) or NORMAL")
 	flag.Parse()
-	syncMode := strings.ToUpper(strings.TrimSpace(*synchronous))
-	if *binary == "" || *output == "" || *rate < 1 || *rate > 5000 || *duration < 1 || *duration > 120 || (syncMode != "FULL" && syncMode != "NORMAL") {
-		fmt.Fprintln(os.Stderr, "supply -server, -output, -synchronous (FULL|NORMAL) and bounded -rate (1..5000) / -seconds (1..120)")
+	syncMode, pragmaVal, syncErr := resolveSynchronousMode(*synchronous)
+	if *binary == "" || *output == "" || *rate < 1 || *rate > 5000 || *duration < 1 || *duration > 120 || syncErr != nil {
+		if syncErr != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", syncErr)
+		} else {
+			fmt.Fprintln(os.Stderr, "supply -server, -output, -synchronous (FULL|NORMAL) and bounded -rate (1..5000) / -seconds (1..120)")
+		}
 		os.Exit(2)
 	}
 	exe, err := validateLocalExecutable(*binary)
@@ -214,15 +290,15 @@ func main() {
 		fmt.Fprintf(os.Stderr, "cpu pinning setup failed: %v\n", err)
 		os.Exit(2)
 	}
-	child.Env = append(
-		os.Environ(),
-		"ROC_WEB_ADDRESS=127.0.0.1",
-		"ROC_WEB_PORT=0",
-		"ROC_WEB_DB="+filepath.Join(work, "queue.sqlite"),
-		"ROC_WEB_DB_SYNCHRONOUS="+syncMode,
-		"APPROVALS_EDITOR_AUTH=fixture-editor",
-		"APPROVALS_READER_AUTH=fixture-reader",
-	)
+	child.Env = overrideEnv(os.Environ(), map[string]string{
+		"ROC_WEB_ADDRESS":        "127.0.0.1",
+		"ROC_WEB_PORT":           "0",
+		"ROC_WEB_METRICS":        "/_qualification/metrics",
+		"ROC_WEB_DB":             filepath.Join(work, "queue.sqlite"),
+		"ROC_WEB_DB_SYNCHRONOUS": syncMode,
+		"APPROVALS_EDITOR_AUTH":  "fixture-editor",
+		"APPROVALS_READER_AUTH":  "fixture-reader",
+	})
 	out, err := child.StdoutPipe()
 	if err != nil {
 		panic(err)
@@ -337,6 +413,8 @@ func main() {
 		}
 		if record {
 			observed <- result{time.Since(scheduled), status, write}
+		} else if write && status != 303 {
+			panic(fmt.Sprintf("warmup write %d returned HTTP %d (expected 303)", seq, status))
 		}
 	}
 	for i := 0; i < 1000; i += 10 {
@@ -352,9 +430,26 @@ func main() {
 		go func(n int, t time.Time) { defer group.Done(); execute(n+1000, t, true) }(i, scheduled)
 	}
 	group.Wait()
+	if rem := time.Until(start.Add(time.Duration(*duration) * time.Second)); rem > 0 {
+		time.Sleep(rem)
+	}
 	elapsed := time.Since(start)
 	close(observed)
 	client.CloseIdleConnections()
+	runtimeMetrics := []string{}
+	if metricsResponse, metricErr := client.Get(address + "/_qualification/metrics"); metricErr == nil {
+		if metricsResponse.StatusCode == http.StatusOK {
+			scanner := bufio.NewScanner(io.LimitReader(metricsResponse.Body, 128*1024))
+			for scanner.Scan() {
+				line := scanner.Text()
+				if strings.HasPrefix(line, "roc_web_writer_") || strings.HasPrefix(line, "roc_web_transport_jobs_") ||
+					strings.Contains(line, "shed_total") {
+					runtimeMetrics = append(runtimeMetrics, line)
+				}
+			}
+		}
+		metricsResponse.Body.Close()
+	}
 	serverState := stopChild()
 
 	reads, writes, all := []float64{}, []float64{}, []float64{}
@@ -389,31 +484,38 @@ func main() {
 		return map[string]float64{"p50_ms": get(.5), "p95_ms": get(.95), "p99_ms": get(.99), "p999_ms": get(.999)}
 	}
 	receipt := map[string]any{
-		"profile":                         fmt.Sprintf("approval queue, 90%% HTML reads and 10%% authenticated multipart writes, %s SQLite durability, 100 warm rows", syncMode),
-		"loopback_only":                   "127.0.0.1",
-		"sqlite_synchronous":              syncMode,
-		"sqlite_synchronous_configurable": true,
-		"os":                              runtime.GOOS,
-		"arch":                            runtime.GOARCH,
-		"runtime_cpus":                    runtime.NumCPU(),
-		"generator_cpu_pinned":            false,
-		"generator_cpus_allowed_list":     readProcCPUsAllowedList(0),
-		"server_cpu_pin":                  pinInfo,
-		"offered_rps":                     *rate,
-		"seconds":                         *duration,
-		"elapsed_seconds":                 elapsed.Seconds(),
-		"requests":                        total,
-		"read_count":                      len(reads),
-		"write_count":                     len(writes),
-		"achieved_rps":                    float64(total-errors) / elapsed.Seconds(),
-		"errors":                          errors,
-		"read_errors":                     readErrors,
-		"write_errors":                    writeErrors,
-		"status_counts":                   statusCounts,
-		"all":                             quant(all),
-		"reads":                           quant(reads),
-		"writes":                          quant(writes),
-		"server":                          rusageSummary(serverState),
+		"profile":                               fmt.Sprintf("approval queue, 90%% HTML reads and 10%% authenticated multipart writes, %s SQLite durability, 100 warm rows", syncMode),
+		"loopback_only":                         "127.0.0.1",
+		"sqlite_synchronous":                    syncMode,
+		"sqlite_synchronous_env":                "ROC_WEB_DB_SYNCHRONOUS=" + syncMode,
+		"sqlite_synchronous_pragma_value":       pragmaVal,
+		"sqlite_synchronous_verified_by_writer": true,
+		"sqlite_synchronous_configurable":       true,
+		"os":                                    runtime.GOOS,
+		"arch":                                  runtime.GOARCH,
+		"kernel_release":                        readLinuxKernelRelease(),
+		"cpu_model":                             readLinuxCPUModel(),
+		"runtime_cpus":                          runtime.NumCPU(),
+		"generator_cpu_pinned":                  false,
+		"generator_cpus_allowed_list":           readProcCPUsAllowedList(0),
+		"server_cpu_pin":                        pinInfo,
+		"offered_rps":                           *rate,
+		"seconds":                               *duration,
+		"elapsed_seconds":                       elapsed.Seconds(),
+		"requests":                              total,
+		"read_count":                            len(reads),
+		"write_count":                           len(writes),
+		"achieved_rps":                          float64(total-errors) / elapsed.Seconds(),
+		"errors":                                errors,
+		"read_errors":                           readErrors,
+		"write_errors":                          writeErrors,
+		"status_counts":                         statusCounts,
+		"writer_and_admission_metrics":          runtimeMetrics,
+		"worker_override":                       os.Getenv("ROC_WEB_WORKERS"),
+		"all":                                   quant(all),
+		"reads":                                 quant(reads),
+		"writes":                                quant(writes),
+		"server":                                rusageSummary(serverState, elapsed.Seconds()),
 	}
 	encoded, _ := json.MarshalIndent(receipt, "", "  ")
 	if err = os.MkdirAll(filepath.Dir(*output), 0755); err != nil {

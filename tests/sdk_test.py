@@ -99,7 +99,7 @@ class NativeHostSdkEndToEndTests(unittest.TestCase):
         self.assertTrue(self.pkg_info["ok"])
         self.assertTrue(self.archive_path.is_file())
         self.assertTrue(pathlib.Path(self.pkg_info["sha256_file"]).is_file())
-        self.assertEqual(self.pkg_info["static_lib_count"], 11)
+        self.assertEqual(self.pkg_info["static_lib_count"], 12 if self.target == "x64win" else 11)
         self.assertGreaterEqual(self.pkg_info["native_object_count"], 10)
         self.assertGreaterEqual(self.pkg_info["notice_count"], 12)
 

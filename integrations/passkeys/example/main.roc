@@ -102,11 +102,6 @@ load_config! = || {
 	strict_raw = env_or!("PASSKEY_STRICT_SYNCED_COUNTER", "false")
 	strict_synced = parse_bool_flag(strict_raw, Bool.False)
 
-	verifier = match Effects.env_get!("PASSKEY_VERIFIER_BIN") {
-		Ok(Some(path)) if !path.is_empty() => HelperBinary(path)
-		_ => NativeEffect
-	}
-
 	Ok({
 		rp_id: rp_id,
 		rp_name: rp_name,
@@ -115,7 +110,6 @@ load_config! = || {
 		session_ttl_seconds: session_ttl,
 		require_user_verification: require_uv,
 		strict_synced_sign_count: strict_synced,
-		verifier: verifier,
 	})
 }
 

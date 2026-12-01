@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import shutil
@@ -32,8 +33,12 @@ def module(app, dest, target, sdk):
     if sys.platform=="darwin":
         args = ["cc","-dynamiclib","-Wl,-undefined,dynamic_lookup",f"-Wl,-force_load,{archive}","-o",dest]
     elif os.name=="nt":
-        args = ["link","/DLL","/NOENTRY","/NOLOGO",f"/OUT:{dest}",f"/WHOLEARCHIVE:{archive}",sdk,
-                "/EXPORT:rf_roc_init","/EXPORT:rf_roc_shutdown","/EXPORT:rf_roc_respond","/EXPORT:rf_roc_advance","/EXPORT:rf_roc_drop_source","/EXPORT:rf_roc_transform","/EXPORT:rf_roc_drop_transform"]
+        header=(Path(__file__).resolve().parents[1]/"platform/main.roc").read_text()
+        provides=header.partition("provides {")[2].partition("}")[0]
+        exports=re.findall(r'"(rf_roc_[a-z_]+)"\s*:',provides)
+        if not exports: raise RuntimeError("The platform declares no app exports")
+        args=["link","/DLL","/NOENTRY","/NOLOGO",f"/OUT:{dest}",f"/WHOLEARCHIVE:{archive}",sdk,
+              *[f"/EXPORT:{symbol}" for symbol in exports]]
     else:
         args = ["cc","-shared","-Wl,--whole-archive",archive,"-Wl,--no-whole-archive","-o",dest]
     subprocess.run(args,check=True)

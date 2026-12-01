@@ -43,3 +43,28 @@ jobs:
           path: |
             .build/receipt.json
             .build/measurement.log
+  tls:
+    needs: app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: h1-tls-10000, count: 10000, option: ''}
+          - {name: h2-tls-100000, count: 100000, option: '--h2'}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: idle-binary, path: .build}
+      - name: Measure handshakes, idle memory, close and reconnect
+        env:
+          SIZE: ${{ matrix.count }}
+          OPTION: ${{ matrix.option }}
+        run: |
+          ulimit -n 65536
+          chmod +x .build/idle
+          python3 tests/tls_capacity.py .build/idle --count "$SIZE" $OPTION --output .build/tls.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "${{ matrix.name }}", path: .build/tls.json}

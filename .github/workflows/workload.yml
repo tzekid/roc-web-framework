@@ -54,6 +54,7 @@ jobs:
           path: .build/analytics
 
   approvals-1vcpu:
+    name: Approvals 1-vCPU (${{ matrix.synchronous }})
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -73,16 +74,18 @@ jobs:
       - name: Measure approval queue with owned server pinned to one available CPU (${{ matrix.synchronous }})
         env:
           RATE: ${{ inputs.approval_rate || '500' }}
-          SECONDS: ${{ inputs.approval_seconds || '20' }}
+          MEASURE_SECONDS: ${{ inputs.approval_seconds || '20' }}
           SYNCHRONOUS: ${{ matrix.synchronous }}
         run: |
           chmod +x .build/approvals
+          uname -r || true
+          grep -m1 '^model name' /proc/cpuinfo || true
           grep '^Cpus_allowed_list:' /proc/self/status || true
           set -o pipefail
           go run bench/approvals/main.go \
             -server .build/approvals \
             -rate "$RATE" \
-            -seconds "$SECONDS" \
+            -seconds "$MEASURE_SECONDS" \
             -pin-cpu auto \
             -synchronous "$SYNCHRONOUS" \
             -output ".build/approvals-1vcpu-${SYNCHRONOUS}.json" \
@@ -96,6 +99,7 @@ jobs:
             .build/approvals-1vcpu-${{ matrix.synchronous }}.log
 
   analytics-stretch:
+    name: Analytics stretch (${{ inputs.analytics_synchronous || 'FULL' }})
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -108,17 +112,19 @@ jobs:
         with:
           name: analytics-binary
           path: .build
-      - name: Measure analytics stretch workload on loopback
+      - name: Measure analytics stretch workload on loopback (${{ inputs.analytics_synchronous || 'FULL' }})
         env:
           STREAMS: ${{ inputs.analytics_streams || '2000' }}
           LOGICAL_RATE: ${{ inputs.analytics_logical_rate || '10000' }}
           BATCH_SIZE: ${{ inputs.analytics_batch_size || '250' }}
           INTERACTIVE_RATE: ${{ inputs.analytics_interactive_rate || '20' }}
-          SECONDS: ${{ inputs.analytics_seconds || '15' }}
+          MEASURE_SECONDS: ${{ inputs.analytics_seconds || '15' }}
           SYNCHRONOUS: ${{ inputs.analytics_synchronous || 'FULL' }}
         run: |
           sudo prlimit --pid "$$" --nofile=65536:65536
           chmod +x .build/analytics
+          uname -r || true
+          grep -m1 '^model name' /proc/cpuinfo || true
           set -o pipefail
           go run bench/analytics/main.go \
             -server .build/analytics \
@@ -128,7 +134,7 @@ jobs:
             -logical-rate "$LOGICAL_RATE" \
             -batch-size "$BATCH_SIZE" \
             -interactive-rate "$INTERACTIVE_RATE" \
-            -seconds "$SECONDS" \
+            -seconds "$MEASURE_SECONDS" \
             -drain-seconds 15 \
             -jobs 64 \
             -readers 16 \

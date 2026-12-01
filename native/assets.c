@@ -198,7 +198,7 @@ static const char *mime(const char *path) {
       {".mp3", "audio/mpeg"},
       {".mp4", "video/mp4"}};
   for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++)
-    if (!strcmp(ext, map[i].ext))
+    if (rf_name_is((rf_slice){(const uint8_t *)ext, strlen(ext)}, map[i].ext))
       return map[i].type;
   return "application/octet-stream";
 }
@@ -279,8 +279,18 @@ static time_t date(const rf_slice *v) {
   text[v->len] = 0;
   return curl_getdate(text, NULL);
 }
+static long modified_subseconds(const file_stat *st) {
+#if defined(__APPLE__)
+  return st->st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+  (void)st;
+  return 0;
+#else
+  return st->st_mtim.tv_nsec;
+#endif
+}
 void rf_asset(const rf_request *req, rf_response *r, const char *root,
-              const uint8_t *p, size_t n) {
+              const uint8_t *p, size_t n, int public_file) {
   char path[4096];
   file_stat st;
   if (!relative_path(p, n, path)) {
@@ -292,15 +302,32 @@ void rf_asset(const rf_request *req, rf_response *r, const char *root,
     rf_error_response(r, 404);
     return;
   }
+  const char *variant = rf_asset_variant(req, r, (uint64_t)st.st_size);
+  if (variant && public_file) {
+    const char *suffix = !strcmp(variant, "gzip") ? ".gz"
+                         : !strcmp(variant, "br") ? ".br"
+                                                  : ".zst";
+    char alternate[sizeof(path)];
+    int length = snprintf(alternate, sizeof(alternate), "%s%s", path, suffix);
+    if (length > 0 && (size_t)length < sizeof(alternate)) {
+      file_stat encoded;
+      FILE *candidate = open_under(root, alternate, &encoded);
+      if (candidate) {
+        if ((encoded.st_mtime > st.st_mtime ||
+             (encoded.st_mtime == st.st_mtime &&
+              modified_subseconds(&encoded) >= modified_subseconds(&st))) &&
+            rf_set_header(r, "content-encoding", variant)) {
+          fclose(file);
+          file = candidate;
+          st = encoded;
+        } else
+          fclose(candidate);
+      }
+    }
+  }
   uint64_t size = (uint64_t)st.st_size, first = 0, count = size;
   char tag[100], text[160];
-#if defined(__APPLE__)
-  long subseconds = st.st_mtimespec.tv_nsec;
-#elif defined(_WIN32)
-  long subseconds = 0;
-#else
-  long subseconds = st.st_mtim.tv_nsec;
-#endif
+  long subseconds = modified_subseconds(&st);
   snprintf(tag, sizeof(tag), "W/\"%llx-%lx-%llx-%llx\"",
            (unsigned long long)st.st_mtime, (unsigned long)subseconds,
            (unsigned long long)size, (unsigned long long)st.st_ino);

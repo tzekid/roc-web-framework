@@ -212,6 +212,8 @@ pub const Scheduler = extern struct {
     publish_global: u8,
     _pad: [5]u8 = .{ 0, 0, 0, 0, 0 },
 
+    pressure_window_peak: u64,
+
     rev_head: ?*Stream,
     rev_tail: ?*Stream,
     pull_ready_head: ?*Stream,
@@ -444,6 +446,8 @@ pub export fn rf_sched_init(s: *Scheduler, cfg_opt: ?*const Config) callconv(.c)
         .pool_stopped = 0,
         .publish_global = if (cfg.publish_global != 0) 1 else 0,
 
+        .pressure_window_peak = 0,
+
         .rev_head = null,
         .rev_tail = null,
         .pull_ready_head = null,
@@ -469,7 +473,8 @@ pub export fn rf_sched_deinit(s: *Scheduler) callconv(.c) void {
 
 pub export fn rf_sched_worker_count(max_jobs: u32, hw_parallelism: u32) callconv(.c) u32 {
     var workers: u32 = hw_parallelism;
-    if (workers < 2) workers = 2;
+    // A handler can wait on a durable write or outbound I/O while reads continue.
+    if (workers < 8) workers = 8;
     if (workers > 16) workers = 16;
     if (max_jobs > 0 and workers > max_jobs) workers = max_jobs;
     if (workers == 0) workers = 1;
@@ -518,6 +523,10 @@ pub export fn rf_sched_admit_conn(s: *Scheduler) callconv(.c) u8 {
     if (s.active_connections > s.metrics.connections_high_water) {
         s.metrics.connections_high_water = s.active_connections;
         syncGlobalWord(s, "connections_high_water", s.metrics.connections_high_water);
+    }
+    const active_total: u64 = @as(u64, s.active_connections) + @as(u64, s.active_streams);
+    if (active_total > s.pressure_window_peak) {
+        s.pressure_window_peak = active_total;
     }
     return 1;
 }
@@ -600,7 +609,18 @@ pub export fn rf_sched_stream_admit(
         s.metrics.streams_high_water = s.active_streams;
         syncGlobalWord(s, "streams_high_water", s.metrics.streams_high_water);
     }
+    const active_total: u64 = @as(u64, s.active_connections) + @as(u64, s.active_streams);
+    if (active_total > s.pressure_window_peak) {
+        s.pressure_window_peak = active_total;
+    }
     return 1;
+}
+
+pub export fn rf_sched_take_pressure_peak(s: *Scheduler) callconv(.c) u64 {
+    const cur: u64 = @as(u64, s.active_connections) + @as(u64, s.active_streams);
+    const peak: u64 = @max(s.pressure_window_peak, cur);
+    s.pressure_window_peak = cur;
+    return peak;
 }
 
 pub export fn rf_sched_stream_request_pull(s: *Scheduler, st: *Stream, now_ms: u64) callconv(.c) u8 {
@@ -1199,6 +1219,7 @@ const SimWorld = struct {
         try std.testing.expect(snap.pull_queue_depth <= snap.pull_queue_high_water);
         try std.testing.expectEqual(@as(u64, s.active_rev_waiters), snap.rev_waiters_active);
         try std.testing.expect(snap.rev_waiters_active <= snap.rev_waiters_high_water);
+        try std.testing.expect(s.pressure_window_peak >= @as(u64, s.active_connections) + @as(u64, s.active_streams));
 
         var qa_sum: u64 = 0;
         for (snap.queue_age_buckets) |b| qa_sum += b;
@@ -1511,6 +1532,12 @@ fn runOneSeed(seed: u64) !void {
         }
 
         world.drainReadyPulls();
+        if (step % 25 == 0) {
+            const cur_total: u64 = @as(u64, world.sched.active_connections) + @as(u64, world.sched.active_streams);
+            const peak = rf_sched_take_pressure_peak(&world.sched);
+            try std.testing.expect(peak >= cur_total);
+            try std.testing.expectEqual(cur_total, world.sched.pressure_window_peak);
+        }
         try world.verifyInvariants();
     }
 
@@ -1663,5 +1690,38 @@ test "lost-wake race, FIFO fairness, timer isolation, and OpenMetrics formatting
 
     _ = rf_sched_stream_close(&s, &st_rev, 0);
     _ = rf_sched_stream_close(&s, &st_timer, 0);
+    rf_sched_deinit(&s);
+}
+
+test "pressure window peak captures sub-interval bursts" {
+    var s: Scheduler = undefined;
+    const cfg: Config = .{
+        .max_connections = 64,
+        .max_jobs = 8,
+        .max_streams = 64,
+        .default_rev_hb_ms = 30_000,
+        .max_rev_hb_ms = 300_000,
+        .publish_global = 0,
+    };
+    rf_sched_init(&s, &cfg);
+
+    // Burst up to 3 connections + 2 streams (= 5) and tear all down before sweep tick.
+    try std.testing.expectEqual(@as(u8, 1), rf_sched_admit_conn(&s));
+    try std.testing.expectEqual(@as(u8, 1), rf_sched_admit_conn(&s));
+    try std.testing.expectEqual(@as(u8, 1), rf_sched_admit_conn(&s));
+    var st1: Stream = std.mem.zeroes(Stream);
+    var st2: Stream = std.mem.zeroes(Stream);
+    try std.testing.expectEqual(@as(u8, 1), rf_sched_stream_admit(&s, &st1, null, 1));
+    try std.testing.expectEqual(@as(u8, 1), rf_sched_stream_admit(&s, &st2, null, 3));
+
+    _ = rf_sched_stream_close(&s, &st1, 0);
+    _ = rf_sched_stream_close(&s, &st2, 0);
+    rf_sched_release_conn(&s);
+    rf_sched_release_conn(&s);
+    rf_sched_release_conn(&s);
+
+    // Current active is 0, yet the sweep window peak captures 5 and resets to 0.
+    try std.testing.expectEqual(@as(u64, 5), rf_sched_take_pressure_peak(&s));
+    try std.testing.expectEqual(@as(u64, 0), rf_sched_take_pressure_peak(&s));
     rf_sched_deinit(&s);
 }

@@ -22,3 +22,26 @@ The reference implementation uses Roc 0.1.0 and Zig 0.17.1. Acceptance concerns 
 | Protocol and reactor | Check ordinary fragmented input, trailers, pipelining and h2c. Compare libuv with a simulator-driven native reactor when matched profiles attribute an appreciable cost to the loop. |
 
 Sources: [basic-webserver](https://github.com/roc-lang/basic-webserver/tree/02929fa1bd41494e90960cdff0fa5bc46410e555), [Roux roadmap](https://github.com/Eldhus/roux/blob/bf4a65b25a0cfbe8095a87cabf8e004583a77681/README.md#the-road-ahead), [Fourneau roadmap](https://github.com/Eldhus/fourneau/blob/566c098bb28ff2bd24a45dee594910dcd47cc6c3/README.md#the-road-ahead).
+
+## Roux roadmap coverage
+
+The first published bullet contains uploads and file responses. The numbered list preserves the order of the eleven upstream bullets.
+
+1. **Uploads and file responses.** Raw and multipart staging use private files, bounded storage and request-scoped publication. `Web.file` serves an authorized relative path under the configured file root. Public assets and private downloads share range and validator handling. [Upload contract](upload.md) · [File exercise](../tests/files.py)
+2. **Baseline x86-64 musl.** The baseline release targets the original x86-64 instructions. A full-system guest checks CPU flags, start-up, binary requests and graceful shutdown. [Guest verifier](../tests/baseline/main.go)
+3. **Development inspector.** `/_dev` shows the serving generation, build diagnostics, route and template catalogs, SQLite schema, active streams and scheduler counters. Production builds omit the inspector. [Development listener](../tools/hot.py) · [Inspector exercise](../tests/reload.py)
+4. **Application shutdown.** Signals and application-initiated stop drain the listener, retire the app generation, invoke its shutdown hook and return the chosen exit code. The supervisor enforces drain and hook deadlines independently. [Lifecycle exercise](../tests/lifecycle.py)
+5. **Roc ledger transformations.** Schema startup invokes a content-hashed Roc row transform in the same SQLite transaction as the ledger step. Rehearsal exercises a private copy. [Upgrade and rollback exercise](../tests/transforms.py)
+6. **Nested SQL results.** Typed query generation checks JSON-shaped records, nested lists, nullable values and field-level errors against the declared shape. [Storage tests](../tests/storage_e2e.py)
+7. **SQL tag unions.** The typed query generator supports tagged values and validates the discriminator when decoding old or newly introduced variants. [Generator](../tools/db.py) · [Query fixtures](../tests/storage_example/queries.sql)
+8. **Roc hot reload.** Development builds load compiled generations into one process. In-flight requests and streams retain the generation they entered. Compatible edits to a hot template replace bytecode without re-running application startup. [Reload exercise](../tests/reload.py) · [Hot template exercise](../tests/view_hot_e2e.py)
+9. **Composable route data.** The generator composes route groups, checks ambiguous declarations, emits dispatch and typed reverse URLs, and reports errors against the source. [Route generator](../tools/routes.py) · [Authoring exercises](../tests/authoring_test.py)
+10. **Publication outside requests.** A database command can atomically append a durable revision. An application can publish through the same feed from its background work. Readers resume by epoch and revision, recheck authorization, and receive distinct gap or reset outcomes. [Live API](../platform/Live.roc) · [Lost-response and restart exercise](../tests/approvals.py)
+11. **Simulated SQLite storage.** An in-memory VFS models writes, sync boundaries and crashes. A separate fault suite exercises the native storage implementation using real files. The simulator checks atomicity of data and its corresponding revision across 1,000 seeded cuts. [Disk simulator](../tests/disk_sim.c) · [Storage exercise](../tests/storage_e2e.py)
+
+## Fourneau research coverage
+
+- **Static file comparisons.** Exercise identical bytes, range, cache revalidation and encoding across the framework, Caddy, Go FileServer and tower-http. [Benchmark and raw results](qualification.md)
+- **Differential protocol behavior.** Exercise concurrent H1, prior-knowledge H2, negotiated H2/TLS, fragmented requests, valid trailers, cancellation and response completion using independent clients on owned servers. [Transport exercise](../tests/transport_e2e.py) · [Cross-platform protocol check](../tests/protocols.py)
+- **Execution backend.** The shipping host runs the same Zig admission, timer and stream state machine under libuv and deterministic simulated completions. A second kernel backend is an evidence-gated experiment. The measured idle memory slope on Linux was below two KiB per connection or stream. [Scheduler simulation](../native/scheduler.zig) · [Measurements](qualification.md)
+- **Idle capacity.** Qualify 10,000, 100,000 and one million H1 connections and parked H2 event streams separately. Each result records the actual achieved count, probes, descriptors, resident memory and clean shutdown. [Capacity runner](../tests/capacity.py) · [Results](../bench/results/linux-heap-recovery.json)

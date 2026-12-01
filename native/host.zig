@@ -23,12 +23,14 @@ const Slice = extern struct {
     }
 };
 const Header = extern struct { name: Slice, value: Slice };
+const CancelToken = opaque {};
 const Request = extern struct {
     method: Slice,
     target: Slice,
     body: Slice,
     headers: ?[*]const Header,
     header_count: usize,
+    cancel: ?*CancelToken = null,
 };
 const Response = extern struct {
     status: c_uint = 500,
@@ -36,6 +38,7 @@ const Response = extern struct {
     headers: ?[*]Header = null,
     header_count: usize = 0,
     producer: ?*Producer = null,
+    route_class: u8 = 0,
 };
 const Pull = enum(c_int) { data, wait, end, fail, revision };
 const Producer = extern struct {
@@ -55,8 +58,10 @@ const Config = extern struct {
     max_jobs: c_uint,
     observe: ?*const fn (c_uint, u64, c_uint) callconv(.c) void = null,
     configure_tls: ?*const fn (*anyopaque) callconv(.c) void = null,
-    on_drain: ?*const fn () callconv(.c) void = &rf_drain_started,
+    on_drain: ?*const fn () callconv(.c) void = &onDrain,
     heap_pressure: ?*const fn (u64) callconv(.c) void = &rf_heap_pressure,
+    observe_detail: ?*const fn (*const anyopaque) callconv(.c) void = &rf_observe_event,
+    observe_flags: c_uint = 0,
 };
 
 const AppRequest = @typeInfo(@TypeOf(abi.rf_roc_respond)).@"fn".param_types[0].?;
@@ -71,8 +76,31 @@ const Api = struct {
     shutdown: @TypeOf(&abi.rf_roc_shutdown) = &abi.rf_roc_shutdown,
     advance: @TypeOf(&abi.rf_roc_advance) = &abi.rf_roc_advance,
     drop: @TypeOf(&abi.rf_roc_drop_source) = &abi.rf_roc_drop_source,
+    run_job: @TypeOf(&abi.rf_roc_run_job) = &abi.rf_roc_run_job,
+    drop_job: @TypeOf(&abi.rf_roc_drop_job) = &abi.rf_roc_drop_job,
 };
-const App = struct { api: Api, context: abi.RocBox };
+const JobsRunner = opaque {};
+const JobStepKind = enum(u32) {
+    @"continue" = 0,
+    stop = 1,
+    @"error" = 2,
+};
+const JobStepResult = extern struct {
+    kind: u32 = 0,
+    has_next_handle: u32 = 0,
+    delay_ms: u64 = 0,
+    next_handle: ?*anyopaque = null,
+    error_msg: [512]u8 = @splat(0),
+};
+comptime {
+    if (@offsetOf(JobStepResult, "kind") != 0) @compileError("JobStepResult.kind offset mismatch");
+    if (@offsetOf(JobStepResult, "has_next_handle") != 4) @compileError("JobStepResult.has_next_handle offset mismatch");
+    if (@offsetOf(JobStepResult, "delay_ms") != 8) @compileError("JobStepResult.delay_ms offset mismatch");
+    if (@offsetOf(JobStepResult, "next_handle") != 16) @compileError("JobStepResult.next_handle offset mismatch");
+}
+const JobExecFn = *const fn (*anyopaque, *anyopaque, u64, *JobStepResult) callconv(.c) void;
+const JobDropFn = *const fn (*anyopaque, *anyopaque) callconv(.c) void;
+const App = struct { api: Api, context: abi.RocBox, jobs: ?*JobsRunner = null };
 const Generation = opaque {};
 extern fn rf_heap_pressure(u64) callconv(.c) void;
 extern fn rf_drain_started() callconv(.c) void;
@@ -83,11 +111,132 @@ extern fn rf_generation_ref(*Generation) void;
 extern fn rf_generation_unref(*Generation) void;
 extern fn rf_generation_state(*Generation) *App;
 extern fn rf_generation_start() c_int;
+extern fn rf_generation_start_jobs() c_int;
 extern fn rf_generation_stop() void;
+extern fn rf_jobs_create(*anyopaque, JobExecFn, JobDropFn) ?*JobsRunner;
+extern fn rf_jobs_register(*JobsRunner, [*]const u8, usize, u64, *anyopaque) ?[*:0]const u8;
+extern fn rf_jobs_start(*JobsRunner) c_int;
+extern fn rf_jobs_stop(*JobsRunner) void;
+extern fn rf_jobs_destroy(*JobsRunner) void;
+extern fn rf_jobs_begin_drain() void;
 threadlocal var calling_api: Api = .{};
 threadlocal var initializing = false;
+threadlocal var initializing_app: ?*App = null;
 var rehearsing = false;
 threadlocal var active: ?*Generation = null;
+
+fn onDrain() callconv(.c) void {
+    rf_drain_started();
+    rf_jobs_begin_drain();
+}
+
+fn copySanitizedError(dst: *[512]u8, src: []const u8) void {
+    @memset(dst, 0);
+    const max_len: usize = dst.len - 1;
+    const truncated = src.len > max_len;
+    const copy_len: usize = if (truncated) max_len - 3 else src.len;
+    for (0..copy_len) |i| {
+        const c = src[i];
+        dst[i] = if (c == 0 or c == '\r' or c == '\n' or (c < 0x20 and c != '\t')) ' ' else c;
+    }
+    if (truncated) {
+        dst[copy_len] = '.';
+        dst[copy_len + 1] = '.';
+        dst[copy_len + 2] = '.';
+        dst[copy_len + 3] = 0;
+    } else {
+        dst[copy_len] = 0;
+    }
+}
+
+fn execJob(raw_app: *anyopaque, raw_handle: *anyopaque, tick: u64, out: *JobStepResult) callconv(.c) void {
+    const app: *App = @ptrCast(@alignCast(raw_app));
+    const handle: abi.RocErasedCallable = @ptrCast(raw_handle);
+    const prev_api = calling_api;
+    calling_api = app.api;
+    defer calling_api = prev_api;
+    const step = blk: {
+        var scope = LeaseContext{ .generation = @intFromPtr(app) };
+        scope.bind();
+        defer scope.finish();
+        break :blk app.api.run_job(handle, tick);
+    };
+    switch (step.tag) {
+        .ContinueJob => {
+            const payload = step.payload_continue_job();
+            out.* = .{
+                .kind = @backingInt(JobStepKind.@"continue"),
+                .has_next_handle = if (payload.job != null) 1 else 0,
+                .delay_ms = payload.delay_ms,
+                .next_handle = if (payload.job) |p| @ptrCast(p) else null,
+            };
+        },
+        .StopJob => {
+            out.* = .{
+                .kind = @backingInt(JobStepKind.stop),
+                .has_next_handle = 0,
+                .delay_ms = 0,
+                .next_handle = null,
+            };
+        },
+        .ErrorJob => {
+            const payload = step.payload_error_job();
+            defer payload.message.decref(&host);
+            out.* = .{
+                .kind = @backingInt(JobStepKind.@"error"),
+                .has_next_handle = if (payload.job != null) 1 else 0,
+                .delay_ms = 0,
+                .next_handle = if (payload.job) |p| @ptrCast(p) else null,
+            };
+            copySanitizedError(&out.error_msg, payload.message.asSlice());
+        },
+    }
+}
+
+fn dropJob(raw_app: *anyopaque, raw_handle: *anyopaque) callconv(.c) void {
+    const app: *App = @ptrCast(@alignCast(raw_app));
+    const handle: abi.RocErasedCallable = @ptrCast(raw_handle);
+    const prev_api = calling_api;
+    calling_api = app.api;
+    defer calling_api = prev_api;
+    app.api.drop_job(handle);
+}
+
+export fn rf_roc_schedule(name: abi.RocStr, initial_delay_ms: u64, job: abi.RocErasedCallable) callconv(.c) abi.RocStr {
+    defer name.decref(&host);
+    if (!initializing or initializing_app == null) {
+        if (job != null) calling_api.drop_job(job);
+        return .fromSlice("background jobs must be registered during init!", &host);
+    }
+    const app = initializing_app.?;
+    const raw_job: *anyopaque = @ptrCast(job orelse return .fromSlice("invalid background job handle", &host));
+    if (app.jobs == null) {
+        app.jobs = rf_jobs_create(@ptrCast(app), &execJob, &dropJob) orelse {
+            calling_api.drop_job(job);
+            return .fromSlice("out of memory", &host);
+        };
+    }
+    const slice = name.asSlice();
+    if (rf_jobs_register(app.jobs.?, slice.ptr, slice.len, initial_delay_ms, raw_job)) |err_msg| {
+        calling_api.drop_job(job);
+        return .fromSlice(std.mem.span(err_msg), &host);
+    }
+    return .empty();
+}
+
+export fn rf_app_start_jobs(app: *App) callconv(.c) c_int {
+    if (rehearsing) return 0;
+    if (app.jobs) |runner| {
+        return rf_jobs_start(runner);
+    }
+    return 0;
+}
+
+export fn rf_app_stop_jobs(app: *App) callconv(.c) void {
+    if (app.jobs) |runner| {
+        rf_jobs_stop(runner);
+    }
+}
 
 export fn rf_create_app(symbols: ?[*]*anyopaque) callconv(.c) ?*App {
     const api: Api = if (symbols) |v| .{
@@ -98,29 +247,61 @@ export fn rf_create_app(symbols: ?[*]*anyopaque) callconv(.c) ?*App {
         .drop = @ptrCast(@alignCast(v[4])),
         .transform = @ptrCast(@alignCast(v[5])),
         .drop_transform = @ptrCast(@alignCast(v[6])),
+        .run_job = @ptrCast(@alignCast(v[7])),
+        .drop_job = @ptrCast(@alignCast(v[8])),
     } else .{};
     const state = std.heap.c_allocator.create(App) catch return null;
+    state.* = .{ .api = api, .context = null, .jobs = null };
     const prev_api = calling_api;
+    const prev_init_app = initializing_app;
     calling_api = api;
-    defer calling_api = prev_api;
+    initializing_app = state;
+    defer {
+        calling_api = prev_api;
+        initializing_app = prev_init_app;
+    }
     initializing = true;
     defer initializing = false;
-    const init = api.init();
+    const init = blk: {
+        var scope = LeaseContext{ .generation = @intFromPtr(state) };
+        scope.bind();
+        defer scope.finish();
+        break :blk api.init();
+    };
     if (init.tag == .Err) {
         const message = init.payload_err();
         defer message.decref(&host);
         std.debug.print("init failed: {s}\n", .{message.asSlice()});
+        if (state.jobs) |runner| {
+            rf_jobs_destroy(runner);
+            state.jobs = null;
+        }
         std.heap.c_allocator.destroy(state);
         return null;
     }
-    state.* = .{ .api = api, .context = init.payload_ok() };
+    state.context = init.payload_ok();
+    if (rehearsing) {
+        if (state.jobs) |runner| {
+            rf_jobs_destroy(runner);
+            state.jobs = null;
+        }
+    }
     return state;
 }
 export fn rf_destroy_app(app: *App) callconv(.c) void {
+    if (app.jobs) |runner| {
+        rf_jobs_destroy(runner);
+        app.jobs = null;
+    }
     const prev = calling_api;
     calling_api = app.api;
     defer calling_api = prev;
-    app.api.shutdown(app.context);
+    {
+        var scope = LeaseContext{ .generation = @intFromPtr(app) };
+        scope.bind();
+        defer scope.finish();
+        app.api.shutdown(app.context);
+    }
     std.heap.c_allocator.destroy(app);
 }
 
@@ -133,7 +314,44 @@ extern fn getenv([*:0]const u8) ?[*:0]const u8;
 extern fn rf_optional([*:0]const u8, [*:0]const u8) ?[*:0]u8;
 extern fn rf_view([*:0]const u8, [*:0]const u8) ?[*:0]u8;
 extern fn rf_view_shutdown() void;
+extern fn rf_inbound_effect([*:0]const u8, [*:0]const u8) ?[*:0]u8;
+extern fn rf_feed_call_scoped(u64, [*:0]const u8, [*:0]const u8) ?[*:0]u8;
+extern fn rf_feed_on_commit() void;
+extern fn rf_feed_invalidate() void;
+extern fn rf_feed_shutdown() void;
 extern fn rf_upload_effect(?*anyopaque, [*:0]const u8, [*:0]const u8) ?[*:0]u8;
+extern fn rf_storage_scope_enter(u64) u64;
+extern fn rf_storage_scope_leave(u64) void;
+extern fn rf_storage_abort_scope(u64) callconv(.c) void;
+extern fn rf_storage_scope_has_lease() c_int;
+extern fn rf_cancel_is_canceled(?*const CancelToken) c_int;
+extern fn rf_cancel_current() ?*CancelToken;
+extern fn rf_cancel_attach_hook(?*CancelToken, *const fn (u64) callconv(.c) void, u64) c_int;
+extern fn rf_cancel_detach_hook(?*CancelToken, u64) void;
+threadlocal var lease_context: ?*LeaseContext = null;
+const LeaseContext = struct {
+    generation: u64,
+    id: u64 = 0,
+    cancel: ?*CancelToken = null,
+    previous: ?*LeaseContext = null,
+
+    fn bind(self: *LeaseContext) void {
+        self.previous = lease_context;
+        lease_context = self;
+    }
+    fn isCanceled(self: *const LeaseContext) bool {
+        return self.cancel != null and rf_cancel_is_canceled(self.cancel) != 0;
+    }
+    fn finish(self: *LeaseContext) void {
+        if (self.id != 0) {
+            if (self.cancel) |tok| rf_cancel_detach_hook(tok, self.id);
+            rf_storage_scope_leave(self.id);
+            self.id = 0;
+        }
+        lease_context = self.previous;
+    }
+};
+
 extern fn rf_data_call([*:0]const u8, [*:0]const u8) ?[*:0]u8;
 extern fn rf_effect([*:0]const u8, [*:0]const u8) ?[*:0]u8;
 
@@ -167,17 +385,84 @@ fn perform(operation: []const u8, argument: []const u8) !abi.RocStr {
     if (rehearsing and !std.mem.eql(u8, operation, "env.get") and
         (!std.mem.startsWith(u8, operation, "db.") or std.mem.eql(u8, operation, "db.backup") or std.mem.eql(u8, operation, "db.restore")))
         return abi.RocStr.fromSlice("{\"error\":\"effect unavailable during migration rehearsal\"}", &host);
+    if (std.mem.startsWith(u8, operation, "db.")) {
+        const transactional = std.mem.startsWith(u8, operation, "db.tx_");
+        if (lease_context) |scope| {
+            if (scope.isCanceled()) {
+                if (transactional and !std.mem.eql(u8, operation, "db.tx_rollback")) {
+                    return .fromSlice("{\"error\":\"lease_canceled: request was canceled by client\"}", &host);
+                }
+                if (std.mem.eql(u8, operation, "db.command") or
+                    std.mem.eql(u8, operation, "db.exec") or
+                    std.mem.eql(u8, operation, "db.ingest"))
+                {
+                    return .fromSlice("{\"error\":\"request_canceled: request was canceled by client\"}", &host);
+                }
+            }
+            if (transactional and scope.id == 0) {
+                scope.id = rf_storage_scope_enter(scope.generation);
+                if (scope.id == 0) return error.OutOfMemory;
+                if (scope.cancel) |tok| {
+                    if (rf_cancel_attach_hook(tok, &rf_storage_abort_scope, scope.id) == 0) {
+                        rf_storage_scope_leave(scope.id);
+                        scope.id = 0;
+                        return .fromSlice("{\"error\":\"lease_canceled: request was canceled by client\"}", &host);
+                    }
+                }
+            } else if (!transactional and scope.id != 0 and
+                !std.mem.eql(u8, operation, "db.info") and !std.mem.eql(u8, operation, "db.ping") and
+                rf_storage_scope_has_lease() != 0)
+            {
+                return .fromSlice("{\"error\":\"lease_conflict: use the active transaction for this operation\"}", &host);
+            }
+        } else if (transactional) {
+            return .fromSlice("{\"error\":\"lease_conflict: missing application scope\"}", &host);
+        }
+    }
     const allocator = std.heap.c_allocator;
     const op = try allocator.dupeSentinel(u8, operation, 0);
     defer allocator.free(op);
     const json = try allocator.dupeSentinel(u8, argument, 0);
     defer allocator.free(json);
-    const reply = (if (std.mem.startsWith(u8, op, "db.")) rf_data_call(op.ptr, json.ptr) else if (std.mem.startsWith(u8, op, "passkeys.")) rf_optional(op.ptr, json.ptr) else if (std.mem.startsWith(u8, op, "view.")) rf_view(op.ptr, json.ptr) else if (std.mem.startsWith(u8, op, "upload.")) rf_upload_effect(null, op.ptr, json.ptr) else rf_effect(op.ptr, json.ptr)) orelse return error.OutOfMemory;
+    const raw = if (std.mem.startsWith(u8, op, "db."))
+        rf_data_call(op.ptr, json.ptr)
+    else if (std.mem.startsWith(u8, op, "feed."))
+        rf_feed_call_scoped(if (lease_context) |scope| scope.generation else 0, op.ptr, json.ptr)
+    else if (std.mem.startsWith(u8, op, "inbound."))
+        rf_inbound_effect(op.ptr, json.ptr)
+    else if (std.mem.startsWith(u8, op, "upload."))
+        rf_upload_effect(null, op.ptr, json.ptr)
+    else if (std.mem.startsWith(u8, op, "passkeys."))
+        rf_optional(op.ptr, json.ptr)
+    else if (std.mem.startsWith(u8, op, "view."))
+        rf_view(op.ptr, json.ptr)
+    else
+        rf_effect(op.ptr, json.ptr);
+    const reply = raw orelse return error.OutOfMemory;
     defer free(reply);
     const result = std.mem.span(reply);
-    if (std.mem.startsWith(u8, result, "{\"ok\":") and
-        (std.mem.eql(u8, op, "db.command") or std.mem.eql(u8, op, "db.ingest") or std.mem.eql(u8, op, "db.restore") or std.mem.eql(u8, op, "db.prune_events")))
-        rf_notify_commit();
+    if (std.mem.eql(u8, op, "db.tx_begin") and std.mem.startsWith(u8, result, "{\"ok\":")) {
+        if (lease_context) |scope| {
+            if (scope.isCanceled()) {
+                if (scope.id != 0) {
+                    if (scope.cancel) |tok| rf_cancel_detach_hook(tok, scope.id);
+                    rf_storage_scope_leave(scope.id);
+                    scope.id = 0;
+                }
+                return .fromSlice("{\"error\":\"lease_canceled: request was canceled by client\"}", &host);
+            }
+        }
+    }
+    if (std.mem.startsWith(u8, result, "{\"ok\":")) {
+        const resets_feed = std.mem.eql(u8, op, "db.restore") or std.mem.eql(u8, op, "db.prune_events") or std.mem.eql(u8, op, "db.migrate");
+        if (resets_feed) rf_feed_invalidate();
+        const committed = resets_feed or std.mem.eql(u8, op, "db.command") or std.mem.eql(u8, op, "db.exec") or std.mem.eql(u8, op, "db.ingest") or
+            (std.mem.eql(u8, op, "db.tx_commit") and std.mem.indexOf(u8, result, "\"mode\":\"write\"") != null);
+        if (committed) {
+            rf_feed_on_commit();
+            rf_notify_commit();
+        }
+    }
     return abi.RocStr.fromSlice(result, &host);
 }
 
@@ -239,13 +524,22 @@ const EventStream = struct {
     producer: ?*Producer = null,
 
     fn advance(self: *EventStream) !void {
+        const stream_cancel = rf_cancel_current();
+        if (stream_cancel != null and rf_cancel_is_canceled(stream_cancel) != 0) {
+            return error.StreamCanceled;
+        }
         self.epoch = rf_wake_epoch();
         self.has_source = false;
         self.generation +%= 1;
         const prev = calling_api;
         calling_api = rf_generation_state(self.owner).api;
         defer calling_api = prev;
-        const step = rf_generation_state(self.owner).api.advance(self.source, self.generation);
+        const step = blk: {
+            var scope = LeaseContext{ .generation = @intFromPtr(self.owner), .cancel = stream_cancel };
+            scope.bind();
+            defer scope.finish();
+            break :blk rf_generation_state(self.owner).api.advance(self.source, self.generation);
+        };
         switch (step.tag) {
             .EndToHost => {},
             .ErrorToHost => {
@@ -365,9 +659,16 @@ extern fn rf_notify_commit() void;
 extern fn rf_public_request(*const Request, *Response) c_int;
 extern fn rf_private_file(*const Request, *Response, [*]const u8, usize) void;
 extern fn rf_prepare_response(*const Request, *Response) void;
-extern fn rf_observe(c_uint, u64, c_uint) callconv(.c) void;
+extern fn rf_observe_event(*const anyopaque) callconv(.c) void;
+extern fn rf_observe_flags() c_uint;
+extern fn rf_observe_shutdown() void;
 
 fn dispatch(req: *const Request, res: *Response) callconv(.c) void {
+    const req_cancel = req.cancel orelse rf_cancel_current();
+    if (req_cancel != null and rf_cancel_is_canceled(req_cancel) != 0) {
+        res.* = .{ .status = 499 };
+        return;
+    }
     if (!validHead(req)) {
         res.* = .{ .status = 400 };
         return;
@@ -390,8 +691,17 @@ fn dispatch(req: *const Request, res: *Response) callconv(.c) void {
     calling_api = app.api;
     defer calling_api = prev;
     abi.increfBox(app.context, 1);
-    const reply = app.api.respond(toApp(req), app.context);
+    const reply = blk: {
+        var scope = LeaseContext{ .generation = @intFromPtr(gen), .cancel = req_cancel };
+        scope.bind();
+        defer scope.finish();
+        break :blk app.api.respond(toApp(req), app.context);
+    };
     defer reply.decref(&host);
+    if (req_cancel != null and rf_cancel_is_canceled(req_cancel) != 0) {
+        res.* = .{ .status = 499 };
+        return;
+    }
     res.* = copyResponse(reply) catch {
         res.* = .{};
         return;
@@ -527,8 +837,10 @@ export fn rf_roc_configure(address: abi.RocStr, port: u16, connections: u32, job
 fn run() !c_int {
     host = abi.makeRocHost(&env);
     defer rf_guard_finished();
+    defer rf_observe_shutdown();
     defer rf_effect_pool_stop();
     defer rf_view_shutdown();
+    defer rf_feed_shutdown();
     if (getenv("ROC_WEB_REHEARSE")) |value| {
         if (std.mem.eql(u8, std.mem.span(value), "1")) {
             const temp = rf_rehearse_prepare() orelse return error.CannotCopyDatabase;
@@ -545,7 +857,7 @@ fn run() !c_int {
     }
     defer rf_data_stop();
     var cfg: Config = .{
-        .observe = rf_observe,
+        .observe_flags = rf_observe_flags(),
         .address = getenv("ROC_WEB_ADDRESS") orelse "127.0.0.1",
         .port = try number(u16, "ROC_WEB_PORT", 8080),
         .certificate = getenv("ROC_WEB_CERT"),
@@ -587,6 +899,7 @@ fn run() !c_int {
         cfg.max_body_bytes = try number(usize, "ROC_WEB_BODY_BYTES", d.bytes);
     }
     listening = true;
+    if (rf_generation_start_jobs() != 0) return error.BackgroundJobsFailed;
     const result = rf_serve(&cfg, dispatch);
     const requested = exit_code.load(.acquire);
     return if (result == 0 and requested >= 0) requested else result;
