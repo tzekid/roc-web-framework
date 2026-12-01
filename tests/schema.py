@@ -40,5 +40,19 @@ def main():
         backups=list((tmp/"queue.db.before-ledger").glob("backup-*"));assert backups
         assert any(sqlite3.connect(p).execute("SELECT sql FROM sqlite_schema WHERE name='item'").fetchone()[0]==initial.rstrip(";") for p in backups)
         with sqlite3.connect(file) as db:assert db.execute("SELECT count(*) FROM item").fetchone()==(2,)
+        backup_dir = tmp / "queue.db.before-ledger"
+        unrelated = backup_dir / "backup-operator.sqlite3"
+        unrelated.write_bytes(b"keep")
+        for value in range(7):
+            ledger += f"\nUPDATE item SET priority={value};"
+            assert apply(changed, ledger) is None
+        published = [p for p in backup_dir.glob("backup-*.sqlite3") if p != unrelated]
+        assert len(published) == 4 and unrelated.read_bytes() == b"keep"
+        priorities = []
+        for backup in sorted(published):
+            with sqlite3.connect(backup) as snapshot:
+                assert snapshot.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                priorities.append(snapshot.execute("SELECT max(priority) FROM item").fetchone()[0])
+        assert priorities == [2,3,4,5],priorities
         print("Declarative migration, protected rename, rollback, backup and AUTOINCREMENT preservation passed.")
 if __name__=="__main__":main()

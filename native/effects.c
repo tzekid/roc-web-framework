@@ -2073,6 +2073,9 @@ static bool rf_valid_header_value(const char *s, size_t len) {
     return true;
 }
 
+#include "http_pool.h"
+void rf_effect_pool_stop(void){rf_http_pool_close();}
+
 static char *rf_op_http_request(const rf_json *req) {
     rf_curl_ensure_init();
     if (rf_curl_init_rc != CURLE_OK) {
@@ -2206,13 +2209,17 @@ static char *rf_op_http_request(const rf_json *req) {
         req_headers = next;
     }
 
-    CURL *curl = curl_easy_init();
+    uint64_t queue_start=uv_hrtime();
+    CURL *curl = rf_http_take(queue_start+timeout_ms*1000000ull);
     if (!curl) {
         curl_slist_free_all(req_headers);
         free(req_body);
-        return rf_err_fmt("network_error", "curl_easy_init failed");
+        return rf_err_fmt("limit_exceeded", "HTTP client admission deadline or queue limit");
     }
 
+    uint64_t queued_ms=(uv_hrtime()-queue_start)/1000000ull;
+    if(queued_ms>=timeout_ms){rf_http_put(curl);curl_slist_free_all(req_headers);free(req_body);return rf_err_fmt("timeout","HTTP admission deadline");}
+    timeout_ms-=queued_ms;
     int64_t start_ns = rf_monotonic_ns();
     rf_http_sink sink;
     memset(&sink, 0, sizeof(sink));
@@ -2223,6 +2230,7 @@ static char *rf_op_http_request(const rf_json *req) {
     char errbuf[CURL_ERROR_SIZE];
     errbuf[0] = '\0';
 
+    curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 4L);
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1L);
@@ -2231,6 +2239,11 @@ static char *rf_op_http_request(const rf_json *req) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeout_ms);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, follow_redirects ? 1L : 0L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, follow_redirects ? (long)max_redirects : 0L);
+#if defined(CURLSSLOPT_NATIVE_CA) && (defined(_WIN32) || defined(__APPLE__))
+    curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
+#endif
+    const char *trusted_ca=getenv("ROC_WEB_CA_BUNDLE");
+    if(trusted_ca&&*trusted_ca)curl_easy_setopt(curl,CURLOPT_CAINFO,trusted_ca);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
 #if LIBCURL_VERSION_NUM >= 0x075500
@@ -2273,7 +2286,7 @@ static char *rf_op_http_request(const rf_json *req) {
 
     char *eff_url_copy = eff_url ? rf_strdup(eff_url) : rf_strdup(url);
 
-    curl_easy_cleanup(curl);
+    rf_http_put(curl);
     curl_slist_free_all(req_headers);
     free(req_body);
 

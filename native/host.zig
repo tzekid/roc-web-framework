@@ -2,6 +2,10 @@ const std = @import("std");
 const acme = @import("acme/client.zig");
 const abi = @import("roc_platform_abi.zig");
 
+comptime {
+    _ = @import("scheduler.zig");
+}
+
 pub const std_options: std.Options = .{ .allow_stack_tracing = false };
 const Slice = extern struct {
     ptr: ?[*]const u8 = null,
@@ -51,13 +55,17 @@ const Config = extern struct {
     max_jobs: c_uint,
     observe: ?*const fn (c_uint, u64, c_uint) callconv(.c) void = null,
     configure_tls: ?*const fn (*anyopaque) callconv(.c) void = null,
+    on_drain: ?*const fn () callconv(.c) void = &rf_drain_started,
+    heap_pressure: ?*const fn (u64) callconv(.c) void = &rf_heap_pressure,
 };
 
 const AppRequest = @typeInfo(@TypeOf(abi.rf_roc_respond)).@"fn".param_types[0].?;
 const AppResponse = @typeInfo(@TypeOf(abi.rf_roc_respond)).@"fn".return_type.?;
-var env: abi.RocEnv = .{ .allocator = std.heap.smp_allocator, .roc_io = .default() };
+var env: abi.RocEnv = .{ .allocator = std.heap.c_allocator, .roc_io = .default() };
 var host: abi.RocHost = undefined;
 const Api = struct {
+    transform: @TypeOf(&abi.rf_roc_transform) = &abi.rf_roc_transform,
+    drop_transform: @TypeOf(&abi.rf_roc_drop_transform) = &abi.rf_roc_drop_transform,
     init: @TypeOf(&abi.rf_roc_init) = &abi.rf_roc_init,
     respond: @TypeOf(&abi.rf_roc_respond) = &abi.rf_roc_respond,
     shutdown: @TypeOf(&abi.rf_roc_shutdown) = &abi.rf_roc_shutdown,
@@ -66,12 +74,17 @@ const Api = struct {
 };
 const App = struct { api: Api, context: abi.RocBox };
 const Generation = opaque {};
+extern fn rf_heap_pressure(u64) callconv(.c) void;
+extern fn rf_drain_started() callconv(.c) void;
+extern fn rf_hook_started() void;
+extern fn rf_guard_finished() void;
 extern fn rf_generation_acquire() ?*Generation;
 extern fn rf_generation_ref(*Generation) void;
 extern fn rf_generation_unref(*Generation) void;
 extern fn rf_generation_state(*Generation) *App;
 extern fn rf_generation_start() c_int;
 extern fn rf_generation_stop() void;
+threadlocal var calling_api: Api = .{};
 threadlocal var initializing = false;
 var rehearsing = false;
 threadlocal var active: ?*Generation = null;
@@ -83,8 +96,13 @@ export fn rf_create_app(symbols: ?[*]*anyopaque) callconv(.c) ?*App {
         .shutdown = @ptrCast(@alignCast(v[2])),
         .advance = @ptrCast(@alignCast(v[3])),
         .drop = @ptrCast(@alignCast(v[4])),
+        .transform = @ptrCast(@alignCast(v[5])),
+        .drop_transform = @ptrCast(@alignCast(v[6])),
     } else .{};
     const state = std.heap.c_allocator.create(App) catch return null;
+    const prev_api = calling_api;
+    calling_api = api;
+    defer calling_api = prev_api;
     initializing = true;
     defer initializing = false;
     const init = api.init();
@@ -99,6 +117,9 @@ export fn rf_create_app(symbols: ?[*]*anyopaque) callconv(.c) ?*App {
     return state;
 }
 export fn rf_destroy_app(app: *App) callconv(.c) void {
+    const prev = calling_api;
+    calling_api = app.api;
+    defer calling_api = prev;
     app.api.shutdown(app.context);
     std.heap.c_allocator.destroy(app);
 }
@@ -109,7 +130,11 @@ extern fn malloc(usize) ?*anyopaque;
 extern fn calloc(usize, usize) ?*anyopaque;
 extern fn free(?*anyopaque) void;
 extern fn getenv([*:0]const u8) ?[*:0]const u8;
-extern fn rf_storage([*:0]const u8, [*:0]const u8) ?[*:0]u8;
+extern fn rf_optional([*:0]const u8, [*:0]const u8) ?[*:0]u8;
+extern fn rf_view([*:0]const u8, [*:0]const u8) ?[*:0]u8;
+extern fn rf_view_shutdown() void;
+extern fn rf_upload_effect(?*anyopaque, [*:0]const u8, [*:0]const u8) ?[*:0]u8;
+extern fn rf_data_call([*:0]const u8, [*:0]const u8) ?[*:0]u8;
 extern fn rf_effect([*:0]const u8, [*:0]const u8) ?[*:0]u8;
 
 export fn roc_alloc(size: usize, alignment: usize) callconv(.c) *anyopaque {
@@ -147,11 +172,11 @@ fn perform(operation: []const u8, argument: []const u8) !abi.RocStr {
     defer allocator.free(op);
     const json = try allocator.dupeSentinel(u8, argument, 0);
     defer allocator.free(json);
-    const reply = (if (std.mem.startsWith(u8, op, "db.")) rf_storage(op.ptr, json.ptr) else rf_effect(op.ptr, json.ptr)) orelse return error.OutOfMemory;
+    const reply = (if (std.mem.startsWith(u8, op, "db.")) rf_data_call(op.ptr, json.ptr) else if (std.mem.startsWith(u8, op, "passkeys.")) rf_optional(op.ptr, json.ptr) else if (std.mem.startsWith(u8, op, "view.")) rf_view(op.ptr, json.ptr) else if (std.mem.startsWith(u8, op, "upload.")) rf_upload_effect(null, op.ptr, json.ptr) else rf_effect(op.ptr, json.ptr)) orelse return error.OutOfMemory;
     defer free(reply);
     const result = std.mem.span(reply);
     if (std.mem.startsWith(u8, result, "{\"ok\":") and
-        (std.mem.eql(u8, op, "db.command") or std.mem.eql(u8, op, "db.restore") or std.mem.eql(u8, op, "db.prune_events")))
+        (std.mem.eql(u8, op, "db.command") or std.mem.eql(u8, op, "db.ingest") or std.mem.eql(u8, op, "db.restore") or std.mem.eql(u8, op, "db.prune_events")))
         rf_notify_commit();
     return abi.RocStr.fromSlice(result, &host);
 }
@@ -217,6 +242,9 @@ const EventStream = struct {
         self.epoch = rf_wake_epoch();
         self.has_source = false;
         self.generation +%= 1;
+        const prev = calling_api;
+        calling_api = rf_generation_state(self.owner).api;
+        defer calling_api = prev;
         const step = rf_generation_state(self.owner).api.advance(self.source, self.generation);
         switch (step.tag) {
             .EndToHost => {},
@@ -316,10 +344,18 @@ fn discardPlan() void {
 }
 
 export fn rf_roc_stream(source: abi.RocErasedCallable) callconv(.c) void {
+    if (active == null) {
+        calling_api.drop(source);
+        return;
+    }
     discardPlan();
     response_plan = .{ .events = source };
 }
 export fn rf_roc_file(path: abi.RocStr) callconv(.c) void {
+    if (active == null) {
+        path.decref(&host);
+        return;
+    }
     discardPlan();
     response_plan = .{ .file = path };
 }
@@ -347,8 +383,12 @@ fn dispatch(req: *const Request, res: *Response) callconv(.c) void {
         active = null;
         rf_generation_unref(gen);
     }
+    defer requestStopAfterReply();
     defer discardPlan();
     const app = rf_generation_state(gen);
+    const prev = calling_api;
+    calling_api = app.api;
+    defer calling_api = prev;
     abi.increfBox(app.context, 1);
     const reply = app.api.respond(toApp(req), app.context);
     defer reply.decref(&host);
@@ -383,7 +423,7 @@ fn acmeOptions() !?acme.Options {
     const dns = getenv("ROC_WEB_ACME_DOMAIN") orelse return error.MissingAcmeName;
     const state = getenv("ROC_WEB_ACME_STATE") orelse return error.MissingAcmeDirectory;
     if (!std.mem.startsWith(u8, std.mem.span(directory), "https://")) return error.AcmeRequiresHttps;
-    return .{ .directory_url = std.mem.span(directory), .identifier = .{ .dns = std.mem.span(dns) }, .state_dir = std.mem.span(state), .http_port = try number(u16, "ROC_WEB_ACME_HTTP_PORT", 80), .ca_bundle_path = if (getenv("ROC_WEB_ACME_CA")) |v| std.mem.span(v) else null };
+    return .{ .directory_url = std.mem.span(directory), .profile = if (getenv("ROC_WEB_ACME_PROFILE")) |v| std.mem.span(v) else null, .identifier = .{ .dns = std.mem.span(dns) }, .state_dir = std.mem.span(state), .http_port = try number(u16, "ROC_WEB_ACME_HTTP_PORT", 80), .ca_bundle_path = if (getenv("ROC_WEB_ACME_CA")) |v| std.mem.span(v) else null };
 }
 fn refresh() !void {
     const options = (try acmeOptions()) orelse return;
@@ -403,8 +443,36 @@ extern fn rf_schema_apply([*:0]const u8, [*:0]const u8) ?[*:0]u8;
 extern fn sqlite3_free(?*anyopaque) void;
 extern fn rf_rehearse_prepare() ?[*:0]u8;
 extern fn rf_rehearse_end([*:0]u8) void;
-extern fn rf_storage_shutdown() void;
+extern fn rf_data_stop() void;
+extern fn rf_effect_pool_stop() void;
+const Mapper = struct { function: abi.RocErasedCallable, api: Api };
+const MapCallback = *const fn (*Mapper, [*:0]const u8, [*:0]const u8, *c_int) callconv(.c) ?[*:0]u8;
+extern fn rf_schema_apply_mapped([*:0]const u8, [*:0]const u8, ?*Mapper, ?MapCallback) ?[*:0]u8;
+fn mapRow(mapper: *Mapper, name: [*:0]const u8, row: [*:0]const u8, ok: *c_int) callconv(.c) ?[*:0]u8 {
+    abi.increfErasedCallable(mapper.function, 1);
+    const result = mapper.api.transform(mapper.function, .fromSlice(std.mem.span(name), &host), .fromSlice(std.mem.span(row), &host));
+    const text = if (result.tag == .Ok) result.payload_ok() else result.payload_err();
+    defer text.decref(&host);
+    const b = text.asSlice();
+    ok.* = @intFromBool(result.tag == .Ok);
+    if (b.len > 8 * 1024 * 1024 or std.mem.indexOfScalar(u8, b, 0) != null) {
+        ok.* = 0;
+        return null;
+    }
+    const ptr: [*]u8 = @ptrCast(malloc(b.len + 1) orelse return null);
+    @memcpy(ptr[0..b.len], b);
+    ptr[b.len] = 0;
+    return @ptrCast(ptr);
+}
+export fn rf_roc_schema_map(ddl: abi.RocStr, ledger: abi.RocStr, callback: abi.RocErasedCallable) callconv(.c) abi.RocStr {
+    var m: Mapper = .{ .function = callback, .api = calling_api };
+    defer m.api.drop_transform(callback);
+    return applySchema(ddl, ledger, &m);
+}
 export fn rf_roc_schema(ddl: abi.RocStr, ledger: abi.RocStr) callconv(.c) abi.RocStr {
+    return applySchema(ddl, ledger, null);
+}
+fn applySchema(ddl: abi.RocStr, ledger: abi.RocStr, m: ?*Mapper) abi.RocStr {
     defer ddl.decref(&host);
     defer ledger.decref(&host);
     if (!initializing) return .fromSlice("schema migrations must run in init!", &host);
@@ -414,17 +482,59 @@ export fn rf_roc_schema(ddl: abi.RocStr, ledger: abi.RocStr) callconv(.c) abi.Ro
     defer alloc.free(d);
     const l = alloc.dupeSentinel(u8, ledger.asSlice(), 0) catch return .fromSlice("out of memory", &host);
     defer alloc.free(l);
-    const err = rf_schema_apply(d.ptr, l.ptr) orelse return .empty();
+    const err = rf_schema_apply_mapped(d.ptr, l.ptr, m, if (m != null) &mapRow else null) orelse return .empty();
     defer sqlite3_free(err);
     return .fromSlice(std.mem.span(err), &host);
 }
+const AppDefaults = struct {
+    address: [:0]u8,
+    port: u16,
+    connections: u32,
+    jobs: u32,
+    bytes: usize,
+};
+var app_defaults: ?AppDefaults = null;
+var listening = false;
+var exit_code = std.atomic.Value(i32).init(-1);
+threadlocal var finish_code: ?u8 = null;
+extern fn rf_request_stop() void;
+export fn rf_roc_stop(code: u8) callconv(.c) void {
+    if (active != null) finish_code = code;
+}
+fn requestStopAfterReply() void {
+    if (finish_code) |code| {
+        if (exit_code.cmpxchgStrong(-1, code, .acq_rel, .acquire) == null) rf_request_stop();
+        finish_code = null;
+    }
+}
+export fn rf_roc_configure(address: abi.RocStr, port: u16, connections: u32, jobs: u32, body: u64) callconv(.c) abi.RocStr {
+    defer address.decref(&host);
+    if (!initializing) return .fromSlice("configure the listener during init!", &host);
+    const value = address.asSlice();
+    if (value.len == 0 or value.len > 255 or std.mem.indexOfScalar(u8, value, 0) != null or connections == 0 or jobs == 0 or body > std.math.maxInt(usize))
+        return .fromSlice("invalid listener settings", &host);
+    if (listening) {
+        const d = app_defaults orelse return .fromSlice("restart to change listener settings", &host);
+        if (d.port != port or d.connections != connections or d.jobs != jobs or d.bytes != body or !std.mem.eql(u8, d.address, value))
+            return .fromSlice("restart to change listener settings", &host);
+        return .empty();
+    }
+    const owned = std.heap.c_allocator.dupeSentinel(u8, value, 0) catch return .fromSlice("out of memory", &host);
+    if (app_defaults) |old| std.heap.c_allocator.free(old.address);
+    app_defaults = .{ .address = owned, .port = port, .connections = connections, .jobs = jobs, .bytes = @intCast(body) };
+    return .empty();
+}
 fn run() !c_int {
     host = abi.makeRocHost(&env);
+    defer rf_guard_finished();
+    defer rf_effect_pool_stop();
+    defer rf_view_shutdown();
     if (getenv("ROC_WEB_REHEARSE")) |value| {
         if (std.mem.eql(u8, std.mem.span(value), "1")) {
             const temp = rf_rehearse_prepare() orelse return error.CannotCopyDatabase;
             defer rf_rehearse_end(temp);
-            defer rf_storage_shutdown();
+            defer rf_data_stop();
+
             rehearsing = true;
             defer rehearsing = false;
             if (rf_generation_start() != 0) return 1;
@@ -433,6 +543,7 @@ fn run() !c_int {
             return 0;
         }
     }
+    defer rf_data_stop();
     var cfg: Config = .{
         .observe = rf_observe,
         .address = getenv("ROC_WEB_ADDRESS") orelse "127.0.0.1",
@@ -452,8 +563,8 @@ fn run() !c_int {
     if (options) |opt| {
         if (cfg.certificate != null) return error.ConflictingTlsConfiguration;
         try refresh();
-        cert_path = try std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}/cert.pem", .{opt.state_dir}, 0);
-        key_path = try std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}/key.pem", .{opt.state_dir}, 0);
+        cert_path = try std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}/identity.pem", .{opt.state_dir}, 0);
+        key_path = try std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}/identity.pem", .{opt.state_dir}, 0);
         cfg.certificate = cert_path.?.ptr;
         cfg.private_key = key_path.?.ptr;
     }
@@ -463,8 +574,22 @@ fn run() !c_int {
     }
     defer if (cfg.certificate != null) rf_cert_stop();
     if (rf_generation_start() != 0) return 1;
-    defer rf_generation_stop();
-    return rf_serve(&cfg, dispatch);
+    defer {
+        rf_hook_started();
+        rf_generation_stop();
+    }
+    defer if (app_defaults) |d| std.heap.c_allocator.free(d.address);
+    if (app_defaults) |d| {
+        cfg.address = getenv("ROC_WEB_ADDRESS") orelse d.address.ptr;
+        cfg.port = try number(u16, "ROC_WEB_PORT", d.port);
+        cfg.max_connections = try number(c_uint, "ROC_WEB_CONNECTIONS", d.connections);
+        cfg.max_jobs = try number(c_uint, "ROC_WEB_JOBS", d.jobs);
+        cfg.max_body_bytes = try number(usize, "ROC_WEB_BODY_BYTES", d.bytes);
+    }
+    listening = true;
+    const result = rf_serve(&cfg, dispatch);
+    const requested = exit_code.load(.acquire);
+    return if (result == 0 and requested >= 0) requested else result;
 }
 
 export fn main() callconv(.c) c_int {
@@ -512,9 +637,29 @@ export fn rf_roc_unhex(text: abi.RocStr) callconv(.c) Bytes {
     const input = text.asSlice();
     if (input.len % 2 != 0) return .empty();
     const data = Bytes.allocate(input.len / 2, &host);
-    for (@constCast(data.items()), 0..) |*b, i| b.* = std.fmt.parseInt(u8, input[2 * i ..][0..2], 16) catch {
-        data.decref(&host);
-        return .empty();
-    };
+    for (@constCast(data.items()), 0..) |*b, i| {
+        const hi = std.fmt.charToDigit(input[2 * i], 16) catch {
+            data.decref(&host);
+            return .empty();
+        };
+        const lo = std.fmt.charToDigit(input[2 * i + 1], 16) catch {
+            data.decref(&host);
+            return .empty();
+        };
+        b.* = hi * 16 + lo;
+    }
     return data;
+}
+extern fn SHA256([*]const u8, usize, [*]u8) ?[*]u8;
+export fn rf_roc_digest(text: abi.RocStr) callconv(.c) abi.RocStr {
+    defer text.decref(&host);
+    const input = text.asSlice();
+    var sum: [32]u8 = undefined;
+    if (SHA256(input.ptr, input.len, &sum) == null) @panic("SHA256 unavailable");
+    var encoded: [64]u8 = undefined;
+    for (sum, 0..) |b, i| {
+        encoded[2 * i] = hex_chars[b >> 4];
+        encoded[2 * i + 1] = hex_chars[b & 15];
+    }
+    return .fromSlice(&encoded, &host);
 }

@@ -39,14 +39,7 @@ jobs:
           '
       - name: Execute on the baseline CPU model
         if: matrix.target == 'x64v1musl'
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y qemu-user
-          cat > "$RUNNER_TEMP/qemu-hello" <<'SH'
-          #!/bin/sh
-          exec qemu-x86_64 -cpu qemu64 "$GITHUB_WORKSPACE/.build/hello-static"
-          SH
-          chmod +x "$RUNNER_TEMP/qemu-hello"
-          python3 tests/http_app.py "$RUNNER_TEMP/qemu-hello"
+        run: tests/baseline/guest.sh
       - uses: actions/upload-artifact@v4
         with:
           name: hello-${{ matrix.target }}

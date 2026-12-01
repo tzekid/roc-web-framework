@@ -1,0 +1,30 @@
+{{%
+hot
+Card : { id : U64, title : Str, summary : Str, tag : Str, urgent : Bool }
+## Context record for the hot-reloadable view board.
+Ctx : {
+    title : Str,
+    boot_token : Str,
+    banner : Html,
+    show_tip : Bool,
+    cards : List(Card),
+}
+%}}
+{{> _LayoutHead}}
+<main data-markup-version="v1">
+<h1 id="page-title">{{ title }}</h1>
+<p id="boot-token" data-token="{{ boot_token }}">Session context: {{ boot_token }}</p>
+<div id="banner">{{ banner }}</div>
+{{?show_tip}}
+<aside id="tip">Tip: edit static markup in views/Board.html without rebuilding Roc.</aside>
+{{/show_tip}}
+<ul id="cards">
+{{#cards |card|}}
+  {{$CardRow}}<li class="card" id="card-{{ card.id.to_str() }}"><h2>{{ card.title }}</h2><p>{{ card.summary }}</p>{{> _Badge}}{{?card.urgent}} <em class="urgent">URGENT</em>{{/card.urgent}}</li>{{/CardRow}}
+{{/cards}}
+</ul>
+{{^cards}}
+<p id="empty-state">No cards queued.</p>
+{{/cards}}
+</main>
+{{> _LayoutFoot}}

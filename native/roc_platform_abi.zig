@@ -1109,6 +1109,72 @@ comptime {
 }
 
 /// Tag discriminant for Try.
+pub const TryType20Tag = enum(u8) {
+    @"Err" = 0,
+    @"Ok" = 1,
+};
+
+/// Payload union for Try.
+pub const TryType20Payload = extern union {
+        @"err": RocStr,
+        @"ok": RocStr,
+};
+
+/// Tag union: Try
+pub const TryType20 = if (@sizeOf(usize) == 4) extern struct {
+    payload: [12]u8 align(4),
+    tag: TryType20Tag,
+    pub fn payload_err(self: *const @This()) RocStr {
+        const ptr: *const RocStr = @ptrCast(@alignCast(&self.payload));
+        return ptr.*;
+    }
+    pub fn payload_ok(self: *const @This()) RocStr {
+        const ptr: *const RocStr = @ptrCast(@alignCast(&self.payload));
+        return ptr.*;
+    }
+    /// Recursively decrement Roc-owned payloads.
+    pub fn decref(self: @This(), roc_host: *RocHost) void {
+        decrefTryType20(self, roc_host);
+    }
+
+    /// Increment Roc-owned payloads.
+    pub fn incref(self: @This(), amount: isize) void {
+        increfTryType20(self, amount);
+    }
+} else extern struct {
+    payload: TryType20Payload,
+    tag: TryType20Tag,
+    pub fn payload_err(self: *const @This()) RocStr {
+        return self.payload.@"err";
+    }
+    pub fn payload_ok(self: *const @This()) RocStr {
+        return self.payload.@"ok";
+    }
+    /// Recursively decrement Roc-owned payloads.
+    pub fn decref(self: @This(), roc_host: *RocHost) void {
+        decrefTryType20(self, roc_host);
+    }
+
+    /// Increment Roc-owned payloads.
+    pub fn incref(self: @This(), amount: isize) void {
+        increfTryType20(self, amount);
+    }
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(TryType20) != 32) @compileError("TryType20 size mismatch");
+        if (@alignOf(TryType20) != 8) @compileError("TryType20 alignment mismatch");
+        if (@offsetOf(TryType20, "tag") != 24) @compileError("TryType20 tag offset mismatch");
+    }
+    if (@sizeOf(usize) == 4) {
+        if (@sizeOf(TryType20) != 16) @compileError("TryType20 size mismatch");
+        if (@alignOf(TryType20) != 4) @compileError("TryType20 alignment mismatch");
+        if (@offsetOf(TryType20, "tag") != 12) @compileError("TryType20 tag offset mismatch");
+    }
+}
+
+/// Tag discriminant for Try.
 pub const Init_for_hostResultTag = enum(u8) {
     @"Err" = 0,
     @"Ok" = 1,
@@ -1172,6 +1238,90 @@ comptime {
     }
 }
 
+/// Tag discriminant for Try.
+pub const Transform_rowResultTag = enum(u8) {
+    @"Err" = 0,
+    @"Ok" = 1,
+};
+
+/// Payload union for Try.
+pub const Transform_rowResultPayload = extern union {
+        @"err": RocStr,
+        @"ok": RocStr,
+};
+
+/// Tag union: Try
+pub const Transform_rowResult = if (@sizeOf(usize) == 4) extern struct {
+    payload: [12]u8 align(4),
+    tag: Transform_rowResultTag,
+    pub fn payload_err(self: *const @This()) RocStr {
+        const ptr: *const RocStr = @ptrCast(@alignCast(&self.payload));
+        return ptr.*;
+    }
+    pub fn payload_ok(self: *const @This()) RocStr {
+        const ptr: *const RocStr = @ptrCast(@alignCast(&self.payload));
+        return ptr.*;
+    }
+    /// Recursively decrement Roc-owned payloads.
+    pub fn decref(self: @This(), roc_host: *RocHost) void {
+        decrefTransform_rowResult(self, roc_host);
+    }
+
+    /// Increment Roc-owned payloads.
+    pub fn incref(self: @This(), amount: isize) void {
+        increfTransform_rowResult(self, amount);
+    }
+} else extern struct {
+    payload: Transform_rowResultPayload,
+    tag: Transform_rowResultTag,
+    pub fn payload_err(self: *const @This()) RocStr {
+        return self.payload.@"err";
+    }
+    pub fn payload_ok(self: *const @This()) RocStr {
+        return self.payload.@"ok";
+    }
+    /// Recursively decrement Roc-owned payloads.
+    pub fn decref(self: @This(), roc_host: *RocHost) void {
+        decrefTransform_rowResult(self, roc_host);
+    }
+
+    /// Increment Roc-owned payloads.
+    pub fn incref(self: @This(), amount: isize) void {
+        increfTransform_rowResult(self, amount);
+    }
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(Transform_rowResult) != 32) @compileError("Transform_rowResult size mismatch");
+        if (@alignOf(Transform_rowResult) != 8) @compileError("Transform_rowResult alignment mismatch");
+        if (@offsetOf(Transform_rowResult, "tag") != 24) @compileError("Transform_rowResult tag offset mismatch");
+    }
+    if (@sizeOf(usize) == 4) {
+        if (@sizeOf(Transform_rowResult) != 16) @compileError("Transform_rowResult size mismatch");
+        if (@alignOf(Transform_rowResult) != 4) @compileError("Transform_rowResult alignment mismatch");
+        if (@offsetOf(Transform_rowResult, "tag") != 12) @compileError("Transform_rowResult tag offset mismatch");
+    }
+}
+
+/// Arguments for Host.configure!
+/// Roc signature: Str, U16, U32, U32, U64 => Str
+/// Refcounted fields are owned by the hosted function.
+pub const HostConfigureArgs = extern struct {
+    arg0: RocStr,
+    arg1: u16,
+    arg2: u32,
+    arg3: u32,
+    arg4: u64,
+};
+
+/// Arguments for Host.digest!
+/// Roc signature: Str => Str
+/// Refcounted fields are owned by the hosted function.
+pub const HostDigestArgs = extern struct {
+    arg0: RocStr,
+};
+
 /// Arguments for Host.secret_matches!
 /// Roc signature: Str, Str => Bool
 /// Refcounted fields are owned by the hosted function.
@@ -1215,6 +1365,22 @@ pub const HostPerformArgs = extern struct {
 pub const HostSchemaArgs = extern struct {
     arg0: RocStr,
     arg1: RocStr,
+};
+
+/// Arguments for Host.schema_map!
+/// Roc signature: Str, Str, Transform => Str
+/// Refcounted fields are owned by the hosted function.
+pub const HostSchema_mapArgs = extern struct {
+    arg0: RocStr,
+    arg1: RocStr,
+    arg2: RocErasedCallable,
+};
+
+/// Arguments for Host.stop!
+/// Roc signature: U8 => {}
+/// Refcounted fields are owned by the hosted function.
+pub const HostStopArgs = extern struct {
+    arg0: u8,
 };
 
 /// Arguments for Host.stream!
@@ -1290,6 +1456,34 @@ pub const __AnonStruct_b6d6207b145a3b52Release = struct {
     }
 };
 
+fn decrefTryType20(value: TryType20, roc_host: *RocHost) void {
+    switch (value.tag) {
+        .@"Err" => {
+        value.payload_err().decref(roc_host);
+        },
+        .@"Ok" => {
+        value.payload_ok().decref(roc_host);
+        },
+    }
+}
+
+fn increfTryType20(value: TryType20, amount: isize) void {
+    switch (value.tag) {
+        .@"Err" => {
+        value.payload_err().incref(amount);
+        },
+        .@"Ok" => {
+        value.payload_ok().incref(amount);
+        },
+    }
+}
+
+pub const TryType20Release = struct {
+    pub fn release(value: TryType20, roc_host: *RocHost) void {
+        value.decref(roc_host);
+    }
+};
+
 fn increfInit_for_hostResult(value: Init_for_hostResult, amount: isize) void {
     switch (value.tag) {
         .@"Err" => {
@@ -1319,6 +1513,34 @@ pub const __AnonStruct_a34e63d3c78e2f5fRelease = struct {
     }
 };
 
+fn decrefTransform_rowResult(value: Transform_rowResult, roc_host: *RocHost) void {
+    switch (value.tag) {
+        .@"Err" => {
+        value.payload_err().decref(roc_host);
+        },
+        .@"Ok" => {
+        value.payload_ok().decref(roc_host);
+        },
+    }
+}
+
+fn increfTransform_rowResult(value: Transform_rowResult, amount: isize) void {
+    switch (value.tag) {
+        .@"Err" => {
+        value.payload_err().incref(amount);
+        },
+        .@"Ok" => {
+        value.payload_ok().incref(amount);
+        },
+    }
+}
+
+pub const Transform_rowResultRelease = struct {
+    pub fn release(value: Transform_rowResult, roc_host: *RocHost) void {
+        value.decref(roc_host);
+    }
+};
+
 /// Release one owned reference to a `RocList(__AnonStruct_82a96c5d55d63488)`.
 ///
 /// The allocation's final reference is claimed atomically before any element
@@ -1335,10 +1557,12 @@ fn rocReleasePolicy(comptime T: type) type {
     if (T == __AnonStruct_595acbf10ce8975b) return __AnonStruct_595acbf10ce8975bRelease;
     if (T == RocListWith(u8, false)) return RocListSpineRelease(RocListWith(u8, false));
     if (T == __AnonStruct_b6d6207b145a3b52) return __AnonStruct_b6d6207b145a3b52Release;
+    if (T == TryType20) return TryType20Release;
     if (T == __AnonStruct_a14cd3b7d5755441) return __AnonStruct_a14cd3b7d5755441Release;
     if (T == RocList(__AnonStruct_82a96c5d55d63488)) return RocListRelease(RocList(__AnonStruct_82a96c5d55d63488), __AnonStruct_82a96c5d55d63488Release);
     if (T == __AnonStruct_82a96c5d55d63488) return __AnonStruct_82a96c5d55d63488Release;
     if (T == __AnonStruct_a34e63d3c78e2f5f) return __AnonStruct_a34e63d3c78e2f5fRelease;
+    if (T == Transform_rowResult) return Transform_rowResultRelease;
     @compileError("generated glue has no recursive release policy for " ++ @typeName(T));
 }
 
@@ -1364,6 +1588,22 @@ pub extern fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void;
 //
 // The platform host must export these symbols with the exact direct C ABI signatures.
 // Refcounted arguments are owned by the hosted function.
+
+/// Hosted symbol for Host.configure!
+/// Roc signature: Str, U16, U32, U32, U64 => Str
+/// Owned arguments. Release each exactly once before returning, unless it is
+/// moved into storage or into the result:
+///     arg0.decref(roc_host);
+/// The result is owned by Roc: return exactly one owned reference.
+pub extern fn rf_roc_configure(arg0: RocStr, arg1: u16, arg2: u32, arg3: u32, arg4: u64) callconv(.c) RocStr;
+
+/// Hosted symbol for Host.digest!
+/// Roc signature: Str => Str
+/// Owned arguments. Release each exactly once before returning, unless it is
+/// moved into storage or into the result:
+///     arg0.decref(roc_host);
+/// The result is owned by Roc: return exactly one owned reference.
+pub extern fn rf_roc_digest(arg0: RocStr) callconv(.c) RocStr;
 
 /// Hosted symbol for Host.secret_matches!
 /// Roc signature: Str, Str => Bool
@@ -1412,6 +1652,20 @@ pub extern fn rf_roc_perform(arg0: RocStr, arg1: RocStr) callconv(.c) RocStr;
 ///     arg1.decref(roc_host);
 /// The result is owned by Roc: return exactly one owned reference.
 pub extern fn rf_roc_schema(arg0: RocStr, arg1: RocStr) callconv(.c) RocStr;
+
+/// Hosted symbol for Host.schema_map!
+/// Roc signature: Str, Str, Transform => Str
+/// Owned arguments. Release each exactly once before returning, unless it is
+/// moved into storage or into the result:
+///     arg0.decref(roc_host);
+///     arg1.decref(roc_host);
+///     decrefErasedCallable(arg2, roc_host);
+/// The result is owned by Roc: return exactly one owned reference.
+pub extern fn rf_roc_schema_map(arg0: RocStr, arg1: RocStr, arg2: RocErasedCallable) callconv(.c) RocStr;
+
+/// Hosted symbol for Host.stop!
+/// Roc signature: U8 => {}
+pub extern fn rf_roc_stop(arg0: u8) callconv(.c) void;
 
 /// Hosted symbol for Host.stream!
 /// Roc signature: Sse.Source => {}
@@ -1579,6 +1833,9 @@ pub extern fn rf_roc_advance(arg0: RocErasedCallable, arg1: u64) callconv(.c) Ss
 /// Entrypoint: drop_source!
 pub extern fn rf_roc_drop_source(arg0: RocErasedCallable) callconv(.c) void;
 
+/// Entrypoint: drop_transform
+pub extern fn rf_roc_drop_transform(arg0: RocErasedCallable) callconv(.c) void;
+
 /// Entrypoint: init_for_host!
 pub extern fn rf_roc_init() callconv(.c) Init_for_hostResult;
 
@@ -1587,4 +1844,7 @@ pub extern fn rf_roc_respond(arg0: __AnonStruct_a34e63d3c78e2f5f, arg1: RocBox) 
 
 /// Entrypoint: shutdown_for_host!
 pub extern fn rf_roc_shutdown(arg0: RocBox) callconv(.c) void;
+
+/// Entrypoint: transform_row
+pub extern fn rf_roc_transform(arg0: RocErasedCallable, arg1: RocStr, arg2: RocStr) callconv(.c) Transform_rowResult;
 

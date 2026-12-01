@@ -14,12 +14,14 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import dataclasses
 import hashlib
 import json
 import os
 import pathlib
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -363,6 +365,7 @@ class HeaderBlock:
     ctx_type: RocType | None = None
     ctx_offset: int = 0
     is_partial: bool = False
+    is_plan: bool = False
 
 
 @dataclass
@@ -421,6 +424,13 @@ def parse_header_block(block_text: str, file: str, source: str, block_offset: in
 
         if stripped == "partial":
             header.is_partial = True
+            pending_docs = []
+            pos += len(raw_line)
+            idx += 1
+            continue
+
+        if stripped in ("hot", "plan"):
+            header.is_plan = True
             pending_docs = []
             pos += len(raw_line)
             idx += 1
@@ -2483,7 +2493,723 @@ def _emit_nodes_expr(
     return f"Html.concat([\n{indent}\t{joined},\n{indent}])", used_root
 
 
-def generate_roc_module(analyzed: AnalyzedTemplate, html_import: str) -> tuple[str, str]:
+# ---------------------------------------------------------------------------
+# Native View Plan & RFVW / RFVB Bytecode Compiler
+# ---------------------------------------------------------------------------
+
+RFVW_MAGIC = b"RFVW"
+RFVB_MAGIC = b"RFVB"
+RFVW_VERSION = 1
+RFVW_FLAG_SIDECAR = 0x0001
+
+RF_OP_LITERAL = 0x01
+RF_OP_SLOT_TEXT = 0x02
+RF_OP_SLOT_HTML = 0x03
+RF_OP_BRANCH_BEGIN = 0x04
+RF_OP_BRANCH_END = 0x05
+RF_OP_EACH_BEGIN = 0x06
+RF_OP_EACH_END = 0x07
+RF_OP_SCOPE_BEGIN = 0x08
+RF_OP_SCOPE_END = 0x09
+RF_OP_FRAGMENT_CALL = 0x0A
+
+HTML_URL_ATTRS = frozenset({"href", "src", "action", "formaction", "xlink:href", "poster"})
+HTML_SCRIPT_STYLE_TAGS = frozenset({"script", "style"})
+HTML_RCDATA_TAGS = frozenset({"textarea", "title"})
+
+
+@dataclass
+class BytecodeOp:
+    op: int
+    flags: int
+    aux: int
+    arg: int
+
+
+@dataclass
+class CompiledEntry:
+    name: str
+    ctx_sig: str
+    enclosing_binder: str | None
+    start_pc: int
+    end_pc: int
+    entry_digest: bytes
+    ops: list[BytecodeOp]
+    slot_descriptors: list[dict[str, Any]]
+
+
+@dataclass
+class CompiledViewPlan:
+    view_name: str
+    structural_digest: bytes
+    structural_digest_hex: str
+    entries: list[CompiledEntry]
+    literals: list[str]
+    ops: list[BytecodeOp]
+    default_bytecode: bytes
+    default_bytecode_b64: str
+    default_sha256_hex: str
+
+    def encode_sidecar(self, generation: int, revision: int, base_default_sha256: bytes) -> bytes:
+        if revision < 1:
+            raise ValueError("sidecar revision must be >= 1")
+        if len(base_default_sha256) != 32:
+            raise ValueError("base_default_sha256 must be 32 bytes")
+        return encode_rfvw(
+            view_name=self.view_name,
+            entries=self.entries,
+            literals=self.literals,
+            ops=self.ops,
+            structural_digest=self.structural_digest,
+            flags=RFVW_FLAG_SIDECAR,
+            generation=generation,
+            revision=revision,
+            base_default_sha256=base_default_sha256,
+        )
+
+
+class _HtmlContextTracker:
+    """Tracks HTML escaping safety context across expanded static text chunks."""
+
+    def __init__(self) -> None:
+        self.in_tag = False
+        self.in_quote = ""
+        self.raw_elem = ""
+        self.pending_raw_elem = ""
+        self.attr_name = ""
+        self.saw_eq = False
+        self._tok_buf: list[str] = []
+
+    def clone(self) -> _HtmlContextTracker:
+        c = _HtmlContextTracker()
+        c.in_tag = self.in_tag
+        c.in_quote = self.in_quote
+        c.raw_elem = self.raw_elem
+        c.pending_raw_elem = self.pending_raw_elem
+        c.attr_name = self.attr_name
+        c.saw_eq = self.saw_eq
+        c._tok_buf = list(self._tok_buf)
+        return c
+
+    def slot_safety_context(self, is_trusted_html: bool) -> str:
+        if is_trusted_html:
+            return "html_trusted"
+        if self.raw_elem in HTML_SCRIPT_STYLE_TAGS:
+            return "raw_script_style"
+        if self.in_tag:
+            if self.in_quote in ('"', "'"):
+                if self.attr_name in HTML_URL_ATTRS:
+                    return "attr_url"
+                if self.attr_name.startswith("on") or self.attr_name in ("style", "srcdoc"):
+                    return "attr_active"
+                return "html_escaped"
+            return "tag_unquoted"
+        return "html_escaped"
+
+    def feed_text(self, text: str) -> None:
+        pos = 0
+        n = len(text)
+        while pos < n:
+            if self.raw_elem:
+                close_target = f"</{self.raw_elem}"
+                idx = text.lower().find(close_target, pos)
+                if idx == -1:
+                    return
+                gt = text.find(">", idx + len(close_target))
+                if gt == -1:
+                    return
+                self.raw_elem = ""
+                pos = gt + 1
+                continue
+
+            if self.in_tag:
+                ch = text[pos]
+                if self.in_quote:
+                    if ch == self.in_quote:
+                        self.in_quote = ""
+                        self.attr_name = ""
+                        self.saw_eq = False
+                        self._tok_buf.clear()
+                    pos += 1
+                    continue
+                if ch in ('"', "'"):
+                    if self.saw_eq:
+                        self.in_quote = ch
+                    pos += 1
+                    continue
+                if ch == ">":
+                    self_close = pos > 0 and text[pos - 1] == "/"
+                    self.in_tag = False
+                    self.in_quote = ""
+                    self.attr_name = ""
+                    self.saw_eq = False
+                    self._tok_buf.clear()
+                    if self.pending_raw_elem and not self_close:
+                        self.raw_elem = self.pending_raw_elem
+                    self.pending_raw_elem = ""
+                    pos += 1
+                    continue
+                if ch == "=":
+                    if self._tok_buf:
+                        self.attr_name = "".join(self._tok_buf).lower()
+                        self._tok_buf.clear()
+                    self.saw_eq = True
+                    pos += 1
+                    continue
+                if ch.isspace() or ch == "/":
+                    if self._tok_buf and not self.saw_eq:
+                        self.attr_name = "".join(self._tok_buf).lower()
+                        self._tok_buf.clear()
+                    elif ch.isspace() and self.saw_eq and not self.in_quote:
+                        pass
+                    pos += 1
+                    continue
+                if not self.saw_eq:
+                    self._tok_buf.append(ch)
+                else:
+                    # Unquoted attribute value text until whitespace or >
+                    if ch.isspace():
+                        self.saw_eq = False
+                        self.attr_name = ""
+                pos += 1
+                continue
+
+            lt = text.find("<", pos)
+            if lt == -1:
+                return
+            pos = lt
+            if text.startswith("<!--", pos):
+                end_c = text.find("-->", pos + 4)
+                if end_c == -1:
+                    return
+                pos = end_c + 3
+                continue
+            if pos + 1 < n and text[pos + 1] in ("!", "?"):
+                gt = text.find(">", pos + 2)
+                if gt == -1:
+                    return
+                pos = gt + 1
+                continue
+            if pos + 1 < n and text[pos + 1] == "/":
+                gt = text.find(">", pos + 2)
+                if gt == -1:
+                    return
+                pos = gt + 1
+                continue
+            m_open = re.match(r"<([A-Za-z][A-Za-z0-9:-]*)(?=[\s/>]|$)", text[pos:])
+            if m_open:
+                tag_name = m_open.group(1).lower()
+                pos += len(m_open.group(0))
+                self.in_tag = True
+                self.in_quote = ""
+                self.attr_name = ""
+                self.saw_eq = False
+                self._tok_buf.clear()
+                self.pending_raw_elem = (
+                    tag_name if (tag_name in HTML_SCRIPT_STYLE_TAGS or tag_name in HTML_RCDATA_TAGS) else ""
+                )
+                continue
+            pos += 1
+
+
+def _normalize_scope_nodes(nodes: list[ExpandedNode]) -> tuple[list[str], list[ExpandedNode]]:
+    """Normalize a node list into alternating literals[0..N] and non-text nodes[0..N-1].
+
+    Coalesces consecutive `text` nodes and always reserves an explicit literal slot
+    before, between, and after every dynamic/control-flow node so markup-only edits
+    can insert static HTML anywhere without changing opcode structure or literal indices.
+    """
+    literals: list[str] = []
+    dynamic: list[ExpandedNode] = []
+    buf: list[str] = []
+
+    for node in nodes:
+        if node.kind == "text":
+            buf.append(node.text)
+        else:
+            literals.append("".join(buf))
+            buf.clear()
+            dynamic.append(node)
+    literals.append("".join(buf))
+    return literals, dynamic
+
+
+def encode_rfvw(
+    view_name: str,
+    entries: list[CompiledEntry],
+    literals: list[str],
+    ops: list[BytecodeOp],
+    structural_digest: bytes,
+    flags: int = 0,
+    generation: int = 0,
+    revision: int = 0,
+    base_default_sha256: bytes = b"\x00" * 32,
+) -> bytes:
+    """Serialize a compiled view plan into the portable RFVW v1 binary format."""
+    view_name_bytes = view_name.encode("utf-8")
+    if not (1 <= len(view_name_bytes) <= 128):
+        raise ValueError(f"invalid view_name length: {view_name!r}")
+    if len(structural_digest) != 32 or len(base_default_sha256) != 32:
+        raise ValueError("digests must be 32 bytes")
+
+    pool = bytearray()
+    entry_records = bytearray()
+    for ent in entries:
+        name_bytes = ent.name.encode("utf-8")
+        name_off = len(pool)
+        pool.extend(name_bytes)
+        entry_records.extend(
+            struct.pack("<IIII32s", name_off, len(name_bytes), ent.start_pc, ent.end_pc, ent.entry_digest)
+        )
+
+    lit_records = bytearray()
+    for lit in literals:
+        lit_bytes = lit.encode("utf-8")
+        lit_off = len(pool)
+        pool.extend(lit_bytes)
+        lit_records.extend(struct.pack("<II", lit_off, len(lit_bytes)))
+
+    op_records = bytearray()
+    for op in ops:
+        op_records.extend(struct.pack("<BBHI", op.op, op.flags, op.aux, op.arg))
+
+    body = bytes(view_name_bytes) + bytes(entry_records) + bytes(lit_records) + bytes(op_records) + bytes(pool)
+    body_sha = hashlib.sha256(body).digest()
+
+    header = struct.pack(
+        "<4sHHQQ32s32s32sHHIII",
+        RFVW_MAGIC,
+        RFVW_VERSION,
+        flags,
+        generation,
+        revision,
+        structural_digest,
+        base_default_sha256,
+        body_sha,
+        len(view_name_bytes),
+        len(entries),
+        len(literals),
+        len(ops),
+        len(pool),
+    )
+    return header + body
+
+
+def encode_rfvb_bundle(blobs: list[bytes]) -> bytes:
+    """Pack multiple RFVW blobs into a single portable RFVB v1 bundle."""
+    out = bytearray(struct.pack("<4sHHI", RFVB_MAGIC, RFVW_VERSION, 0, len(blobs)))
+    for blob in blobs:
+        out.extend(struct.pack("<I", len(blob)))
+        out.extend(blob)
+    return bytes(out)
+
+
+def emit_c_resources(plans: list[CompiledViewPlan], symbol_prefix: str = "rf_view_res") -> str:
+    """Generate a portable C11 header embedding compiled RFVW resources and an RFVB bundle."""
+    bundle = encode_rfvb_bundle([p.default_bytecode for p in plans])
+    lines = [
+        "/* Generated by tools/views.py. Portable static RFVW/RFVB linked resources. */",
+        "#ifndef RF_VIEW_LINKED_RESOURCES_H",
+        "#define RF_VIEW_LINKED_RESOURCES_H",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        "",
+    ]
+
+    def emit_array(name: str, data: bytes) -> None:
+        lines.append(f"static const uint8_t {name}[{len(data)}] = {{")
+        for i in range(0, len(data), 16):
+            chunk = ", ".join(f"0x{b:02x}u" for b in data[i : i + 16])
+            lines.append(f"    {chunk},")
+        lines.append("};")
+        lines.append(f"static const size_t {name}_len = {len(data)}u;")
+        lines.append("")
+
+    for plan in plans:
+        safe = re.sub(r"[^A-Za-z0-9_]", "_", plan.view_name)
+        emit_array(f"{symbol_prefix}_{safe}", plan.default_bytecode)
+
+    emit_array(f"{symbol_prefix}_bundle", bundle)
+    lines.append("#endif /* RF_VIEW_LINKED_RESOURCES_H */")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def compile_view_plan(analyzed: AnalyzedTemplate) -> CompiledViewPlan:
+    """Lower an analyzed template into a checked RFVW bytecode plan with unique literal indices."""
+    parsed = analyzed.parsed
+    fragments_by_name = {f.name: f for f in analyzed.fragments}
+    frag_entry_index = {f.name: idx + 1 for idx, f in enumerate(analyzed.fragments)}
+    frag_initial_ctx: dict[str, _HtmlContextTracker] = {}
+
+    literals: list[str] = []
+    all_ops: list[BytecodeOp] = []
+
+    def alloc_literal(text: str) -> int:
+        idx = len(literals)
+        literals.append(text)
+        return idx
+
+    def compile_scope(
+        nodes: list[ExpandedNode],
+        tracker: _HtmlContextTracker,
+        in_fragment: bool,
+    ) -> tuple[list[BytecodeOp], list[dict[str, Any]]]:
+        scope_lits, dynamic_nodes = _normalize_scope_nodes(nodes)
+        ops: list[BytecodeOp] = []
+        slots: list[dict[str, Any]] = []
+
+        # Leading literal slot L_0
+        l0 = alloc_literal(scope_lits[0])
+        ops.append(BytecodeOp(RF_OP_LITERAL, 0, 0, l0))
+        tracker.feed_text(scope_lits[0])
+
+        for idx, node in enumerate(dynamic_nodes):
+            slot_idx = len(slots)
+            if node.kind == "value":
+                vtype = analyzed.value_types.get(id(node))
+                is_html = bool(node.path and vtype == RocType.prim("Html"))
+                op_code = RF_OP_SLOT_HTML if is_html else RF_OP_SLOT_TEXT
+                safety = tracker.slot_safety_context(is_trusted_html=is_html)
+                ops.append(BytecodeOp(op_code, 0, 0, slot_idx))
+                slots.append(
+                    {
+                        "slot": slot_idx,
+                        "kind": "html" if is_html else "text",
+                        "expr": ".".join(node.path) if node.path else node.expression,
+                        "type": vtype.render() if vtype else "Str",
+                        "safety": safety,
+                    }
+                )
+            elif node.kind == "raw":
+                vtype = analyzed.value_types.get(id(node))
+                safety = tracker.slot_safety_context(is_trusted_html=True)
+                ops.append(BytecodeOp(RF_OP_SLOT_HTML, 0, 0, slot_idx))
+                slots.append(
+                    {
+                        "slot": slot_idx,
+                        "kind": "raw",
+                        "expr": ".".join(node.path) if node.path else node.expression,
+                        "type": vtype.render() if vtype else "Str",
+                        "safety": safety,
+                    }
+                )
+            elif node.kind == "section":
+                sec_kind = analyzed.section_kinds[id(node)]
+                child_tracker = tracker.clone()
+                child_ops, child_slots = compile_scope(node.children, child_tracker, in_fragment=in_fragment)
+                if len(child_ops) > 65535:
+                    raise ViewError(
+                        [Diagnostic(node.loc.file, node.loc.line, node.loc.col, "section body exceeds RFVW bytecode block limit")]
+                    )
+                begin_op = RF_OP_EACH_BEGIN if sec_kind == "list" else RF_OP_SCOPE_BEGIN
+                end_op = RF_OP_EACH_END if sec_kind == "list" else RF_OP_SCOPE_END
+                ops.append(BytecodeOp(begin_op, 0, len(child_ops), slot_idx))
+                ops.extend(child_ops)
+                ops.append(BytecodeOp(end_op, 0, 0, 0))
+                slots.append(
+                    {
+                        "slot": slot_idx,
+                        "kind": "each" if sec_kind == "list" else "scope",
+                        "path": ".".join(node.path),
+                        "binder": node.binder,
+                        "children": child_slots,
+                    }
+                )
+            elif node.kind in ("conditional", "inverted"):
+                inv_kind = analyzed.inverted_kinds.get(id(node), "bool") if node.kind == "inverted" else "bool"
+                child_tracker = tracker.clone()
+                child_ops, child_slots = compile_scope(node.children, child_tracker, in_fragment=in_fragment)
+                if len(child_ops) > 65535:
+                    raise ViewError(
+                        [Diagnostic(node.loc.file, node.loc.line, node.loc.col, "branch body exceeds RFVW bytecode block limit")]
+                    )
+                ops.append(BytecodeOp(RF_OP_BRANCH_BEGIN, 0, len(child_ops), slot_idx))
+                ops.extend(child_ops)
+                ops.append(BytecodeOp(RF_OP_BRANCH_END, 0, 0, 0))
+                slots.append(
+                    {
+                        "slot": slot_idx,
+                        "kind": node.kind,
+                        "inv_kind": inv_kind,
+                        "path": ".".join(node.path),
+                        "children": child_slots,
+                    }
+                )
+            elif node.kind == "fragment":
+                frag = fragments_by_name[node.fragment_name]
+                if not in_fragment:
+                    frag_initial_ctx[frag.name] = tracker.clone()
+                    entry_idx = frag_entry_index[frag.name]
+                    ops.append(BytecodeOp(RF_OP_FRAGMENT_CALL, 0, entry_idx, slot_idx))
+                    slots.append(
+                        {
+                            "slot": slot_idx,
+                            "kind": "fragment_call",
+                            "fragment": frag.name,
+                            "entry_idx": entry_idx,
+                            "enclosing_binder": frag.enclosing_binder,
+                            "uses_param": frag.uses_param,
+                        }
+                    )
+                else:
+                    child_ops, child_slots = compile_scope(node.children, tracker, in_fragment=True)
+                    ops.extend(child_ops)
+                    slots.extend(child_slots)
+
+            # Following literal slot L_{idx+1}
+            lit_after = scope_lits[idx + 1]
+            li = alloc_literal(lit_after)
+            ops.append(BytecodeOp(RF_OP_LITERAL, 0, 0, li))
+            tracker.feed_text(lit_after)
+
+        return ops, slots
+
+    compiled_entries: list[CompiledEntry] = []
+
+    # Entry 0: __main__
+    main_start = len(all_ops)
+    main_ops, main_slots = compile_scope(analyzed.expanded, _HtmlContextTracker(), in_fragment=False)
+    all_ops.extend(main_ops)
+    main_end = len(all_ops)
+    main_entry_canon = {
+        "name": "__main__",
+        "ctx": analyzed.ctx_type.render(),
+        "enclosing_binder": None,
+        "ops": [[o.op, o.flags, o.aux, o.arg] for o in main_ops],
+        "slots": main_slots,
+    }
+    main_entry_digest = hashlib.sha256(
+        json.dumps(main_entry_canon, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).digest()
+    compiled_entries.append(
+        CompiledEntry(
+            name="__main__",
+            ctx_sig=analyzed.ctx_type.render(),
+            enclosing_binder=None,
+            start_pc=main_start,
+            end_pc=main_end,
+            entry_digest=main_entry_digest,
+            ops=main_ops,
+            slot_descriptors=main_slots,
+        )
+    )
+
+    # Entries 1..F: standalone fragments
+    for frag in analyzed.fragments:
+        f_start = len(all_ops)
+        f_tracker = frag_initial_ctx.get(frag.name, _HtmlContextTracker())
+        f_ops, f_slots = compile_scope(frag.nodes, f_tracker.clone(), in_fragment=True)
+        all_ops.extend(f_ops)
+        f_end = len(all_ops)
+        f_canon = {
+            "name": frag.name,
+            "ctx": frag.ctx_type.render(),
+            "enclosing_binder": frag.enclosing_binder,
+            "ops": [[o.op, o.flags, o.aux, o.arg] for o in f_ops],
+            "slots": f_slots,
+        }
+        f_digest = hashlib.sha256(
+            json.dumps(f_canon, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).digest()
+        compiled_entries.append(
+            CompiledEntry(
+                name=frag.name,
+                ctx_sig=frag.ctx_type.render(),
+                enclosing_binder=frag.enclosing_binder,
+                start_pc=f_start,
+                end_pc=f_end,
+                entry_digest=f_digest,
+                ops=f_ops,
+                slot_descriptors=f_slots,
+            )
+        )
+
+    structural_canon = {
+        "format": "RFVW-v1",
+        "view": parsed.rel_key,
+        "ctx": analyzed.ctx_type.render(),
+        "imports": list(analyzed.merged_imports),
+        "entries": [
+            {
+                "name": e.name,
+                "ctx": e.ctx_sig,
+                "enclosing_binder": e.enclosing_binder,
+                "ops": [[o.op, o.flags, o.aux, o.arg] for o in e.ops],
+                "slots": e.slot_descriptors,
+            }
+            for e in compiled_entries
+        ],
+    }
+    structural_digest = hashlib.sha256(
+        json.dumps(structural_canon, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).digest()
+
+    default_bc = encode_rfvw(
+        view_name=parsed.rel_key,
+        entries=compiled_entries,
+        literals=literals,
+        ops=all_ops,
+        structural_digest=structural_digest,
+        flags=0,
+        generation=0,
+        revision=0,
+        base_default_sha256=b"\x00" * 32,
+    )
+    default_b64 = base64.b64encode(default_bc).decode("ascii")
+    default_sha = hashlib.sha256(default_bc).hexdigest()
+
+    return CompiledViewPlan(
+        view_name=parsed.rel_key,
+        structural_digest=structural_digest,
+        structural_digest_hex=structural_digest.hex(),
+        entries=compiled_entries,
+        literals=literals,
+        ops=all_ops,
+        default_bytecode=default_bc,
+        default_bytecode_b64=default_b64,
+        default_sha256_hex=default_sha,
+    )
+
+
+def _emit_plan_slots_expr(
+    nodes: list[ExpandedNode],
+    binders: set[str],
+    ctx_prefix: str,
+    analyzed: AnalyzedTemplate,
+    fragments_by_name: dict[str, FragmentSpec],
+    in_fragment: bool,
+    indent: str,
+) -> tuple[str, bool]:
+    """Emit a Roc expression of type `List(Html.Slot)` matching `compile_view_plan`."""
+    _, dynamic_nodes = _normalize_scope_nodes(nodes)
+    slot_exprs: list[str] = []
+    used_root = False
+
+    def mark_root_from_path(path: tuple[str, ...]) -> None:
+        nonlocal used_root
+        if path and path[0] not in binders:
+            used_root = True
+        elif not ctx_prefix and path and path[0] in binders:
+            used_root = True
+
+    for node in dynamic_nodes:
+        if node.kind == "value":
+            if node.path:
+                mark_root_from_path(node.path)
+                val_expr = _emit_path_expr(node.path, binders, ctx_prefix)
+                vtype = analyzed.value_types.get(id(node))
+                if vtype == RocType.prim("Html"):
+                    slot_exprs.append(f"Html.slot_html({val_expr})")
+                else:
+                    slot_exprs.append(f"Html.slot_text({val_expr})")
+            else:
+                rewritten, refs = analyze_and_rewrite_expr(node.expression, node.loc, ctx_prefix, binders)
+                for ref in refs:
+                    mark_root_from_path(ref)
+                slot_exprs.append(f"Html.slot_text(({rewritten}))")
+        elif node.kind == "raw":
+            if node.path:
+                mark_root_from_path(node.path)
+                val_expr = _emit_path_expr(node.path, binders, ctx_prefix)
+                vtype = analyzed.value_types.get(id(node))
+                if vtype == RocType.prim("Html"):
+                    slot_exprs.append(f"Html.slot_html({val_expr})")
+                else:
+                    slot_exprs.append(f"Html.slot_raw({val_expr})")
+            else:
+                rewritten, refs = analyze_and_rewrite_expr(node.expression, node.loc, ctx_prefix, binders)
+                for ref in refs:
+                    mark_root_from_path(ref)
+                slot_exprs.append(f"Html.slot_raw(({rewritten}))")
+        elif node.kind == "section":
+            mark_root_from_path(node.path)
+            target_expr = _emit_path_expr(node.path, binders, ctx_prefix)
+            sec_kind = analyzed.section_kinds[id(node)]
+            child_expr, child_used_root = _emit_plan_slots_expr(
+                node.children,
+                binders | {node.binder},
+                ctx_prefix,
+                analyzed,
+                fragments_by_name,
+                in_fragment,
+                indent + "\t",
+            )
+            used_root = used_root or child_used_root
+            if sec_kind == "list":
+                slot_exprs.append(f"Html.slot_each({target_expr}, |{node.binder}| {child_expr})")
+            else:
+                slot_exprs.append(
+                    f"{{\n{indent}\t{node.binder} = {target_expr}\n{indent}\tHtml.slot_scope({child_expr})\n{indent}}}"
+                )
+        elif node.kind == "conditional":
+            mark_root_from_path(node.path)
+            cond_expr = _emit_path_expr(node.path, binders, ctx_prefix)
+            child_expr, child_used_root = _emit_plan_slots_expr(
+                node.children,
+                binders,
+                ctx_prefix,
+                analyzed,
+                fragments_by_name,
+                in_fragment,
+                indent + "\t",
+            )
+            used_root = used_root or child_used_root
+            slot_exprs.append(f"Html.slot_branch_lazy({cond_expr}, || {child_expr})")
+        elif node.kind == "inverted":
+            mark_root_from_path(node.path)
+            target_expr = _emit_path_expr(node.path, binders, ctx_prefix)
+            inv_kind = analyzed.inverted_kinds[id(node)]
+            child_expr, child_used_root = _emit_plan_slots_expr(
+                node.children,
+                binders,
+                ctx_prefix,
+                analyzed,
+                fragments_by_name,
+                in_fragment,
+                indent + "\t",
+            )
+            used_root = used_root or child_used_root
+            cond_code = f"List.is_empty({target_expr})" if inv_kind == "list" else f"!({target_expr})"
+            slot_exprs.append(f"Html.slot_branch_lazy({cond_code}, || {child_expr})")
+        elif node.kind == "fragment":
+            frag = fragments_by_name[node.fragment_name]
+            if not in_fragment:
+                if frag.enclosing_binder is not None:
+                    arg = frag.enclosing_binder if frag.uses_param else "{}"
+                else:
+                    if frag.uses_param:
+                        used_root = True
+                        arg = ctx_prefix
+                    else:
+                        arg = "{}"
+                slot_exprs.append(f"Html.slot_scope({frag.name}.fragment_slots({arg}))")
+            else:
+                child_expr, child_used_root = _emit_plan_slots_expr(
+                    node.children,
+                    binders,
+                    ctx_prefix,
+                    analyzed,
+                    fragments_by_name,
+                    in_fragment,
+                    indent,
+                )
+                used_root = used_root or child_used_root
+                slot_exprs.append(child_expr)
+
+    if not slot_exprs:
+        return "[]", used_root
+    if len(slot_exprs) == 1:
+        return f"[{slot_exprs[0]}]", used_root
+    joined = f",\n{indent}\t".join(slot_exprs)
+    return f"[\n{indent}\t{joined},\n{indent}]", used_root
+
+
+def generate_roc_module(
+    analyzed: AnalyzedTemplate,
+    html_import: str,
+    plan: CompiledViewPlan | None = None,
+) -> tuple[str, str]:
     """Generate (roc_source, contract_signature_str) for an analyzed template."""
     parsed = analyzed.parsed
     module_name = parsed.module_name
@@ -2496,13 +3222,28 @@ def generate_roc_module(analyzed: AnalyzedTemplate, html_import: str) -> tuple[s
     for imp in analyzed.merged_imports:
         if imp != html_import:
             lines.append(f"import {imp}")
+    if plan is not None:
+        lines.append(f'import "{module_name}.vbc.b64" as rf_view_default_bytecode : Str')
     lines.append("")
+
+    if plan is not None:
+        lines.append("rf_view_name : Str")
+        lines.append(f"rf_view_name = {roc_string_literal(plan.view_name)}")
+        lines.append("")
+        lines.append("rf_view_digest : Str")
+        lines.append(f"rf_view_digest = {roc_string_literal(plan.structural_digest_hex)}")
+        lines.append("")
+        lines.append("rf_view_default_hash : Str")
+        lines.append(f"rf_view_default_hash = {roc_string_literal(plan.default_sha256_hex)}")
+        lines.append("")
 
     # Build contract signature string (used to detect contract vs markup-only changes)
     contract_parts = [
         f"imports={analyzed.merged_imports!r}",
         f"ctx={analyzed.ctx_type.render()}",
     ]
+    if plan is not None:
+        contract_parts.append(f"structural_digest={plan.structural_digest_hex}")
 
     lines.append(f"{module_name} :: [].{{")
 
@@ -2520,6 +3261,20 @@ def generate_roc_module(analyzed: AnalyzedTemplate, html_import: str) -> tuple[s
         lines.append(f"\t## Inferred context record for `{parsed.rel_path}`.")
     lines.append(f"\tCtx : {analyzed.ctx_type.render()}")
     lines.append("")
+
+    if plan is not None:
+        lines.append("\t## Stable template view identifier for native bytecode execution.")
+        lines.append("\tview_name : Str")
+        lines.append("\tview_name = rf_view_name")
+        lines.append("")
+        lines.append("\t## Structural/contract SHA-256 digest governing dev-only literal hot swaps.")
+        lines.append("\tstructural_digest : Str")
+        lines.append("\tstructural_digest = rf_view_digest")
+        lines.append("")
+        lines.append("\t## Embedded compiled default RFVW bytecode (base64 portable linked resource).")
+        lines.append("\tdefault_bytecode : Str")
+        lines.append("\tdefault_bytecode = rf_view_default_bytecode")
+        lines.append("")
 
     # Emit nested fragment modules
     for frag in analyzed.fragments:
@@ -2557,6 +3312,48 @@ def generate_roc_module(analyzed: AnalyzedTemplate, html_import: str) -> tuple[s
         lines.append("")
         lines.append(f"\t\tfragment_str : {open_sig} -> Str")
         lines.append("\t\tfragment_str = |data| Html.to_str(fragment(data))")
+        if plan is not None:
+            if frag.enclosing_binder is not None:
+                slot_body, _ = _emit_plan_slots_expr(
+                    frag.nodes,
+                    {frag.enclosing_binder},
+                    "",
+                    analyzed,
+                    fragments_by_name,
+                    in_fragment=True,
+                    indent="\t\t",
+                )
+                slot_param = frag.enclosing_binder if frag.uses_param else f"_{frag.enclosing_binder}"
+            else:
+                slot_body, slot_used_ctx = _emit_plan_slots_expr(
+                    frag.nodes,
+                    set(),
+                    "ctx",
+                    analyzed,
+                    fragments_by_name,
+                    in_fragment=True,
+                    indent="\t\t",
+                )
+                slot_param = "ctx" if slot_used_ctx else "_ctx"
+            lines.append("")
+            lines.append(f"\t\tfragment_slots : {open_sig} -> List(Html.Slot)")
+            lines.append(f"\t\tfragment_slots = |{slot_param}| {slot_body}")
+            lines.append("")
+            lines.append(f"\t\tfragment_plan : {open_sig} -> Html.ViewPlan")
+            lines.append("\t\tfragment_plan = |data| Html.view_plan({")
+            lines.append("\t\t\tview: rf_view_name,")
+            lines.append(f"\t\t\tentry: {roc_string_literal(frag.name)},")
+            lines.append("\t\t\tdigest: rf_view_digest,")
+            lines.append("\t\t\tdefault_hash: rf_view_default_hash,")
+            lines.append("\t\t\tdefault_bytecode: rf_view_default_bytecode,")
+            lines.append("\t\t\tslots: fragment_slots(data),")
+            lines.append("\t\t})")
+            lines.append("")
+            lines.append(f"\t\tfragment! : {open_sig} => Try(Html, Html.ViewError)")
+            lines.append("\t\tfragment! = |data| Html.render_plan!(fragment_plan(data))")
+            lines.append("")
+            lines.append(f"\t\tfragment_str! : {open_sig} => Try(Str, Html.ViewError)")
+            lines.append("\t\tfragment_str! = |data| fragment!(data).map_ok(Html.to_str)")
         lines.append("\t}")
         lines.append("")
 
@@ -2578,6 +3375,38 @@ def generate_roc_module(analyzed: AnalyzedTemplate, html_import: str) -> tuple[s
     lines.append("\t## Render this template directly into an HTML `Str`.")
     lines.append("\trender_str : Ctx -> Str")
     lines.append("\trender_str = |ctx| Html.to_str(render(ctx))")
+
+    if plan is not None:
+        plan_slots_expr, plan_used_ctx = _emit_plan_slots_expr(
+            analyzed.expanded,
+            set(),
+            "ctx",
+            analyzed,
+            fragments_by_name,
+            in_fragment=False,
+            indent="\t\t",
+        )
+        plan_param = "ctx" if plan_used_ctx else "_ctx"
+        lines.append("")
+        lines.append("\t## Build a checked native `Html.ViewPlan` for bytecode execution & dev hot reload.")
+        lines.append("\tplan : Ctx -> Html.ViewPlan")
+        lines.append(f"\tplan = |{plan_param}| Html.view_plan({{")
+        lines.append("\t\tview: rf_view_name,")
+        lines.append('\t\tentry: "__main__",')
+        lines.append("\t\tdigest: rf_view_digest,")
+        lines.append("\t\tdefault_hash: rf_view_default_hash,")
+        lines.append("\t\tdefault_bytecode: rf_view_default_bytecode,")
+        lines.append(f"\t\tslots: {plan_slots_expr},")
+        lines.append("\t})")
+        lines.append("")
+        lines.append("\t## Render this template natively via `Host.perform! \"view.*\"` (supports dev-only markup hot reload).")
+        lines.append("\trender! : Ctx => Try(Html, Html.ViewError)")
+        lines.append("\trender! = |ctx| Html.render_plan!(plan(ctx))")
+        lines.append("")
+        lines.append("\t## Render this template natively into an HTML `Str`.")
+        lines.append("\trender_str! : Ctx => Try(Str, Html.ViewError)")
+        lines.append("\trender_str! = |ctx| render!(ctx).map_ok(Html.to_str)")
+
     lines.append("}")
     lines.append("")
 
@@ -2692,19 +3521,13 @@ def _atomic_write_if_changed(path: pathlib.Path, content: str) -> bool:
     return True
 
 
-def compile_views(
+def _analyze_directory(
     src_dir: pathlib.Path,
-    out_dir: pathlib.Path | None = None,
-    html_import: str = "pf.Html",
-    write: bool = True,
-    manifest_path: pathlib.Path | None = None,
-    check_roc: bool = False,
     documents: dict[pathlib.Path, str] | None = None,
-) -> dict[str, Any]:
-    """Compile or check all templates in `src_dir`. Raises `ViewError` on any error."""
+) -> tuple[list[AnalyzedTemplate], list[str]]:
+    """Discover, parse, expand, and type-check all templates in `src_dir`."""
     templates = discover_templates(src_dir, documents)
 
-    # Track which templates are referenced as partials by other templates
     referenced_as_partial: set[str] = set()
 
     def collect_partials(nodes: list[Node]) -> None:
@@ -2730,15 +3553,11 @@ def compile_views(
             analyzed = analyze_template(tmpl, templates)
             analyzed_list.append(analyzed)
         except ViewError as exc:
-            # If a PascalCase file with no explicit Ctx is included as a partial inside another
-            # template's section, it may legitimately read the caller's binder; skip standalone emission
-            # only if every caller checks it cleanly.
             if key in referenced_as_partial and tmpl.header.ctx_type is None:
                 partial_only_keys.append(key)
             else:
                 diagnostics.extend(exc.diagnostics)
 
-    # Also validate that every partial-only template referenced nowhere has valid partial references
     for key in partial_only_keys:
         tmpl = templates[key]
         for node in _iter_all_nodes(tmpl.nodes):
@@ -2750,30 +3569,86 @@ def compile_views(
     if diagnostics:
         raise ViewError(diagnostics)
 
-    # Generate all Roc outputs in memory BEFORE writing anything to disk
-    generated: list[tuple[AnalyzedTemplate, pathlib.Path | None, str, str]] = []
+    return analyzed_list, sorted(partial_only_keys)
+
+
+def compile_plans_in_memory(
+    src_dir: pathlib.Path,
+    enable_plan: bool = False,
+    documents: dict[pathlib.Path, str] | None = None,
+) -> tuple[dict[str, tuple[AnalyzedTemplate, CompiledViewPlan, bool]], list[str]]:
+    """Compile all templates in `src_dir` into in-memory `CompiledViewPlan` objects without writing files.
+
+    Returns `(plans_by_key, partial_only_keys)` where each entry is
+    `(analyzed, compiled_plan, is_plan_enabled)`.
+    """
+    analyzed_list, partial_only_keys = _analyze_directory(src_dir, documents)
+    out: dict[str, tuple[AnalyzedTemplate, CompiledViewPlan, bool]] = {}
+    for analyzed in analyzed_list:
+        plan = compile_view_plan(analyzed)
+        plan_enabled = bool(enable_plan or analyzed.parsed.header.is_plan)
+        out[analyzed.parsed.rel_key] = (analyzed, plan, plan_enabled)
+    return out, partial_only_keys
+
+
+def compile_views(
+    src_dir: pathlib.Path,
+    out_dir: pathlib.Path | None = None,
+    html_import: str = "pf.Html",
+    write: bool = True,
+    manifest_path: pathlib.Path | None = None,
+    check_roc: bool = False,
+    documents: dict[pathlib.Path, str] | None = None,
+    enable_plan: bool = False,
+    c_resources_path: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Compile or check all templates in `src_dir`. Raises `ViewError` on any error."""
+    analyzed_list, partial_only_keys = _analyze_directory(src_dir, documents)
+
+    # Generate all Roc outputs and bytecode plans in memory BEFORE writing anything to disk
+    generated: list[tuple[AnalyzedTemplate, pathlib.Path | None, str, str, CompiledViewPlan, bool, pathlib.Path | None]] = []
     contract_hasher = hashlib.sha256()
     markup_hasher = hashlib.sha256()
 
     for analyzed in analyzed_list:
-        roc_src, contract_sig = generate_roc_module(analyzed, html_import)
+        plan_obj = compile_view_plan(analyzed)
+        plan_enabled = bool(enable_plan or analyzed.parsed.header.is_plan)
+        roc_src, contract_sig = generate_roc_module(
+            analyzed,
+            html_import,
+            plan=plan_obj if plan_enabled else None,
+        )
         rel_out = pathlib.Path(analyzed.parsed.rel_key).with_suffix(".roc")
         target_path = (out_dir / rel_out) if out_dir is not None else None
+        bc_path = (
+            (out_dir / pathlib.Path(analyzed.parsed.rel_key).with_suffix(".vbc.b64"))
+            if (out_dir is not None and plan_enabled)
+            else None
+        )
         contract_hasher.update(f"{analyzed.parsed.rel_key}\0{contract_sig}\0".encode("utf-8"))
         markup_hasher.update(f"{analyzed.parsed.rel_key}\0{roc_src}\0".encode("utf-8"))
-        generated.append((analyzed, target_path, roc_src, contract_sig))
+        if plan_enabled:
+            markup_hasher.update(plan_obj.default_bytecode)
+        generated.append((analyzed, target_path, roc_src, contract_sig, plan_obj, plan_enabled, bc_path))
 
     written_files: list[str] = []
     unchanged_files: list[str] = []
     removed_files: list[str] = []
     expected_outputs: set[pathlib.Path] = set()
+    expected_bc_outputs: set[pathlib.Path] = set()
 
     if write:
         if out_dir is None:
             raise ValueError("out_dir is required when write=True")
         out_dir.mkdir(parents=True, exist_ok=True)
-        for _, target_path, roc_src, _ in generated:
+        for _, target_path, roc_src, _, plan_obj, plan_enabled, bc_path in generated:
             assert target_path is not None
+            if plan_enabled and bc_path is not None:
+                expected_bc_outputs.add(bc_path.resolve())
+                if _atomic_write_if_changed(bc_path, plan_obj.default_bytecode_b64):
+                    written_files.append(str(bc_path))
+                else:
+                    unchanged_files.append(str(bc_path))
             expected_outputs.add(target_path.resolve())
             if _atomic_write_if_changed(target_path, roc_src):
                 written_files.append(str(target_path))
@@ -2784,6 +3659,7 @@ def compile_views(
         # If a manifest path already exists from a previous run, restrict pruning to that manifest's outputs
         # so multiple source dirs (e.g. templates/ and views/) can safely share one output directory.
         previous_manifest_outputs: set[pathlib.Path] | None = None
+        previous_manifest_bc: set[pathlib.Path] = set()
         if manifest_path is not None and manifest_path.is_file():
             try:
                 prev_data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -2793,12 +3669,18 @@ def compile_views(
                     if entry.get("output")
                 ]
                 previous_manifest_outputs = set(prev_list)
+                for entry in prev_data.get("templates", []):
+                    if entry.get("bytecode_file"):
+                        previous_manifest_bc.add(pathlib.Path(entry["bytecode_file"]).resolve())
             except (OSError, json.JSONDecodeError, KeyError, TypeError):
                 previous_manifest_outputs = None
 
+        out_dir_resolved = out_dir.resolve()
         if previous_manifest_outputs is not None:
             for candidate in sorted(previous_manifest_outputs):
                 if candidate in expected_outputs or not candidate.is_file():
+                    continue
+                if not candidate.is_relative_to(out_dir_resolved):
                     continue
                 try:
                     first_line = candidate.read_text(encoding="utf-8").splitlines()[0]
@@ -2807,25 +3689,46 @@ def compile_views(
                 if first_line.startswith(GENERATED_HEADER_PREFIX):
                     candidate.unlink()
                     removed_files.append(str(candidate))
+            for candidate_bc in sorted(previous_manifest_bc):
+                if candidate_bc in expected_bc_outputs or not candidate_bc.is_file():
+                    continue
+                if not candidate_bc.is_relative_to(out_dir_resolved):
+                    continue
+                if candidate_bc.name.endswith(".vbc.b64"):
+                    candidate_bc.unlink()
+                    removed_files.append(str(candidate_bc))
         else:
             for root, dirs, files in os.walk(out_dir):
                 dirs[:] = [d for d in dirs if not d.startswith(".")]
                 for fname in files:
-                    if not fname.endswith(".roc"):
-                        continue
                     candidate = (pathlib.Path(root) / fname).resolve()
-                    if candidate in expected_outputs:
-                        continue
-                    try:
-                        first_line = candidate.read_text(encoding="utf-8").splitlines()[0]
-                    except (OSError, IndexError, UnicodeDecodeError):
-                        continue
-                    if first_line.startswith(GENERATED_HEADER_PREFIX):
-                        candidate.unlink()
-                        removed_files.append(str(candidate))
+                    if fname.endswith(".roc"):
+                        if candidate in expected_outputs:
+                            continue
+                        try:
+                            first_line = candidate.read_text(encoding="utf-8").splitlines()[0]
+                        except (OSError, IndexError, UnicodeDecodeError):
+                            continue
+                        if first_line.startswith(GENERATED_HEADER_PREFIX):
+                            candidate.unlink()
+                            removed_files.append(str(candidate))
+                    elif fname.endswith(".vbc.b64"):
+                        if candidate not in expected_bc_outputs:
+                            candidate.unlink()
+                            removed_files.append(str(candidate))
+
+        if c_resources_path is not None:
+            plan_objs = [item[4] for item in generated if item[5]]
+            if not plan_objs:
+                plan_objs = [item[4] for item in generated]
+            c_header = emit_c_resources(plan_objs)
+            if _atomic_write_if_changed(c_resources_path, c_header):
+                written_files.append(str(c_resources_path))
+            else:
+                unchanged_files.append(str(c_resources_path))
 
         if check_roc:
-            for _, target_path, _, _ in generated:
+            for _, target_path, _, _, _, _, _ in generated:
                 assert target_path is not None
                 proc = subprocess.run(["roc", "check", str(target_path)], capture_output=True, text=True)
                 if proc.returncode != 0:
@@ -2833,7 +3736,7 @@ def compile_views(
                     raise ViewError([Diagnostic(str(target_path), 1, 1, f"roc check failed:\n{msg}")])
 
     template_entries = []
-    for analyzed, target_path, roc_src, contract_sig in generated:
+    for analyzed, target_path, roc_src, contract_sig, plan_obj, plan_enabled, bc_path in generated:
         template_entries.append(
             {
                 "name": analyzed.parsed.rel_key,
@@ -2852,6 +3755,12 @@ def compile_views(
                     }
                     for f in analyzed.fragments
                 ],
+                "plan_enabled": plan_enabled,
+                "structural_digest": plan_obj.structural_digest_hex,
+                "default_sha256": plan_obj.default_sha256_hex,
+                "bytecode_file": str(bc_path) if bc_path is not None else None,
+                "literal_count": len(plan_obj.literals),
+                "opcode_count": len(plan_obj.ops),
                 "contract_hash": hashlib.sha256(contract_sig.encode("utf-8")).hexdigest()[:16],
                 "output_hash": hashlib.sha256(roc_src.encode("utf-8")).hexdigest()[:16],
             }
@@ -2863,7 +3772,7 @@ def compile_views(
         "out": str(out_dir) if out_dir is not None else None,
         "html_import": html_import,
         "templates": template_entries,
-        "partials": sorted(partial_only_keys),
+        "partials": partial_only_keys,
         "written_files": written_files,
         "unchanged_files": unchanged_files,
         "removed_files": removed_files,
@@ -2908,17 +3817,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Roc import path for the Html module (default: pf.Html).",
     )
     p_build.add_argument("--manifest", type=pathlib.Path, default=None, help="Optional JSON manifest output path.")
+    p_build.add_argument(
+        "--plan",
+        "--hot",
+        dest="enable_plan",
+        action="store_true",
+        help="Enable opt-in checked render!/ViewPlan and portable RFVW bytecode emission for all templates.",
+    )
+    p_build.add_argument(
+        "--c-resources",
+        type=pathlib.Path,
+        default=None,
+        help="Optional output path for a portable C11 static RFVW/RFVB resource header.",
+    )
     p_build.add_argument("--check-roc", action="store_true", help="Run `roc check` on each generated module.")
     p_build.add_argument("--json", action="store_true", help="Print structured JSON result to stdout.")
 
     p_check = sub.add_parser("check", help="Validate templates, partials, fragments, and contracts without writing files.")
     p_check.add_argument("--src", required=True, type=pathlib.Path, help="Source directory containing template files.")
     p_check.add_argument("--html-import", default="pf.Html", help="Roc import path for the Html module.")
+    p_check.add_argument("--plan", "--hot", dest="enable_plan", action="store_true", help="Report plan mode enabled.")
     p_check.add_argument("--json", action="store_true", help="Print structured JSON result to stdout.")
 
     p_inspect = sub.add_parser("inspect", help="Print discovered templates, partials, fragments, and inferred/declared contracts.")
     p_inspect.add_argument("--src", required=True, type=pathlib.Path, help="Source directory containing template files.")
     p_inspect.add_argument("--html-import", default="pf.Html", help="Roc import path for the Html module.")
+    p_inspect.add_argument("--plan", "--hot", dest="enable_plan", action="store_true", help="Report plan mode enabled.")
     p_inspect.add_argument("--json", action="store_true", help="Print structured JSON output.")
 
     return parser
@@ -2937,6 +3861,8 @@ def main(argv: list[str] | None = None) -> int:
                 write=True,
                 manifest_path=args.manifest,
                 check_roc=args.check_roc,
+                enable_plan=args.enable_plan,
+                c_resources_path=args.c_resources,
             )
         elif args.command in ("check", "inspect"):
             result = compile_views(
@@ -2944,6 +3870,7 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir=None,
                 html_import=args.html_import,
                 write=False,
+                enable_plan=args.enable_plan,
             )
         else:
             parser.error(f"unknown command: {args.command}")
@@ -2965,8 +3892,10 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "inspect":
         for t in result["templates"]:
             kind = "inferred" if t["inferred"] else "annotated"
-            print(f"{t['name']} ({t['source']}, {kind}):")
+            plan_tag = ", plan/hot" if t["plan_enabled"] else ""
+            print(f"{t['name']} ({t['source']}, {kind}{plan_tag}):")
             print(f"  Ctx : {t['ctx']}")
+            print(f"  structural_digest : {t['structural_digest']}")
             if t["partials"]:
                 print(f"  partials: {', '.join(t['partials'])}")
             for frag in t["fragments"]:

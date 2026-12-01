@@ -8,6 +8,13 @@
 const uint8_t rf_empty_bytes[1] = {0};
 const rf_header rf_empty_header = {{rf_empty_bytes, 0}, {rf_empty_bytes, 0}};
 
+/* Compile-time ABI verification against native/scheduler.zig. */
+_Static_assert(sizeof(rf_sched_config) == 24, "rf_sched_config ABI mismatch");
+_Static_assert(sizeof(rf_sched_pull_action) == 8, "rf_sched_pull_action ABI mismatch");
+_Static_assert(sizeof(rf_sched_close_result) == 4, "rf_sched_close_result ABI mismatch");
+_Static_assert(RF_DATA == 0 && RF_WAIT == 1 && RF_END == 2 && RF_ERROR == 3 && RF_WAIT_REVISION == 4,
+               "rf_pull_result enum value mismatch with native/scheduler.zig");
+
 void rf_producer_free(rf_producer *p) {
     if (!p) {
         return;
@@ -130,22 +137,28 @@ void rf_header_list_free(rf_header_list *list) {
     list->total_bytes = 0;
 }
 
-bool rf_header_list_push(rf_header_list *list,
-                         const uint8_t *name, size_t name_len,
-                         const uint8_t *value, size_t value_len) {
-    if (list->len >= RF_MAX_HEADERS) {
+static bool rf_header_list_push_impl(rf_header_list *list,
+                                     const uint8_t *name, size_t name_len,
+                                     const uint8_t *value, size_t value_len,
+                                     size_t max_count, bool enforce_bytes) {
+    if (list->len >= max_count) {
         return false;
     }
-    if (name_len > RF_MAX_HEADER_BYTES || value_len > RF_MAX_HEADER_BYTES) {
-        return false;
-    }
-    if (list->total_bytes + name_len + value_len > RF_MAX_HEADER_BYTES) {
-        return false;
+    if (enforce_bytes) {
+        if (name_len > RF_MAX_HEADER_BYTES || value_len > RF_MAX_HEADER_BYTES) {
+            return false;
+        }
+        if (list->total_bytes + name_len + value_len > RF_MAX_HEADER_BYTES) {
+            return false;
+        }
     }
     if (list->len == list->cap) {
         size_t new_cap = list->cap ? list->cap * 2u : 16u;
-        if (new_cap > RF_MAX_HEADERS) {
-            new_cap = RF_MAX_HEADERS;
+        if (new_cap < list->len + 1u) {
+            new_cap = list->len + 1u;
+        }
+        if (new_cap > max_count) {
+            new_cap = max_count;
         }
         rf_header_owned *p = (rf_header_owned *)realloc(
             list->items, new_cap * sizeof(rf_header_owned));
@@ -167,6 +180,20 @@ bool rf_header_list_push(rf_header_list *list,
     list->len++;
     list->total_bytes += name_len + value_len;
     return true;
+}
+
+bool rf_header_list_push(rf_header_list *list,
+                         const uint8_t *name, size_t name_len,
+                         const uint8_t *value, size_t value_len) {
+    return rf_header_list_push_impl(list, name, name_len, value, value_len,
+                                    RF_MAX_HEADERS, true);
+}
+
+bool rf_header_list_push_reserved(rf_header_list *list,
+                                  const uint8_t *name, size_t name_len,
+                                  const uint8_t *value, size_t value_len) {
+    return rf_header_list_push_impl(list, name, name_len, value, value_len,
+                                    RF_MAX_HEADERS + 1u, false);
 }
 
 bool rf_slice_eq_ci(const uint8_t *a, size_t a_len, const char *lit) {
@@ -309,10 +336,15 @@ static void rf_worker_main(void *arg) {
         job->next = NULL;
         uv_mutex_unlock(&pool->lock);
 
-        /* Execute handler or producer pull completely off the event loop thread. */
+        /* Execute handler, producer pull, or inbound body staging completely off the event loop. */
         if (job->kind == RF_JOB_HANDLER) {
             pool->server->handler(&job->request, &job->response);
-        } else {
+            if (job->upload_handle) {
+                /* Immediately revoke token and unlink unpublished temp files off-loop. */
+                rf_upload_release(job->upload_handle);
+                job->upload_handle = NULL;
+            }
+        } else if (job->kind == RF_JOB_PULL) {
             size_t written = 0;
             unsigned wait_ms = 0;
             if (job->producer && job->producer->pull && job->pull_buf && job->pull_cap > 0) {
@@ -324,6 +356,37 @@ static void rf_worker_main(void *arg) {
                 job->pull_result = RF_ERROR;
                 job->pull_written = 0;
                 job->pull_wait_ms = 0;
+            }
+        } else if (job->kind == RF_JOB_STAGE) {
+            job->stage_err[0] = '\0';
+            if (job->stage_do_abort) {
+                if (job->stage_writer) {
+                    rf_upload_writer_abort(job->stage_writer);
+                    job->stage_writer = NULL;
+                }
+                if (job->stage_handle) {
+                    rf_upload_release(job->stage_handle);
+                    job->stage_handle = NULL;
+                }
+                job->stage_status = RF_UPLOAD_OK;
+            } else {
+                rf_upload_status st = RF_UPLOAD_OK;
+                if (job->stage_buf.len > 0) {
+                    st = rf_upload_writer_feed(job->stage_writer,
+                                               job->stage_buf.data, job->stage_buf.len,
+                                               job->stage_err, sizeof(job->stage_err));
+                }
+                if (st == RF_UPLOAD_OK && job->stage_do_finish) {
+                    st = rf_upload_writer_finish(job->stage_writer, &job->stage_handle,
+                                                 job->stage_err, sizeof(job->stage_err));
+                    /* finish always consumes and frees writer, even on failure. */
+                    job->stage_writer = NULL;
+                } else if (st != RF_UPLOAD_OK && job->stage_writer) {
+                    /* Feed failed: close and unlink partial temp files immediately off-loop. */
+                    rf_upload_writer_abort(job->stage_writer);
+                    job->stage_writer = NULL;
+                }
+                job->stage_status = st;
             }
         }
 
@@ -377,7 +440,7 @@ bool rf_job_pool_start(rf_server *server, unsigned worker_count) {
 
 void rf_job_pool_stop(rf_server *server) {
     rf_job_pool *pool = &server->pool;
-    if (!pool->initialized || server->pool_stopped) {
+    if (!pool->initialized || server->sched.pool_stopped) {
         return;
     }
     uv_mutex_lock(&pool->lock);
@@ -391,7 +454,7 @@ void rf_job_pool_stop(rf_server *server) {
     free(pool->threads);
     pool->threads = NULL;
     pool->thread_count = 0;
-    server->pool_stopped = true;
+    rf_sched_set_pool_stopped(&server->sched);
 }
 
 void rf_job_pool_destroy(rf_server *server) {
@@ -399,7 +462,7 @@ void rf_job_pool_destroy(rf_server *server) {
     if (!pool->initialized) {
         return;
     }
-    if (!server->pool_stopped) {
+    if (!server->sched.pool_stopped) {
         rf_job_pool_stop(server);
     }
     rf_job *j = pool->pending_head;
@@ -491,6 +554,20 @@ rf_job *rf_job_create_pull(rf_server *server, rf_conn *conn, int32_t stream_id,
     return job;
 }
 
+rf_job *rf_job_create_stage(rf_server *server, rf_conn *conn, int32_t stream_id,
+                            rf_upload_stage *stage) {
+    rf_job *job = (rf_job *)calloc(1, sizeof(rf_job));
+    if (!job) {
+        return NULL;
+    }
+    job->kind = RF_JOB_STAGE;
+    job->server = server;
+    job->conn = conn;
+    job->stream_id = stream_id;
+    job->stage = stage;
+    return job;
+}
+
 void rf_job_free_request_data(rf_job *job) {
     if (!job) {
         return;
@@ -504,6 +581,7 @@ void rf_job_free_request_data(rf_job *job) {
     free(job->pull_buf);
     job->pull_buf = NULL;
     job->pull_cap = 0;
+    rf_buf_free(&job->stage_buf);
 }
 
 void rf_job_destroy(rf_job *job) {
@@ -514,13 +592,26 @@ void rf_job_destroy(rf_job *job) {
         rf_producer_free(job->producer);
         job->producer = NULL;
     }
+    if (job->upload_handle) {
+        rf_upload_release(job->upload_handle);
+        job->upload_handle = NULL;
+    }
+    if (job->stage_writer) {
+        rf_upload_writer_abort(job->stage_writer);
+        job->stage_writer = NULL;
+    }
+    if (job->stage_handle) {
+        rf_upload_release(job->stage_handle);
+        job->stage_handle = NULL;
+    }
     rf_job_free_request_data(job);
     free(job);
 }
 
 static bool rf_job_pool_enqueue_locked(rf_server *server, rf_job *job) {
-    server->active_jobs++;
-    job->conn->pending_jobs++;
+    if (job->conn) {
+        job->conn->pending_jobs++;
+    }
 
     rf_job_pool *pool = &server->pool;
     uv_mutex_lock(&pool->lock);
@@ -537,19 +628,24 @@ static bool rf_job_pool_enqueue_locked(rf_server *server, rf_job *job) {
 }
 
 bool rf_job_pool_submit(rf_server *server, rf_job *job) {
-    if (server->active_jobs >= server->max_jobs || server->shutting_down) {
+    if (!rf_sched_admit_handler_job(&server->sched)) {
         return false;
     }
     return rf_job_pool_enqueue_locked(server, job);
 }
 
-bool rf_job_pool_submit_pull(rf_server *server, rf_job *job) {
-    if (server->active_jobs >= server->max_jobs ||
-        server->active_pull_jobs >= server->max_pull_jobs ||
-        server->pool_stopped) {
+bool rf_job_pool_submit_pull(rf_server *server, rf_job *job, rf_sched_stream *st) {
+    if (!rf_sched_admit_pull_job(&server->sched, st)) {
         return false;
     }
-    server->active_pull_jobs++;
+    return rf_job_pool_enqueue_locked(server, job);
+}
+
+bool rf_job_pool_submit_stage(rf_server *server, rf_job *job) {
+    if (server->sched.pool_stopped) {
+        return false;
+    }
+    server->active_stage_jobs++;
     return rf_job_pool_enqueue_locked(server, job);
 }
 

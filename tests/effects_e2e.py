@@ -235,7 +235,9 @@ def pkg_flags(pkg_name, fallback_libs):
 
 
 def curl_flags():
-    return pkg_flags("libcurl", ["-lcurl"])
+    cc,libs=pkg_flags("libcurl",["-lcurl"])
+    uvcc,uvlibs=pkg_flags("libuv",["-luv"])
+    return cc+uvcc,libs+uvlibs
 
 
 def libuv_flags():
@@ -250,8 +252,13 @@ def run_compiled_roc_e2e(tmp: Path, env: dict):
     pf_dir = tmp / "pf"
     pf_dir.mkdir()
     (pf_dir / "targets").mkdir()
-    shutil.copy2(ROOT / "platform/Host.roc", pf_dir / "Host.roc")
-    shutil.copy2(ROOT / "platform/Sse.roc", pf_dir / "Sse.roc")
+    # Minimal Host interface proving Effects.roc depends only on Host.perform!.
+    (pf_dir / "Host.roc").write_text(
+        "Host := [].{\n"
+        "\tperform! : Str, Str => Str\n"
+        "}\n",
+        encoding="utf-8",
+    )
     shutil.copy2(ROOT / "platform/Effects.roc", pf_dir / "Effects.roc")
 
     target = roc_native_target()
@@ -266,14 +273,7 @@ def run_compiled_roc_e2e(tmp: Path, env: dict):
         '\t\t"rf_effects_e2e_run": run_for_host!,\n'
         "\t}\n"
         "\thosted {\n"
-        '\t\t"rf_roc_equal": Host.secret_matches!,\n'
-        '\t\t"rf_roc_file": Host.file!,\n'
-        '\t\t"rf_roc_hex": Host.hex!,\n'
-        '\t\t"rf_roc_log": Host.log!,\n'
         '\t\t"rf_roc_perform": Host.perform!,\n'
-        '\t\t"rf_roc_stream": Host.stream!,\n'
-        '\t\t"rf_roc_token": Host.token!,\n'
-        '\t\t"rf_roc_unhex": Host.unhex!,\n'
         "\t}\n"
         "\ttargets: {\n"
         '\t\tinputs_dir: "targets/",\n'
@@ -320,14 +320,6 @@ def run_compiled_roc_e2e(tmp: Path, env: dict):
         "export fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void { abi.DefaultHandlers.rocCrashed(&host, bytes, len); }\n"
         "export fn roc_dbg(bytes: [*]const u8, len: usize) callconv(.c) void { abi.DefaultHandlers.rocDbg(&host, bytes, len); }\n"
         "export fn roc_expect_failed(bytes: [*]const u8, len: usize) callconv(.c) void { abi.DefaultHandlers.rocExpectFailed(&host, bytes, len); }\n"
-        "\n"
-        "export fn rf_roc_log(msg: abi.RocStr) callconv(.c) void { defer msg.decref(&host); }\n"
-        "export fn rf_roc_file(path: abi.RocStr) callconv(.c) void { defer path.decref(&host); }\n"
-        "export fn rf_roc_stream(src: abi.RocErasedCallable) callconv(.c) void { abi.decrefErasedCallable(src, &host); }\n"
-        "export fn rf_roc_token() callconv(.c) abi.RocStr { return abi.RocStr.empty(); }\n"
-        "export fn rf_roc_equal(a: abi.RocStr, b: abi.RocStr) callconv(.c) bool { defer a.decref(&host); defer b.decref(&host); return false; }\n"
-        "export fn rf_roc_hex(a: abi.RocListWith(u8, false)) callconv(.c) abi.RocStr { defer a.decref(&host); return abi.RocStr.empty(); }\n"
-        "export fn rf_roc_unhex(a: abi.RocStr) callconv(.c) abi.RocListWith(u8, false) { defer a.decref(&host); return abi.RocListWith(u8, false).empty(); }\n"
         "\n"
         "fn perform(operation: []const u8, argument: []const u8) !abi.RocStr {\n"
         "    if (std.mem.indexOfScalar(u8, operation, 0) != null or std.mem.indexOfScalar(u8, argument, 0) != null) return error.InvalidArgument;\n"

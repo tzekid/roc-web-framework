@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "rf.h"
+#include "transport_scheduler.h"
+#include "upload.h"
 
 #include <ctype.h>
 #include <stdatomic.h>
@@ -128,6 +130,37 @@ static const rf_header *find_header(const rf_request *req, const char *name) {
         }
     }
     return NULL;
+}
+
+static bool parse_query_str(rf_slice target, const char *key, char *out, size_t cap) {
+    if (!out || cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    size_t klen = strlen(key);
+    for (size_t i = 0; i < target.len; i++) {
+        if (target.ptr[i] == '?' || target.ptr[i] == '&') {
+            size_t pos = i + 1;
+            if (pos + klen + 1 <= target.len &&
+                memcmp(target.ptr + pos, key, klen) == 0 &&
+                target.ptr[pos + klen] == '=') {
+                size_t vpos = pos + klen + 1;
+                size_t n = 0;
+                while (vpos + n < target.len && target.ptr[vpos + n] != '&') {
+                    if (n + 1 < cap) {
+                        out[n] = (char)target.ptr[vpos + n];
+                    }
+                    n++;
+                }
+                if (n >= cap) {
+                    return false;
+                }
+                out[n] = '\0';
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static uint64_t parse_query_u64(rf_slice target, const char *key, uint64_t def_val) {
@@ -551,6 +584,140 @@ static void test_handler(const rf_request *req, rf_response *res) {
         res->status = 200;
         add_header_str(res, &hcap, "Content-Type", "application/octet-stream");
         add_header_str(res, &hcap, "Content-Length", "12345");
+    } else if (slice_eq(req->target, "/check-reserved")) {
+        bool has_res = false;
+        for (size_t i = 0; i < req->header_count; i++) {
+            if (rf_upload_is_reserved_header(req->headers[i].name)) {
+                has_res = true;
+                break;
+            }
+        }
+        res->status = 200;
+        add_header_str(res, &hcap, "Content-Type", "text/plain");
+        char body[128];
+        snprintf(body, sizeof(body), "has_reserved=%d body_len=%zu\n",
+                 has_res ? 1 : 0, req->body.len);
+        res->body = dup_str_slice(body);
+    } else if (slice_eq(req->target, "/upload-stats")) {
+        rf_upload_store *store = rf_upload_default_store();
+        rf_upload_stats ust;
+        memset(&ust, 0, sizeof(ust));
+        if (!store || !rf_upload_store_stats(store, &ust)) {
+            res->status = 404;
+            res->body = dup_str_slice("upload_disabled\n");
+        } else {
+            res->status = 200;
+            add_header_str(res, &hcap, "Content-Type", "text/plain");
+            char body[384];
+            snprintf(body, sizeof(body),
+                     "active_writers=%zu active_handles=%zu active_sessions=%zu "
+                     "staged_files=%zu staged_disk_bytes=%llu completed=%llu "
+                     "aborted=%llu published=%llu discarded=%llu\n",
+                     ust.active_writers, ust.active_handles, ust.active_sessions,
+                     ust.staged_files,
+                     (unsigned long long)ust.staged_disk_bytes,
+                     (unsigned long long)ust.total_completed,
+                     (unsigned long long)ust.total_aborted,
+                     (unsigned long long)ust.total_published,
+                     (unsigned long long)ust.total_discarded);
+            res->body = dup_str_slice(body);
+        }
+    } else if (slice_starts_with(req->target, "/upload-inspect")) {
+        rf_upload_store *store = rf_upload_default_store();
+        char tok[128];
+        if (!store || !parse_query_str(req->target, "token", tok, sizeof(tok))) {
+            res->status = 400;
+            res->body = dup_str_slice("missing_token\n");
+        } else {
+            char *meta = rf_upload_lookup_metadata_json(store, tok);
+            if (!meta) {
+                res->status = 404;
+                res->body = dup_str_slice("not_found\n");
+            } else {
+                res->status = 200;
+                add_header_str(res, &hcap, "Content-Type", "application/json");
+                res->body.ptr = (uint8_t *)meta;
+                res->body.len = strlen(meta);
+            }
+        }
+    } else if (slice_eq(req->target, "/upload") || slice_starts_with(req->target, "/upload?")) {
+        rf_upload_store *store = rf_upload_default_store();
+        size_t reserved_count = 0;
+        const rf_header *h_tok = NULL;
+        for (size_t i = 0; i < req->header_count; i++) {
+            if (rf_upload_is_reserved_header(req->headers[i].name)) {
+                reserved_count++;
+                h_tok = &req->headers[i];
+            }
+        }
+        if (!store || !h_tok || reserved_count != 1u || req->body.len != 0 ||
+            h_tok->value.len != RF_UPLOAD_TOKEN_LEN) {
+            res->status = 500;
+            char errb[160];
+            snprintf(errb, sizeof(errb),
+                     "bad_stage_handoff reserved=%zu body_len=%zu tok_len=%zu\n",
+                     reserved_count, req->body.len, h_tok ? h_tok->value.len : 0u);
+            res->body = dup_str_slice(errb);
+        } else {
+            char tok[RF_UPLOAD_TOKEN_LEN + 1];
+            memcpy(tok, h_tok->value.ptr, RF_UPLOAD_TOKEN_LEN);
+            tok[RF_UPLOAD_TOKEN_LEN] = '\0';
+
+            char *meta = rf_upload_lookup_metadata_json(store, tok);
+            if (!meta) {
+                res->status = 404;
+                res->body = dup_str_slice("token_not_found\n");
+            } else {
+                char pub_rel[256];
+                const char *pub_root = getenv("ROC_WEB_PUBLISH_ROOT");
+                if (pub_root && pub_root[0] &&
+                    parse_query_str(req->target, "publish", pub_rel, sizeof(pub_rel)) &&
+                    pub_rel[0]) {
+                    size_t part_idx = (size_t)parse_query_u64(req->target, "part", 0);
+                    rf_upload_publish_opts popts;
+                    memset(&popts, 0, sizeof(popts));
+                    popts.dest_root = pub_root;
+                    popts.dest_path = pub_rel;
+                    popts.overwrite = true;
+                    popts.create_dirs = true;
+                    rf_upload_publish_result pres;
+                    char perr[192];
+                    perr[0] = '\0';
+                    rf_upload_status pst = rf_upload_publish(
+                        store, tok, part_idx, &popts, &pres, perr, sizeof(perr));
+                    if (pst != RF_UPLOAD_OK) {
+                        free(meta);
+                        res->status = rf_upload_http_status(pst);
+                        res->body = dup_str_slice(perr[0] ? perr : rf_upload_status_code(pst));
+                        meta = NULL;
+                    } else {
+                        add_header_str(res, &hcap, "X-Published-Sha256", pres.sha256);
+                    }
+                }
+                if (meta) {
+                    res->status = 200;
+                    add_header_str(res, &hcap, "Content-Type", "application/json");
+                    add_header_str(res, &hcap, "X-Upload-Token", tok);
+                    add_header_str(res, &hcap, "X-Upload-Body-Len", "0");
+                    res->body.ptr = (uint8_t *)meta;
+                    res->body.len = strlen(meta);
+                }
+            }
+        }
+    } else if (slice_eq(req->target, "/metrics")) {
+        size_t need = rf_transport_metrics_format(NULL, 0, 1u);
+        uint8_t *buf = (uint8_t *)malloc(need + 1u);
+        if (buf) {
+            size_t wrote = rf_transport_metrics_format((char *)buf, need + 1u, 1u);
+            res->status = 200;
+            add_header_str(res, &hcap, "Content-Type",
+                           "application/openmetrics-text; version=1.0.0; charset=utf-8");
+            add_header_str(res, &hcap, "Cache-Control", "no-store");
+            res->body.ptr = buf;
+            res->body.len = wrote <= need ? wrote : need;
+        } else {
+            res->status = 500;
+        }
     } else if (slice_eq(req->target, "/stats")) {
         res->status = 200;
         add_header_str(res, &hcap, "Content-Type", "text/plain");
@@ -639,6 +806,41 @@ static int run_self_test(void) {
     if (rf_serve(&bad, test_handler) == 0) {
         return 1;
     }
+
+    /* Exercise compiled Zig scheduler directly from C and validate OpenMetrics output. */
+    rf_scheduler sched;
+    rf_sched_config scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.max_connections = 2;
+    scfg.max_jobs = 2;
+    scfg.max_streams = 2;
+    scfg.publish_global = 0;
+    rf_sched_init(&sched, &scfg);
+    if (sched.max_pull_jobs != 1u) {
+        return 1;
+    }
+    if (!rf_sched_admit_conn(&sched) || !rf_sched_admit_conn(&sched) || rf_sched_admit_conn(&sched)) {
+        return 1;
+    }
+    rf_sched_release_conn(&sched);
+    rf_sched_release_conn(&sched);
+    rf_sched_record_request_duration(&sched, 7);
+    rf_transport_metrics m;
+    rf_sched_snapshot_metrics(&sched, &m);
+    if (m.connections_high_water != 2u || m.connections_active != 0u ||
+        m.drops[RF_DROP_MAX_CONNECTIONS] != 1u || m.request_duration_count != 1u ||
+        m.request_duration_sum_ms != 7u) {
+        return 1;
+    }
+    char mbuf[8192];
+    size_t mn = rf_sched_format_metrics(&m, mbuf, sizeof(mbuf), 1u);
+    if (mn == 0 || mn >= sizeof(mbuf) ||
+        strstr(mbuf, "roc_web_transport_connections_high_water 2\n") == NULL ||
+        strstr(mbuf, "roc_web_transport_drops_total{reason=\"max_connections\"} 1\n") == NULL ||
+        strstr(mbuf, "# EOF\n") == NULL) {
+        return 1;
+    }
+    rf_sched_deinit(&sched);
     return 0;
 }
 

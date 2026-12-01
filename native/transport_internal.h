@@ -2,6 +2,8 @@
 #define ROC_WEB_TRANSPORT_INTERNAL_H
 
 #include "rf.h"
+#include "transport_scheduler.h"
+#include "upload.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -24,6 +26,8 @@
 #define RF_WRITE_CHUNK_BYTES (64u * 1024u)
 #define RF_WRITE_LOW_WATER_BYTES (32u * 1024u)
 #define RF_PULL_CHUNK_BYTES (16u * 1024u)
+#define RF_STAGE_MAX_PENDING_BYTES (256u * 1024u)
+#define RF_STAGE_LOW_WATER_BYTES (128u * 1024u)
 #define RF_SHUTDOWN_GRACE_MS 5000u
 
 /* Bounded heartbeat range for RF_WAIT_REVISION streams when no commit arrives. */
@@ -53,8 +57,7 @@ typedef struct rf_conn rf_conn;
 typedef struct rf_job rf_job;
 typedef struct rf_h2_stream rf_h2_stream;
 typedef struct rf_wait_timer rf_wait_timer;
-typedef struct rf_rev_waiter rf_rev_waiter;
-typedef struct rf_pull_node rf_pull_node;
+typedef struct rf_upload_stage rf_upload_stage;
 
 /* Growable binary-safe byte buffer. */
 typedef struct {
@@ -78,7 +81,8 @@ typedef struct {
 
 typedef enum {
     RF_JOB_HANDLER = 0,
-    RF_JOB_PULL
+    RF_JOB_PULL,
+    RF_JOB_STAGE
 } rf_job_kind;
 
 /* Bounded asynchronous job sent to the worker pool. */
@@ -90,6 +94,7 @@ struct rf_job {
     int32_t stream_id; /* 0 for H1; >0 for H2 stream */
 
     /* Handler job fields (RF_JOB_HANDLER) */
+    uint64_t req_start_ms;
     rf_buf method_buf;
     rf_buf target_buf;
     rf_buf body_buf;
@@ -97,6 +102,7 @@ struct rf_job {
     rf_header *headers_view;
     rf_request request;
     rf_response response;
+    rf_upload_handle *upload_handle; /* released on worker immediately after handler returns */
 
     /* Producer pull job fields (RF_JOB_PULL): producer is exclusively owned here while pulling. */
     rf_producer *producer;
@@ -105,6 +111,41 @@ struct rf_job {
     size_t pull_written;
     unsigned pull_wait_ms;
     rf_pull_result pull_result;
+
+    /* Inbound body staging fields (RF_JOB_STAGE): writer/handle exclusively owned while running. */
+    rf_upload_stage *stage;
+    rf_upload_writer *stage_writer;
+    rf_upload_handle *stage_handle;
+    rf_buf stage_buf;
+    bool stage_do_finish;
+    bool stage_do_abort;
+    rf_upload_status stage_status;
+    char stage_err[192];
+};
+
+/* Off-loop incremental body staging controller (loop-thread owned; writer moves onto RF_JOB_STAGE). */
+struct rf_upload_stage {
+    struct rf_upload_stage *q_prev;
+    struct rf_upload_stage *q_next;
+    bool queued;
+
+    rf_server *server;
+    rf_conn *conn;
+    int32_t stream_id; /* 0 for H1; >0 for H2 */
+
+    rf_upload_writer *writer;
+    rf_upload_handle *handle;
+
+    rf_buf pending_in;
+    size_t inflight_bytes;
+
+    bool eof_received;
+    bool abort_requested;
+    bool owner_detached;
+    bool job_in_flight;
+    bool failed;
+    rf_upload_status fail_status;
+    char fail_err[192];
 };
 
 /* Dedicated bounded worker thread pool. */
@@ -131,25 +172,6 @@ struct rf_wait_timer {
     rf_server *server;
     rf_conn *conn;
     int32_t stream_id; /* 0 for H1; >0 for H2 stream */
-};
-
-/* Intrusive registration node for RF_WAIT_REVISION streams (loop-thread owned). */
-struct rf_rev_waiter {
-    struct rf_rev_waiter *prev;
-    struct rf_rev_waiter *next;
-    rf_conn *conn;
-    int32_t stream_id; /* 0 for H1; >0 for H2 stream */
-    uint64_t wake_epoch;
-    bool linked;
-};
-
-/* Intrusive FIFO fair scheduling node for streams ready to run a pull job (loop-thread owned). */
-struct rf_pull_node {
-    struct rf_pull_node *prev;
-    struct rf_pull_node *next;
-    rf_conn *conn;
-    int32_t stream_id; /* 0 for H1; >0 for H2 stream */
-    bool queued;
 };
 
 /* Connection protocol state. */
@@ -182,6 +204,8 @@ typedef struct {
     bool reject_too_large;
     bool reject_hdr_too_large;
     bool reject_bad_request;
+    unsigned reject_upload_status;
+    const char *reject_upload_code;
     bool expect_100_continue;
     bool keep_alive;
     bool is_head;
@@ -192,6 +216,10 @@ typedef struct {
     rf_buf cur_hdr_name;
     rf_buf cur_hdr_value;
     rf_header_list headers;
+
+    /* Incremental inbound body staging (NULL for regular routes) */
+    rf_upload_stage *stage;
+    bool waiting_stage;
 
     /* Leftover bytes after llhttp_pause for pipelining */
     rf_buf leftover;
@@ -206,16 +234,13 @@ typedef struct {
 
     /* Producer streaming state */
     bool producer_mode;
-    bool counted_producer;
     bool chunked_response;
-    bool pull_in_flight;
-    bool producer_eof;
     int64_t producer_length;
     rf_wait_timer *wait_timer;
-    rf_rev_waiter rev_waiter;
-    rf_pull_node pull_node;
+    rf_sched_stream sched_stream;
 
-    /* Observation state */
+    /* Observation & duration state */
+    uint64_t req_start_ms;
     unsigned response_status;
     uint64_t response_bytes_sent;
     bool response_observed;
@@ -234,32 +259,36 @@ struct rf_h2_stream {
     rf_header_list headers;
 
     bool has_host_header;
+    bool has_content_length;
+    int64_t declared_content_length;
     bool headers_complete;
     bool request_complete;
     bool is_head;
     bool too_large;
     bool hdr_too_large;
+    bool stage_failed;
     bool timed_out;
     bool responded;
+    bool waiting_stage;
     bool waiting_job;
     bool has_response;
+
+    /* Incremental inbound body staging (NULL for regular routes) */
+    rf_upload_stage *stage;
+    size_t stage_unconsumed_bytes;
 
     rf_response response;
     size_t body_offset;
 
     /* Producer streaming state */
     bool producer_mode;
-    bool counted_producer;
-    bool pull_in_flight;
-    bool pull_eof;
     bool data_deferred;
     bool needs_pull;
     int64_t producer_length;
     rf_buf pull_buf;
     size_t pull_offset;
     rf_wait_timer *wait_timer;
-    rf_rev_waiter rev_waiter;
-    rf_pull_node pull_node;
+    rf_sched_stream sched_stream;
 
     /* Per-stream timeout & flow-control stall timestamps (uv_now ms) */
     uint64_t stream_start_ms;
@@ -294,6 +323,7 @@ struct rf_conn {
     bool use_tls;
     bool reading;
     bool read_paused_backpressure;
+    bool read_paused_stage;
     bool peer_eof;
     bool closing;
     bool tcp_closed;
@@ -342,18 +372,15 @@ struct rf_server {
     bool async_open;
     bool wake_async_open;
     bool wake_pending;
+    bool application_stop_pending;
+    void (*on_drain)(void);
+    void (*heap_pressure)(uint64_t active);
     bool timer_open;
     bool sweep_open;
-    bool shutting_down;
-    bool pool_stopped;
 
     rf_handler handler;
     rf_observer observe;
     size_t max_body_bytes;
-    unsigned max_connections;
-    unsigned max_jobs;
-    unsigned max_pull_jobs;
-    unsigned max_active_producers;
 
     uint64_t header_timeout_ms;
     uint64_t body_timeout_ms;
@@ -363,16 +390,17 @@ struct rf_server {
     SSL_CTX *tls_ctx;
 
     rf_conn *conns_head;
-    rf_rev_waiter *rev_head;
-    rf_rev_waiter *rev_tail;
-    rf_pull_node *pull_ready_head;
-    rf_pull_node *pull_ready_tail;
-
-    unsigned active_connections;
-    unsigned active_jobs;
-    unsigned active_pull_jobs;
-    unsigned active_producers;
     unsigned open_wait_timers;
+
+    /* Off-loop inbound upload staging (NULL store when ROC_WEB_STAGE_PATH is unset) */
+    rf_upload_store *upload_store;
+    unsigned active_stage_jobs;
+    unsigned max_stage_jobs;
+    rf_upload_stage *stage_ready_head;
+    rf_upload_stage *stage_ready_tail;
+
+    /* Zig-owned deterministic admission, stream scheduler & finite-enum metrics */
+    rf_scheduler sched;
 
     rf_job_pool pool;
 };
@@ -397,6 +425,9 @@ void rf_header_list_free(rf_header_list *list);
 bool rf_header_list_push(rf_header_list *list,
                          const uint8_t *name, size_t name_len,
                          const uint8_t *value, size_t value_len);
+bool rf_header_list_push_reserved(rf_header_list *list,
+                                  const uint8_t *name, size_t name_len,
+                                  const uint8_t *value, size_t value_len);
 bool rf_slice_eq_ci(const uint8_t *a, size_t a_len, const char *lit);
 bool rf_header_name_valid(const uint8_t *p, size_t len);
 bool rf_header_value_valid(const uint8_t *p, size_t len);
@@ -412,22 +443,29 @@ rf_job *rf_job_create(rf_server *server, rf_conn *conn, int32_t stream_id,
                       rf_header_list *headers);
 rf_job *rf_job_create_pull(rf_server *server, rf_conn *conn, int32_t stream_id,
                            rf_producer *producer, size_t cap);
+rf_job *rf_job_create_stage(rf_server *server, rf_conn *conn, int32_t stream_id,
+                            rf_upload_stage *stage);
 void rf_job_free_request_data(rf_job *job);
 void rf_job_destroy(rf_job *job);
 bool rf_job_pool_submit(rf_server *server, rf_job *job);
-bool rf_job_pool_submit_pull(rf_server *server, rf_job *job);
+bool rf_job_pool_submit_pull(rf_server *server, rf_job *job, rf_sched_stream *st);
+bool rf_job_pool_submit_stage(rf_server *server, rf_job *job);
 rf_job *rf_job_pool_drain_done(rf_server *server);
+
+/* Inbound body staging coordinator (transport.c) */
+rf_upload_stage *rf_stage_create(rf_server *server, rf_conn *conn, int32_t stream_id,
+                                 rf_upload_writer *writer);
+void rf_stage_free(rf_upload_stage *stage);
+void rf_stage_try_dispatch(rf_upload_stage *stage);
+void rf_stage_abort_and_detach(rf_upload_stage **slot);
+void rf_stage_release_handle_async(rf_server *server, rf_upload_handle *handle);
+void rf_server_drain_stage_ready(rf_server *server);
 
 /* Connection I/O, timer, wake, queue, observer & lifecycle callbacks (transport.c) */
 uint64_t rf_server_now_ms(rf_server *server);
 void rf_server_observe(rf_server *server, unsigned status, uint64_t bytes, rf_terminal_code terminal);
 rf_wait_timer *rf_wait_timer_start(rf_conn *conn, int32_t stream_id, unsigned delay_ms);
 void rf_wait_timer_cancel(rf_wait_timer **slot);
-void rf_rev_waiter_register(rf_server *server, rf_rev_waiter *w, rf_conn *conn,
-                            int32_t stream_id, uint64_t epoch);
-void rf_rev_waiter_unlink(rf_server *server, rf_rev_waiter *w);
-void rf_pull_queue_push(rf_server *server, rf_pull_node *node, rf_conn *conn, int32_t stream_id);
-void rf_pull_queue_remove(rf_server *server, rf_pull_node *node);
 void rf_server_drain_pull_ready(rf_server *server);
 bool rf_conn_write_app(rf_conn *conn, const uint8_t *data, size_t len);
 void rf_conn_flush_wire(rf_conn *conn);
@@ -456,8 +494,9 @@ void rf_h1_on_data(rf_conn *conn, const uint8_t *data, size_t len);
 void rf_h1_on_eof(rf_conn *conn);
 void rf_h1_on_job_done(rf_conn *conn, rf_response *res);
 void rf_h1_on_pull_done(rf_conn *conn, rf_job *job);
+void rf_h1_on_stage_done(rf_conn *conn, rf_upload_stage *stage, rf_job *job, size_t staged_bytes);
 void rf_h1_on_wait_timer(rf_conn *conn);
-void rf_h1_on_revision_wake(rf_conn *conn);
+bool rf_h1_on_revision_wake(rf_conn *conn);
 bool rf_h1_try_submit_pull(rf_conn *conn);
 void rf_h1_on_write_complete(rf_conn *conn);
 void rf_h1_on_sweep(rf_conn *conn, uint64_t now_ms);
@@ -469,8 +508,9 @@ void rf_h2_cleanup(rf_conn *conn);
 void rf_h2_on_data(rf_conn *conn, const uint8_t *data, size_t len);
 void rf_h2_on_job_done(rf_conn *conn, int32_t stream_id, rf_response *res);
 void rf_h2_on_pull_done(rf_conn *conn, rf_job *job);
+void rf_h2_on_stage_done(rf_conn *conn, rf_upload_stage *stage, rf_job *job, size_t staged_bytes);
 void rf_h2_on_wait_timer(rf_conn *conn, int32_t stream_id);
-void rf_h2_on_revision_wake(rf_conn *conn, int32_t stream_id);
+bool rf_h2_on_revision_wake(rf_conn *conn, int32_t stream_id);
 bool rf_h2_try_submit_pull(rf_conn *conn, int32_t stream_id);
 void rf_h2_on_write_complete(rf_conn *conn);
 void rf_h2_on_sweep(rf_conn *conn, uint64_t now_ms);

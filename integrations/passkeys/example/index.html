@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Passkeys Demo</title>
+</head>
+<body>
+  <main>
+    <h1>Passkeys</h1>
+    <label for="actor">Actor</label>
+    <input id="actor" name="actor" value="alice" autocomplete="username webauthn">
+    <button id="register-btn" type="button">Register passkey</button>
+    <button id="login-btn" type="button">Sign in with passkey</button>
+    <pre id="status"></pre>
+  </main>
+  <script>
+    function b64urlToBytes(b64url) {
+      const padded = b64url.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64url.length + 3) % 4);
+      const bin = atob(padded);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    function bytesToB64url(buf) {
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    }
+
+    async function postJson(url, body, extraHeaders) {
+      const res = await fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: Object.assign({ "content-type": "application/json" }, extraHeaders || {}),
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      let parsed = text;
+      try { parsed = JSON.parse(text); } catch (_) {}
+      return { status: res.status, body: parsed };
+    }
+
+    window.registerPasskey = async function(actor, displayName) {
+      const begin = await postJson("/passkeys/register/begin", {
+        actor: actor,
+        display_name: displayName || actor,
+      });
+      if (begin.status !== 200) {
+        return { stage: "begin", status: begin.status, body: begin.body };
+      }
+      const opts = begin.body;
+      const cred = await navigator.credentials.create({
+        publicKey: {
+          challenge: b64urlToBytes(opts.challenge),
+          rp: { id: opts.rp_id, name: opts.rp_name },
+          user: {
+            id: b64urlToBytes(opts.user_id),
+            name: opts.user_name,
+            displayName: opts.user_display_name,
+          },
+          pubKeyCredParams: opts.pub_key_alg_ids.map((alg) => ({ type: "public-key", alg })),
+          timeout: opts.timeout_ms,
+          attestation: "none",
+          excludeCredentials: opts.exclude_credentials.map((id) => ({
+            type: "public-key",
+            id: b64urlToBytes(id),
+          })),
+          authenticatorSelection: {
+            residentKey: "preferred",
+            userVerification: opts.require_user_verification ? "required" : "preferred",
+          },
+        },
+      });
+      const payload = {
+        challenge: opts.challenge,
+        attestation_object: bytesToB64url(cred.response.attestationObject),
+        client_data_json: bytesToB64url(cred.response.clientDataJSON),
+      };
+      const complete = await postJson("/passkeys/register/complete", payload);
+      return { stage: "complete", status: complete.status, body: complete.body, payload };
+    };
+
+    window.loginPasskey = async function(actor) {
+      const begin = await postJson("/passkeys/login/begin", { actor: actor || "" });
+      if (begin.status !== 200) {
+        return { stage: "begin", status: begin.status, body: begin.body };
+      }
+      const opts = begin.body;
+      const publicKey = {
+        challenge: b64urlToBytes(opts.challenge),
+        rpId: opts.rp_id,
+        timeout: opts.timeout_ms,
+        userVerification: opts.require_user_verification ? "required" : "preferred",
+      };
+      if (opts.allow_credentials && opts.allow_credentials.length > 0) {
+        publicKey.allowCredentials = opts.allow_credentials.map((id) => ({
+          type: "public-key",
+          id: b64urlToBytes(id),
+        }));
+      }
+      const assertion = await navigator.credentials.get({ publicKey });
+      const payload = {
+        challenge: opts.challenge,
+        credential_id: bytesToB64url(assertion.rawId),
+        authenticator_data: bytesToB64url(assertion.response.authenticatorData),
+        client_data_json: bytesToB64url(assertion.response.clientDataJSON),
+        signature: bytesToB64url(assertion.response.signature),
+      };
+      const complete = await postJson("/passkeys/login/complete", payload);
+      return { stage: "complete", status: complete.status, body: complete.body, payload };
+    };
+
+    window.replayRegistration = function(payload) {
+      return postJson("/passkeys/register/complete", payload);
+    };
+
+    window.replayAssertion = function(payload) {
+      return postJson("/passkeys/login/complete", payload);
+    };
+
+    window.fetchMe = async function() {
+      const res = await fetch("/api/me", { credentials: "same-origin" });
+      const text = await res.text();
+      let parsed = text;
+      try { parsed = JSON.parse(text); } catch (_) {}
+      return { status: res.status, body: parsed };
+    };
+
+    window.fetchCredentials = async function() {
+      const res = await fetch("/api/credentials", { credentials: "same-origin" });
+      const text = await res.text();
+      let parsed = text;
+      try { parsed = JSON.parse(text); } catch (_) {}
+      return { status: res.status, body: parsed };
+    };
+
+    window.logoutSession = function(csrf) {
+      return postJson("/logout", {}, { "x-csrf-token": csrf });
+    };
+
+    const statusEl = document.getElementById("status");
+    document.getElementById("register-btn").addEventListener("click", async () => {
+      const actor = document.getElementById("actor").value;
+      statusEl.textContent = JSON.stringify(await window.registerPasskey(actor, actor), null, 2);
+    });
+    document.getElementById("login-btn").addEventListener("click", async () => {
+      const actor = document.getElementById("actor").value;
+      statusEl.textContent = JSON.stringify(await window.loginPasskey(actor), null, 2);
+    });
+  </script>
+</body>
+</html>

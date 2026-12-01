@@ -80,8 +80,8 @@ Packagers and installers both enforce strict hygiene and reject any bundle conta
 | `x64mac` | `x64mac` | `x86_64-macos` | `macho64` / `x86_64` | CI qualification target (`macos-15-intel`) |
 | `x64musl` | `x64musl` | `x86_64-linux-musl` | `elf64` / `x86_64` | CI qualification target (`ubuntu-24.04`) |
 | `arm64musl` | `arm64musl` | `aarch64-linux-musl` | `elf64` / `arm64` | CI qualification target (`ubuntu-24.04-arm`) |
-| `x64glibc` | `x64glibc` | `x86_64-linux-gnu` | `elf64` / `x86_64` | CI qualification target (`ubuntu-24.04`) |
-| `arm64glibc` | `arm64glibc` | `aarch64-linux-gnu` | `elf64` / `arm64` | CI qualification target (`ubuntu-24.04-arm`) |
+| `x64glibc` | `x64glibc` | `x86_64-linux-gnu.2.39` | `elf64` / `x86_64` | CI qualification target (`ubuntu-24.04`) |
+| `arm64glibc` | `arm64glibc` | `aarch64-linux-gnu.2.39` | `elf64` / `arm64` | CI qualification target (`ubuntu-24.04-arm`) |
 | `x64win` | `x64win` | `x86_64-windows-msvc` | `coff` / `x86_64` | CI qualification target (`windows-2025`) |
 
 Every object file (`roc-host`, `native/objects/*`) and **every object member inside every static archive** (`native/libs/*`) is inspected in pure Python:

@@ -3296,6 +3296,9 @@ static char *op_command(const rf_json *req) {
             sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
             release_writer();
             buf_free(&results_buf);
+            if (strncmp(err, "authorizer_denied:", 18) == 0) {
+                return make_error_json("authorizer_denied: statement %zu:%s", i, err + 18);
+            }
             return make_error_json("statement %zu: %s", i, err);
         }
         if (!bind_params(stmt, params, err, sizeof(err))) {
@@ -4383,8 +4386,28 @@ static char *op_restore(const rf_json *req) {
         }
     }
 
+    const char *expected_sha = NULL;
+    const rf_json *snode = json_obj_get(req, "expected_sha256");
+    if (snode && snode->type != RF_JSON_NULL) {
+        expected_sha = json_as_cstr(snode);
+        if (!expected_sha || expected_sha[0] == '\0') {
+            return make_error_json("restore 'expected_sha256' must be a non-empty string or null");
+        }
+    }
+
     if (!rf_fs_stat_regular(src_path)) {
         return make_error_json("restore source '%s' does not exist or is not a regular file", src_path);
+    }
+
+    if (expected_sha) {
+        char actual_sha[65];
+        if (!sha256_file_hex(src_path, actual_sha, NULL)) {
+            return make_error_json("failed to hash restore source '%s'", src_path);
+        }
+        if (!ct_str_eq(actual_sha, expected_sha)) {
+            return make_error_json("restore_checksum_mismatch: expected %s, got %s",
+                                   expected_sha, actual_sha);
+        }
     }
 
     char err[512];

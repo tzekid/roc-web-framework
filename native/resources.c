@@ -131,6 +131,7 @@ void rf_observe(unsigned status, uint64_t bytes, unsigned terminal) {
   dropped += lost;
   uv_mutex_unlock(&counters_lock);
 }
+extern size_t rf_transport_metrics_format(uint8_t *, size_t, uint8_t);
 static void metrics(rf_response *r) {
   uint64_t results[6], ends[3], bytes, lost;
   uv_once(&once, init);
@@ -155,13 +156,27 @@ static void metrics(rf_response *r) {
     n += (size_t)snprintf(out + n, sizeof(out) - n,
                           "roc_web_terminations_total{outcome=\"%s\"} %llu\n",
                           labels[i], (unsigned long long)ends[i]);
-  snprintf(
-      out + n, sizeof(out) - n,
-      "# TYPE roc_web_representation_bytes "
-      "counter\nroc_web_representation_bytes_total %llu\n# TYPE "
-      "roc_web_dropped_logs counter\nroc_web_dropped_logs_total %llu\n# EOF\n",
-      (unsigned long long)bytes, (unsigned long long)lost);
-  r->body = dup_string(out);
+  snprintf(out + n, sizeof(out) - n,
+           "# TYPE roc_web_representation_bytes "
+           "counter\nroc_web_representation_bytes_total %llu\n# TYPE "
+           "roc_web_dropped_logs counter\nroc_web_dropped_logs_total %llu\n",
+           (unsigned long long)bytes, (unsigned long long)lost);
+  uint8_t transport[12288];
+  size_t tn = rf_transport_metrics_format(transport, sizeof(transport), 0);
+  size_t own = strlen(out);
+  if (tn >= sizeof(transport)) {
+    rf_error_response(r, 500);
+    return;
+  }
+  uint8_t *full = malloc(own + tn + 6);
+  if (!full) {
+    rf_error_response(r, 500);
+    return;
+  }
+  memcpy(full, out, own);
+  memcpy(full + own, transport, tn);
+  memcpy(full + own + tn, "# EOF\n", 6);
+  r->body = (rf_slice){full, own + tn + 6};
   r->status = 200;
   if (!r->body.ptr ||
       !rf_set_header(

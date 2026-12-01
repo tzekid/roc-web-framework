@@ -2,11 +2,14 @@
 
 This document describes the application authoring layer for Roc 0.1.0 web applications:
 
-- [platform/Html.roc](../platform/Html.roc): opaque, HTML-escaped markup module exposed by the platform.
-- [tools/views.py](../tools/views.py): template, partial, and fragment compiler producing ordinary Roc modules.
+- [platform/Html.roc](../platform/Html.roc): opaque, HTML-escaped markup module and opt-in native `ViewPlan` (`Host.perform! "view.*"`) shim exposed by the platform.
+- [tools/views.py](../tools/views.py): template, partial, and fragment compiler producing ordinary Roc modules and optional portable `RFVW`/`RFVB` bytecode resources.
+- [tools/view_hot.py](../tools/view_hot.py): zero-rebuild markup hot-reload coordinator classifying compatible literal-only edits vs. structural/type rebuilds.
+- [native/views.h](../native/views.h) / [native/views.c](../native/views.c): portable C11 + `libuv` bytecode VM and dev-only atomic sidecar engine.
 - [tools/routes.py](../tools/routes.py): composable JSON route specification compiler with typed parameters, inverse links, conflict detection, and 404/405 support.
 - [tools/dev.py](../tools/dev.py): development loop coordinating generation, external compilation, diagnostics, last-good-service preservation, and markup reload.
-- [examples/authoring/](../examples/authoring/): end-to-end example application exercising all authoring tools.
+- [examples/authoring/](../examples/authoring/): end-to-end example application exercising pure typed views and routes.
+- [examples/view_hot/](../examples/view_hot/): end-to-end example application exercising opt-in `render!` / `ViewPlan` native bytecode execution and zero-rebuild markup hot reload.
 
 All build-time tools use only the Python 3 standard library. Generated views and routes are ordinary Roc 0.1.0 modules that compile and link natively with the application archive into the Zig/C host binary on every supported target—no target-specific binary section patching or runtime template filesystem lookup is required.
 
@@ -405,7 +408,60 @@ The root `./web` CLI and in-process native generation reloader (`tools/hot.py`) 
 
 ---
 
-## 6. Attributions
+## 6. Opt-In Native `render!`, Portable Linked Resources, and Zero-Rebuild Markup Hot Reload
+
+Existing pure typed `render` / `render_str` and fragment `fragment` / `fragment_str` functions continue to work unchanged. Applications that want native template execution from portable linked resources and zero-rebuild markup hot reload in development can opt in either:
+
+- **Per template**: add `hot` (or `plan`) on its own line inside the template's `{{% ... %}}` header block, or
+- **Project-wide**: pass `--plan` (alias `--hot`) to `python3 tools/views.py build`.
+
+### Generated Opt-In API & Portable Linked Resources
+
+For each opt-in template (e.g., `views/Board.html`), `tools/views.py` emits:
+
+1. `generated/Board.vbc.b64`: portable base64-encoded `RFVW` v1 binary bytecode containing uniquely indexed static literal opcodes (`OP_LITERAL`), typed dynamic slot opcodes (`OP_SLOT_TEXT`, `OP_SLOT_HTML`), control-flow opcodes (`OP_BRANCH_BEGIN/END`, `OP_EACH_BEGIN/END`, `OP_SCOPE_BEGIN/END`, `OP_FRAGMENT_CALL`), entry points for `__main__` and every standalone `{{$Fragment}}`, a 32-byte SHA-256 **structural/contract digest**, and a 32-byte body SHA-256 checksum.
+2. `generated/Board.roc`: embeds the compiled default resource via `import "Board.vbc.b64" as rf_view_default_bytecode : Str` (linked portably into the Roc archive on macOS, Linux, and native Windows x64 with zero linker-script or section-patching hacks), preserves all pure `render`/`fragment` functions, and adds:
+   - `Board.view_name : Str`, `Board.structural_digest : Str`, `Board.default_bytecode : Str`
+   - `Board.plan : Ctx -> Html.ViewPlan`
+   - `Board.render! : Ctx => Try(Html, Html.ViewError)`
+   - `Board.render_str! : Ctx => Try(Str, Html.ViewError)`
+   - On each standalone fragment `Frag`: `Frag.fragment_slots`, `Frag.fragment_plan`, `Frag.fragment!`, `Frag.fragment_str!`.
+3. Optional C resource header (`--c-resources <path>`): emits portable static `const uint8_t[]` arrays and an `RFVB` v1 multi-view bundle loadable directly from C via `rf_view_register_resource()` or `rf_view_register_bundle()`.
+
+### Platform `Html` ViewPlan Shim (`Host.perform! "view.*"`)
+
+`platform/Html.roc` exposes an opaque `Html.Slot` type (`Html.slot_text`, `Html.slot_html`, `Html.slot_raw`, `Html.slot_branch`, `Html.slot_branch_lazy`, `Html.slot_each`, `Html.slot_scope`), `Html.ViewPlan`, `Html.ViewError`, and:
+
+- `Html.render_plan! : ViewPlan => Try(Html, ViewError)` — calls `Host.perform! "view.render"` (lazily calling `"view.register"` once with the embedded compiled default bytecode on first render).
+- `Html.render_plan_str! : ViewPlan => Try(Str, ViewError)`
+- `Html.view_status! : Str => Try(Str, ViewError)` — queries registered views, active source (`"default"` vs `"sidecar"`), generation, revision, hot-swap/rejection counters, and last error.
+- `Html.view_reload! : Str => Try(Str, ViewError)` — requests a dev-sidecar scan (no-op in production).
+
+### Security, Escaping, and Stale-Generation Guarantees
+
+- **No text search-and-replace**: The native bytecode VM (`native/views.c`) executes uniquely indexed `OP_LITERAL(lit_idx)` instructions directly alongside typed dynamic slots. Static markup updates can never alter or corrupt rendered user strings even when user data matches old markup literals.
+- **Preserved escaping and nesting**: `OP_SLOT_TEXT` performs UTF-8-preserving HTML escaping (`&`, `<`, `>`, `"`, `'`), while `OP_SLOT_HTML` emits already-escaped `Html` fragments or explicit `{{{ raw }}}` values without double-escaping. Loops, conditionals, record scopes, and standalone fragments execute with bounded stack depth, step count, and output byte caps.
+- **Development-only atomic sidecars**: Reading sidecars from `ROC_WEB_VIEW_DEV_DIR` is strictly gated on `-DRF_DEV_HOST` (enabled only in `./web dev`). Production binaries (`./web build` / `./web run`) ignore `ROC_WEB_VIEW_DEV_DIR` completely and always execute embedded compiled defaults.
+- **Structural/contract digest & safety-context gate**: `tools/view_hot.py` hashes the view name, `Ctx` contract, imports, fragments, normalized opcode skeleton (excluding literal bytes), dynamic expressions/types, and HTML safety contexts (`html_escaped`, `attr_url`, `attr_active`, `raw_script_style`, `tag_unquoted`, `html_trusted`).
+  - Compatible markup-only edits (including inside partials and standalone fragments) atomically write `<sidecar_dir>/<encoded_view>.vbc` (temp file + `fsync` + `os.replace`) with **zero Roc rebuild, same process, unchanged `init!` counter, and unchanged `Context`**.
+  - Syntax, HTML-balance, or type errors write no sidecar and preserve the last good view with `file:line:col` diagnostics.
+  - Structural, type, expression, template-set, or escaping-context changes (e.g., `{{ x }}` -> `{{{ x }}}`, moving text into `<script>`, `<a href=...>`, or an unquoted attribute) return `rebuild_required` (exit code `2`) so `tools/hot.py` runs the existing compiled Roc generation reload path.
+- **Stale-generation & corruption guards**: Every sidecar binds `structural_digest`, `base_default_sha256`, `generation`, monotonic `revision`, and `body_sha256`. Corrupt/truncated sidecars, mismatched digests, revision rollbacks, or stale sidecars left over from an earlier compiled generation are rejected atomically while keeping the active valid view serving uninterrupted.
+
+### CLI Usage (`tools/view_hot.py`)
+
+```bash
+python3 tools/view_hot.py init   --app-dir examples/view_hot --sidecar-dir /tmp/views --generation 0 --json
+python3 tools/view_hot.py apply  --app-dir examples/view_hot --sidecar-dir /tmp/views --generation 0 --json
+python3 tools/view_hot.py sync   --app-dir examples/view_hot --sidecar-dir /tmp/views --generation 1 --json
+python3 tools/view_hot.py status --sidecar-dir /tmp/views --json
+```
+
+Exit codes for `apply`: `0` (`hot_swapped` or `noop`), `1` (`error`, last good view preserved), `2` (`rebuild_required`).
+
+---
+
+## 7. Attributions
 
 Template syntax concepts (explicit section binders `{{#items |item|}}`, boolean conditionals `{{?flag}}`, inverted sections `{{^items}}`, header contract blocks `{{% ... %}}`, scoped partials `{{> Name}}`, and standalone fragments `{{$Row}}...{{/Row}}`) are inspired by the Rocstache template design in `roux` (Copyright (c) 2026 y2k, MIT License) and Mustache. All code in `platform/Html.roc`, `tools/views.py`, `tools/routes.py`, `tools/dev.py`, `examples/authoring/`, and `tests/authoring*` is an original implementation targeting portable Roc 0.1.0 modules.
 

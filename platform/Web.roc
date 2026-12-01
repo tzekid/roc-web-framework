@@ -66,4 +66,9 @@ Web := [].{
 		field = request.headers.find_first(|item| item.name.caseless_ascii_equals(name)) ? |_| NotFound
 		Ok(field.value)
 	}
+	stop_after! : Response, U8 => Response
+	stop_after! = |response, code| {
+		Host.stop!(code)
+		response
+	}
 }

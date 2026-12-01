@@ -1,3 +1,4 @@
+import Host
 import Web
 
 ## Checked, escaped HTML construction and serialization.
@@ -9,6 +10,23 @@ Html :: [Html(Str)].{
 
 	## An HTML element attribute. Values are always HTML-escaped when rendered.
 	Attr : { name : Str, value : Str }
+
+	## Opaque typed dynamic slot passed into a native `ViewPlan`.
+	Slot :: [Slot(Str)]
+
+	## Error returned when native view bytecode registration or rendering fails.
+	ViewError : [ViewFailed(Str)]
+
+	## Checked native view execution plan pairing an embedded default RFVW
+	## bytecode resource with typed dynamic slots and a structural contract digest.
+	ViewPlan : {
+		view : Str,
+		entry : Str,
+		digest : Str,
+		default_hash : Str,
+		default_bytecode : Str,
+		slots : List(Slot),
+	}
 
 	## Canonical Content-Type header value for UTF-8 HTML responses.
 	content_type : Str
@@ -162,6 +180,161 @@ Html :: [Html(Str)].{
 	## Build a 200 OK HTML `Web.Response`.
 	ok : Html -> Web.Response
 	ok = |doc| Web.html(200, to_str(doc))
+
+	## Typed text dynamic slot (HTML-escaped by the native bytecode VM).
+	slot_text : Str -> Slot
+	slot_text = |value| Slot("{\"t\":\"text\",\"v\":${Json.to_str(value)}}")
+
+	## Typed already-escaped `Html` fragment slot.
+	slot_html : Html -> Slot
+	slot_html = |value| Slot("{\"t\":\"html\",\"v\":${Json.to_str(to_str(value))}}")
+
+	## Explicit raw markup slot (used for `{{{ ... }}}` template tags).
+	slot_raw : Str -> Slot
+	slot_raw = |markup| Slot("{\"t\":\"html\",\"v\":${Json.to_str(markup)}}")
+
+	## Conditional or inverted branch slot.
+	slot_branch : Bool, List(Slot) -> Slot
+	slot_branch = |cond, children| {
+		flag = if cond { "true" } else { "false" }
+		Slot("{\"t\":\"branch\",\"c\":${flag},\"s\":${encode_slots(children)}}")
+	}
+
+	## Lazy conditional branch slot: evaluates child slots only when `cond` is `Bool.True`.
+	slot_branch_lazy : Bool, (() -> List(Slot)) -> Slot
+	slot_branch_lazy = |cond, make_children| if cond {
+		Slot("{\"t\":\"branch\",\"c\":true,\"s\":${encode_slots(make_children())}}")
+	} else {
+		Slot("{\"t\":\"branch\",\"c\":false,\"s\":[]}")
+	}
+
+	## List section slot mapping each item to its nested dynamic slots.
+	slot_each : List(a), (a -> List(Slot)) -> Slot
+	slot_each = |items, make_item_slots| {
+		encoded_items = items.map(|item| encode_slots(make_item_slots(item)))
+		Slot("{\"t\":\"each\",\"i\":[${Str.join_with(encoded_items, ",")}]}")
+	}
+
+	## Nested scope or fragment slot.
+	slot_scope : List(Slot) -> Slot
+	slot_scope = |children| Slot("{\"t\":\"scope\",\"s\":${encode_slots(children)}}")
+
+	## Construct a checked `ViewPlan` value.
+	view_plan : ViewPlan -> ViewPlan
+	view_plan = |p| p
+
+	## Serialize a list of typed slots to the native VM JSON array wire format.
+	encode_slots : List(Slot) -> Str
+	encode_slots = |slots| {
+		parts = slots.map(|Slot(raw_json)| raw_json)
+		"[${Str.join_with(parts, ",")}]"
+	}
+
+	## Serialize a `view.render` request payload (without embedded default bytecode).
+	encode_render_request : ViewPlan -> Str
+	encode_render_request = |plan| {
+		dh = if Str.is_empty(plan.default_hash) {
+			""
+		} else {
+			",\"default_hash\":${Json.to_str(plan.default_hash)}"
+		}
+		"{\"view\":${Json.to_str(plan.view)},\"entry\":${Json.to_str(plan.entry)},\"digest\":${Json.to_str(plan.digest)}${dh},\"slots\":${encode_slots(plan.slots)}}"
+	}
+
+	## Serialize a `view.register` request payload carrying the embedded default bytecode.
+	encode_register_request : ViewPlan -> Str
+	encode_register_request = |plan|
+		"{\"view\":${Json.to_str(plan.view)},\"digest\":${Json.to_str(plan.digest)},\"bytecode\":${Json.to_str(plan.default_bytecode)}}"
+
+	## Execute a checked `ViewPlan` natively through `Host.perform! "view.*"`.
+	## Lazily registers the embedded compiled default bytecode on first render
+	## and transparently serves validated dev-only atomic literal sidecars when
+	## the structural/contract digest matches.
+	render_plan! : ViewPlan => Try(Html, ViewError)
+	render_plan! = |plan| {
+		req_json = encode_render_request(plan)
+		first = Host.perform!("view.render", req_json)
+		if Str.starts_with(first, "{\"error\":\"view_not_registered") {
+			reg_reply = Host.perform!("view.register", encode_register_request(plan))
+			match parse_ok_or_error(reg_reply) {
+				Err(e) => Err(e)
+				Ok(_) => parse_render_reply(Host.perform!("view.render", req_json))
+			}
+		} else {
+			parse_render_reply(first)
+		}
+	}
+
+	## Execute a checked `ViewPlan` natively and extract its rendered HTML string.
+	render_plan_str! : ViewPlan => Try(Str, ViewError)
+	render_plan_str! = |plan| render_plan!(plan).map_ok(to_str)
+
+	## Query native view registry status JSON (pass `""` for all views or a view name).
+	view_status! : Str => Try(Str, ViewError)
+	view_status! = |view_name| {
+		payload = if Str.is_empty(view_name) {
+			"{}"
+		} else {
+			"{\"view\":${Json.to_str(view_name)}}"
+		}
+		reply = Host.perform!("view.status", payload)
+		parse_ok_or_error(reply)
+	}
+
+	## Request a dev-sidecar reload scan (no-op in production builds).
+	view_reload! : Str => Try(Str, ViewError)
+	view_reload! = |view_name| {
+		payload = if Str.is_empty(view_name) {
+			"{}"
+		} else {
+			"{\"view\":${Json.to_str(view_name)}}"
+		}
+		reply = Host.perform!("view.reload", payload)
+		parse_ok_or_error(reply)
+	}
+}
+
+RenderOkReply : {
+	ok : {
+		html : Str,
+		source : Str,
+		generation : U64,
+		revision : U64,
+		digest : Str,
+	},
+}
+
+ErrorReply : { error : Str }
+
+parse_ok_or_error : Str -> Try(Str, Html.ViewError)
+parse_ok_or_error = |raw| {
+	if Str.starts_with(raw, "{\"ok\":") {
+		Ok(raw)
+	} else {
+		err_parsed : Try(ErrorReply, _)
+		err_parsed = Json.parse(raw)
+		match err_parsed {
+			Ok(e) => Err(ViewFailed(e.error))
+			Err(_) => Err(ViewFailed("unexpected view host reply: ${raw}"))
+		}
+	}
+}
+
+parse_render_reply : Str -> Try(Html, Html.ViewError)
+parse_render_reply = |raw| {
+	ok_parsed : Try(RenderOkReply, _)
+	ok_parsed = Json.parse(raw)
+	match ok_parsed {
+		Ok(r) => Ok(Html.raw(r.ok.html))
+		Err(_) => {
+			err_parsed : Try(ErrorReply, _)
+			err_parsed = Json.parse(raw)
+			match err_parsed {
+				Ok(e) => Err(ViewFailed(e.error))
+				Err(_) => Err(ViewFailed("failed to decode view.render reply: ${raw}"))
+			}
+		}
+	}
 }
 
 render_attrs : List(Html.Attr) -> Str
@@ -265,3 +438,43 @@ expect
 		Buffered(msg) => msg.status == 201 and msg.body == Str.to_utf8("created")
 		_ => Bool.False
 	}
+expect
+	Html.encode_slots([
+		Html.slot_text("a < b"),
+		Html.slot_html(Html.element("b", [], [Html.text("hi & bye")])),
+		Html.slot_branch_lazy(Bool.True, || [Html.slot_text("yes")]),
+		Html.slot_branch_lazy(Bool.False, || [Html.slot_text("no")]),
+		Html.slot_each(["x", "y"], |item| [Html.slot_text(item)]),
+		Html.slot_scope([Html.slot_raw("<i>ok</i>")]),
+	])
+		== "[{\"t\":\"text\",\"v\":\"a < b\"},{\"t\":\"html\",\"v\":\"<b>hi &amp; bye</b>\"},{\"t\":\"branch\",\"c\":true,\"s\":[{\"t\":\"text\",\"v\":\"yes\"}]},{\"t\":\"branch\",\"c\":false,\"s\":[]},{\"t\":\"each\",\"i\":[[{\"t\":\"text\",\"v\":\"x\"}],[{\"t\":\"text\",\"v\":\"y\"}]]},{\"t\":\"scope\",\"s\":[{\"t\":\"html\",\"v\":\"<i>ok</i>\"}]}]"
+expect
+	Html.encode_render_request(
+		Html.view_plan({
+			view: "Menu",
+			entry: "__main__",
+			digest: "abc123",
+			default_hash: "def456",
+			default_bytecode: "UkZWVw==",
+			slots: [Html.slot_text("Hi")],
+		}),
+	)
+		== "{\"view\":\"Menu\",\"entry\":\"__main__\",\"digest\":\"abc123\",\"default_hash\":\"def456\",\"slots\":[{\"t\":\"text\",\"v\":\"Hi\"}]}"
+expect
+	Html.encode_register_request(
+		Html.view_plan({
+			view: "Menu",
+			entry: "__main__",
+			digest: "abc123",
+			default_hash: "def456",
+			default_bytecode: "UkZWVw==",
+			slots: [],
+		}),
+	)
+		== "{\"view\":\"Menu\",\"digest\":\"abc123\",\"bytecode\":\"UkZWVw==\"}"
+expect
+	parse_render_reply("{\"ok\":{\"html\":\"<h1>Hi</h1>\",\"source\":\"default\",\"generation\":0,\"revision\":0,\"digest\":\"abc\"}}")
+		== Ok(Html.raw("<h1>Hi</h1>"))
+expect
+	parse_render_reply("{\"error\":\"render_failed: boom\"}")
+		== Err(ViewFailed("render_failed: boom"))

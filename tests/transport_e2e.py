@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import http.client
+import json
 import os
 import shlex
 import signal
@@ -25,7 +27,10 @@ NATIVE_SOURCES = [
     ROOT / "native" / "transport_h1.c",
     ROOT / "native" / "transport_h2.c",
     ROOT / "native" / "transport_tls.c",
+    ROOT / "native" / "upload.c",
 ]
+SCHEDULER_SOURCE = ROOT / "native" / "scheduler.zig"
+SCHEDULER_OBJ = BUILD_DIR / "scheduler.o"
 SERVER_SOURCE = ROOT / "tests" / "transport_test_server.c"
 BIN_ASAN = BUILD_DIR / "test_server_asan"
 BIN_TSAN = BUILD_DIR / "test_server_tsan"
@@ -51,7 +56,16 @@ def pkg_config_flags() -> list[str]:
 def build_binaries() -> None:
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     flags = pkg_config_flags()
-    srcs = [str(p) for p in NATIVE_SOURCES] + [str(SERVER_SOURCE)]
+    srcs = [str(p) for p in NATIVE_SOURCES] + [str(SERVER_SOURCE), str(SCHEDULER_OBJ)]
+
+    log("Building Zig scheduler object (native/scheduler.zig)...")
+    subprocess.check_call(
+        [
+            "zig", "build-obj", str(SCHEDULER_SOURCE),
+            "-O", "ReleaseSafe", "-fPIC",
+            f"-femit-bin={SCHEDULER_OBJ}",
+        ]
+    )
 
     common = [
         "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
@@ -941,9 +955,20 @@ def test_tsan_concurrency_and_disconnects() -> None:
                 )
                 for i in range(12)
             ]
+            metric_futs = [
+                ex.submit(
+                    curl_request,
+                    f"https://127.0.0.1:{srv.port}/metrics",
+                    extra_args=["-k", "--http2" if i % 2 == 0 else "--http1.1"],
+                )
+                for i in range(6)
+            ]
             for f in futs:
                 code, _, _, body = f.result(timeout=10)
                 assert code == 200 and body == payload
+            for f in metric_futs:
+                code, _, _, body = f.result(timeout=10)
+                assert code == 200 and b"# EOF\n" in body
 
         # Concurrent mid-job disconnects under TSan.
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -1095,18 +1120,56 @@ def test_producers_and_observer_suite() -> None:
                 assert hdrs.get("transfer-encoding") == ["chunked"], hdrs
             assert body == expected_sse, body
 
-        # 4. RF_WAIT does NOT hold worker slots: 4 concurrent SSE streams with 80ms wait run on max_jobs=2!
-        def run_sse(i: int) -> bytes:
-            code, _, _, body = curl_request(
-                f"https://127.0.0.1:{srv.port}/stream-sse?events=3&wait=80",
-                extra_args=["-k", "--http2" if i % 2 == 0 else "--http1.1"],
-            )
-            assert code == 200
-            return body
+        # 4. RF_WAIT does NOT hold worker slots: 4 concurrent TLS SSE streams on max_jobs=2!
+        # Open one by one until each delivers event-0 (so active_handler_jobs==0 and
+        # active_pull_jobs<=max_pull_jobs(1)<max_jobs(2) is an exact invariant, never 503),
+        # then verify all 4 overlap in RF_WAIT and complete concurrently!
+        sse_tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        sse_tls_ctx.check_hostname = False
+        sse_tls_ctx.verify_mode = ssl.CERT_NONE
+        sse_tls_ctx.set_alpn_protocols(["http/1.1"])
+        sse_conns: list[tuple[ssl.SSLSocket, bytearray]] = []
+        t_sse = time.monotonic()
+        try:
+            for _ in range(4):
+                raw = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+                ts = sse_tls_ctx.wrap_socket(raw, server_hostname="localhost")
+                ts.settimeout(5.0)
+                ts.sendall(
+                    b"GET /stream-sse?events=3&wait=220 HTTP/1.1\r\n"
+                    b"Host: sse\r\nConnection: close\r\n\r\n"
+                )
+                buf = bytearray()
+                while b"event-0" not in buf:
+                    chunk = ts.recv(4096)
+                    assert chunk, buf
+                    buf.extend(chunk)
+                assert b"200 OK" in buf and b"event-2" not in buf, buf
+                sse_conns.append((ts, buf))
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            results = list(ex.map(run_sse, range(4)))
-        assert all(b == b"data: event-0\n\ndata: event-1\n\ndata: event-2\n\n" for b in results)
+            def finish_sse(item: tuple[ssl.SSLSocket, bytearray]) -> bytes:
+                ts, buf = item
+                while True:
+                    chunk = ts.recv(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                finished = list(ex.map(finish_sse, sse_conns))
+            for raw_resp in finished:
+                assert b"data: event-0\n\n" in raw_resp
+                assert b"data: event-1\n\n" in raw_resp
+                assert b"data: event-2\n\n" in raw_resp
+                assert b"0\r\n\r\n" in raw_resp
+            assert (time.monotonic() - t_sse) < 0.85, "SSE streams did not overlap in RF_WAIT!"
+        finally:
+            for ts, _ in sse_conns:
+                try:
+                    ts.close()
+                except OSError:
+                    pass
 
         # 5. RF_ERROR mid-stream on H1 and H2 (client sees stream error/truncation; observer records error!).
         for extra in (["-k", "--http1.1"], ["-k", "--http2"]):
@@ -1228,28 +1291,33 @@ def test_backpressure_and_timeouts_suite() -> None:
         assert bytes(received) == deterministic_large(65536)
 
         # Step 2: 4 concurrent parked SSE streams on the SAME H2 connection with max_jobs=2!
-        # Open streams 3 & 5 first and deterministically wait until both deliver event-0
-        # (proving they finished rf_handler and are parked in RF_WAIT with 0 worker slots),
-        # then open streams 7 & 9 while 3 & 5 remain open on the same H2 connection.
+        # Open streams 3, 5, 7, 9 one by one, waiting until each delivers event-0 before
+        # opening the next. Once a stream delivers event-0 its rf_handler has completed
+        # (active_handler_jobs == 0) and max_pull_jobs == 1 < max_jobs (2), so opening the
+        # next stream is guaranteed a free handler slot (never races with pull 2 for 503).
+        # With wait=250ms, all 4 streams overlap concurrently in RF_WAIT on one H2 connection!
         s.sendall(h2_frame(0x08, 0x00, 0, struct.pack("!I", 65536)))
         sse_hb = (
             hpack_lit_never(b":method", b"GET")
             + hpack_lit_never(b":scheme", b"http")
             + hpack_lit_never(b":authority", b"localhost")
-            + hpack_lit_never(b":path", b"/stream-sse?events=3&wait=120")
+            + hpack_lit_never(b":path", b"/stream-sse?events=3&wait=250")
         )
         stream_ids = [3, 5, 7, 9]
         stream_bufs = {sid: bytearray() for sid in stream_ids}
         stream_done = set()
-        s.sendall(h2_frame(0x01, 0x05, 3, sse_hb) + h2_frame(0x01, 0x05, 5, sse_hb))
-        while b"event-0" not in stream_bufs[3] or b"event-0" not in stream_bufs[5]:
-            ft, fl, sid, pl = h2_recv_frame(s)
-            if sid in stream_bufs and ft == 0x00:
-                stream_bufs[sid].extend(pl)
-            if sid in stream_bufs and (fl & 0x01):
-                stream_done.add(sid)
-        # Both 3 & 5 are now deterministically parked in RF_WAIT; open 7 & 9!
-        s.sendall(h2_frame(0x01, 0x05, 7, sse_hb) + h2_frame(0x01, 0x05, 9, sse_hb))
+        for open_sid in stream_ids:
+            s.sendall(h2_frame(0x01, 0x05, open_sid, sse_hb))
+            while b"event-0" not in stream_bufs[open_sid]:
+                ft, fl, sid, pl = h2_recv_frame(s)
+                if sid in stream_bufs and ft == 0x00:
+                    stream_bufs[sid].extend(pl)
+                if sid in stream_bufs and (fl & 0x01):
+                    stream_done.add(sid)
+                    if sid == open_sid:
+                        break
+            assert b"event-0" in stream_bufs[open_sid], (open_sid, stream_bufs[open_sid])
+        assert len(stream_done) == 0, f"Expected all 4 SSE streams concurrently open, done={stream_done}"
         while len(stream_done) < len(stream_ids):
             ft, fl, sid, pl = h2_recv_frame(s)
             if sid in stream_bufs and ft == 0x00:
@@ -1647,6 +1715,530 @@ def test_wake_on_publication_suite() -> None:
         srv.stop(signal.SIGTERM)
 
 
+def parse_openmetrics(text: str) -> dict[str, int]:
+    assert text.endswith("# EOF\n"), f"OpenMetrics missing # EOF: {text[-80:]!r}"
+    out: dict[str, int] = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        key, val = line.rsplit(" ", 1)
+        out[key] = int(val)
+    return out
+
+
+def test_scheduler_sim_and_metrics_suite() -> None:
+    log("Suite 14: Zig scheduler 1,000-seed simulation & bounded /metrics OpenMetrics exposition")
+
+    # 14a. Run the 1,000-seed deterministic simulation directly against native/scheduler.zig.
+    subprocess.check_call(["zig", "test", str(SCHEDULER_SOURCE)])
+
+    # 14b. Exercise live transport server and verify bounded finite-enum /metrics over H1 & H2.
+    srv = RunningServer(
+        BIN_ASAN, "--port", "0",
+        "--max-jobs", "3", "--max-conns", "8", "--max-body", "1024",
+        env_extra={"RF_MAX_STREAMS": "2", "RF_HEADER_TIMEOUT_MS": "200"},
+    )
+    try:
+        def read_h1_until(sock: socket.socket, needle: bytes, timeout: float = 3.0) -> bytes:
+            sock.settimeout(timeout)
+            buf = bytearray()
+            while needle not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            return bytes(buf)
+
+        def fetch_metrics(proto_flag: str = "--http1.1") -> dict[str, int]:
+            c, _, hdrs, b = curl_request(
+                f"http://127.0.0.1:{srv.port}/metrics",
+                extra_args=[proto_flag],
+            )
+            assert c == 200, (c, b)
+            ct = hdrs.get("content-type", [""])[0]
+            assert ct == "application/openmetrics-text; version=1.0.0; charset=utf-8", ct
+            return parse_openmetrics(b.decode("utf-8"))
+
+        # 1. Trigger 413 body_too_large drop.
+        c413, _, _, _ = curl_request(
+            f"http://127.0.0.1:{srv.port}/echo",
+            method="POST", body=b"x" * 2048, extra_args=["--http1.1"],
+        )
+        assert c413 == 413
+
+        # 2. Trigger 408 header_timeout drop.
+        s_to = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s_to.settimeout(2.0)
+        s_to.sendall(b"GET / HTTP/1.1\r\nHost: slow")
+        r_to = b""
+        while True:
+            chunk = s_to.recv(1024)
+            if not chunk:
+                break
+            r_to += chunk
+        s_to.close()
+        assert b"408 Request Timeout" in r_to
+
+        # 3. Trigger RF_WAIT_REVISION commit wake, max_streams drop, stream cancel & lost-wake race.
+        s_r1 = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s_r1.sendall(b"GET /stream-rev?target=1&hb=30000 HTTP/1.1\r\nHost: r1\r\n\r\n")
+        assert b"data: ready\n\n" in read_h1_until(s_r1, b"data: ready\n\n")
+
+        s_r2 = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s_r2.sendall(b"GET /stream-rev?target=1&hb=60 HTTP/1.1\r\nHost: r2\r\n\r\n")
+        assert b"data: ready\n\n" in read_h1_until(s_r2, b"data: ready\n\n")
+
+        # 3rd stream exceeds RF_MAX_STREAMS=2 -> 503 max_streams drop!
+        c503, _, _, _ = curl_request(
+            f"http://127.0.0.1:{srv.port}/stream-rev?target=1&hb=30000",
+            extra_args=["--http1.1"],
+        )
+        assert c503 == 503
+
+        # Wait for s_r2's 60ms heartbeat to fire once, then wake both with /publish.
+        time.sleep(0.11)
+        cpub, _, _, _ = curl_request(
+            f"http://127.0.0.1:{srv.port}/publish?n=1",
+            method="POST", extra_args=["--http1.1"],
+        )
+        assert cpub == 200
+        assert b"0\r\n\r\n" in read_h1_until(s_r1, b"0\r\n\r\n")
+        assert b"0\r\n\r\n" in read_h1_until(s_r2, b"0\r\n\r\n")
+        s_r1.close()
+        s_r2.close()
+
+        # Lost-wake race -> increments revision_immediate_rewakes_total!
+        s_race = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s_race.sendall(b"GET /stream-rev?target=1&hb=30000&race_ms=100 HTTP/1.1\r\nHost: race\r\n\r\n")
+        assert b"data: ready\n\n" in read_h1_until(s_race, b"data: ready\n\n")
+        time.sleep(0.03)
+        cpub2, _, _, _ = curl_request(
+            f"http://127.0.0.1:{srv.port}/publish?n=1",
+            method="POST", extra_args=["--http1.1"],
+        )
+        assert cpub2 == 200
+        assert b"0\r\n\r\n" in read_h1_until(s_race, b"0\r\n\r\n")
+        s_race.close()
+
+        # Stream cancel + producer_error + BOTH late completion paths:
+        # (a) H1 mid-pull RST on /stream-slow-pull -> rf_sched_pull_complete_orphaned
+        # (b) H2 mid-handler RST_STREAM on /slow -> rf_sched_finish_handler_job(late=1)
+        s_can = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        set_rst_linger(s_can)
+        s_can.sendall(b"GET /stream-rev?target=1&hb=30000 HTTP/1.1\r\nHost: can\r\n\r\n")
+        assert b"data: ready\n\n" in read_h1_until(s_can, b"data: ready\n\n")
+        s_can.close()
+
+        s_late_pull = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        set_rst_linger(s_late_pull)
+        s_late_pull.sendall(b"GET /stream-slow-pull?ms=120 HTTP/1.1\r\nHost: lp\r\n\r\n")
+        time.sleep(0.03)
+        s_late_pull.close()
+
+        s_late_h2 = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s_late_h2.settimeout(3.0)
+        hb_slow = (
+            hpack_lit_never(b":method", b"GET")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+            + hpack_lit_never(b":path", b"/slow?ms=120")
+        )
+        s_late_h2.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, b"") + h2_frame(0x01, 0x05, 1, hb_slow))
+        time.sleep(0.03)
+        s_late_h2.sendall(h2_frame(0x03, 0, 1, struct.pack("!I", 0x08)))  # RST_STREAM(CANCEL)
+        time.sleep(0.02)
+
+        r_err = subprocess.run(
+            ["curl", "-sS", "--http1.1", f"http://127.0.0.1:{srv.port}/stream-err"],
+            capture_output=True, timeout=5,
+        )
+        assert r_err.returncode != 0
+        time.sleep(0.18)
+        s_late_h2.close()
+
+        # Scrape /metrics over BOTH HTTP/1.1 and HTTP/2 (h2c prior knowledge).
+        m_h1 = fetch_metrics("--http1.1")
+        m_h2 = fetch_metrics("--http2-prior-knowledge")
+
+        # Validate exact bounded cardinality & every required family.
+        drop_reasons = [
+            "max_connections", "max_jobs", "max_streams", "shutting_down",
+            "header_timeout", "body_timeout", "idle_timeout", "write_timeout",
+            "body_too_large", "header_too_large", "producer_error",
+        ]
+        drop_keys = [k for k in m_h2 if k.startswith("roc_web_transport_drops_total{")]
+        assert len(drop_keys) == len(drop_reasons), drop_keys
+        for r in drop_reasons:
+            assert f'roc_web_transport_drops_total{{reason="{r}"}}' in m_h2
+
+        assert m_h2["roc_web_transport_connections_high_water"] >= 2
+        assert m_h2["roc_web_transport_jobs_high_water"] >= 1
+        assert m_h2["roc_web_transport_streams_high_water"] == 2
+        assert m_h2["roc_web_transport_streams_active"] == 0
+        assert m_h2["roc_web_transport_revision_waiters_high_water"] >= 1
+        assert m_h2["roc_web_transport_revision_waiters_active"] == 0
+        assert m_h2["roc_web_transport_revision_wakes_total"] >= 1
+        assert m_h2["roc_web_transport_revision_immediate_rewakes_total"] >= 1
+        assert m_h2["roc_web_transport_revision_heartbeats_total"] >= 1
+        assert m_h2["roc_web_transport_streams_canceled_total"] >= 1
+        assert m_h2["roc_web_transport_late_completions_total"] >= 2, m_h2
+
+        assert m_h2['roc_web_transport_drops_total{reason="max_streams"}'] >= 1
+        assert m_h2['roc_web_transport_drops_total{reason="body_too_large"}'] >= 1
+        assert m_h2['roc_web_transport_drops_total{reason="header_timeout"}'] >= 1
+        assert m_h2['roc_web_transport_drops_total{reason="producer_error"}'] >= 1
+
+        # Verify cumulative queue age histogram & request duration histogram invariants.
+        q_labels = ["0", "1", "5", "10", "25", "50", "100", "500", "1000", "+Inf"]
+        q_vals = [m_h2[f'roc_web_transport_pull_queue_age_milliseconds_bucket{{le="{l}"}}'] for l in q_labels]
+        assert q_vals == sorted(q_vals), q_vals
+        assert q_vals[-1] == m_h2["roc_web_transport_pull_queue_age_milliseconds_count"]
+        assert q_vals[-1] >= 5
+
+        d_labels = ["1", "5", "10", "25", "50", "100", "250", "500", "1000", "5000", "+Inf"]
+        d_vals = [m_h2[f'roc_web_transport_request_duration_milliseconds_bucket{{le="{l}"}}'] for l in d_labels]
+        assert d_vals == sorted(d_vals), d_vals
+        assert d_vals[-1] == m_h2["roc_web_transport_request_duration_milliseconds_count"]
+        assert d_vals[-1] > m_h1["roc_web_transport_request_duration_milliseconds_count"] - 1
+        assert d_vals[-1] >= 8
+    finally:
+        srv.stop(signal.SIGTERM)
+
+
+def build_multipart_body(boundary: bytes, parts: list[tuple[str, str | None, str, bytes]]) -> bytes:
+    chunks: list[bytes] = []
+    for name, filename, content_type, data in parts:
+        chunks.append(b"--" + boundary + b"\r\n")
+        if filename is not None:
+            chunks.append(
+                f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'.encode()
+            )
+            chunks.append(f"Content-Type: {content_type}\r\n\r\n".encode())
+        else:
+            chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
+        chunks.append(data)
+        chunks.append(b"\r\n")
+    chunks.append(b"--" + boundary + b"--\r\n")
+    return b"".join(chunks)
+
+
+def test_inbound_upload_staging_suite() -> None:
+    log("Suite 15: Off-loop inbound upload staging (H1/H2 raw+multipart, spoof strip, credit/backpressure, abort)")
+    with tempfile.TemporaryDirectory(prefix="rf-stage-e2e-") as tmp:
+        stage_dir = Path(tmp) / "stage"
+        pub_dir = Path(tmp) / "pub"
+        stage_dir.mkdir(parents=True)
+        pub_dir.mkdir(parents=True)
+
+        stage_env = {
+            "ROC_WEB_STAGE_PATH": "/upload",
+            "ROC_WEB_STAGE_ROOT": str(stage_dir),
+            "ROC_WEB_PUBLISH_ROOT": str(pub_dir),
+            "ROC_WEB_STAGE_MAX_BODY_BYTES": str(4 * 1024 * 1024),
+            "ROC_WEB_STAGE_MAX_PART_BYTES": str(4 * 1024 * 1024),
+            "ROC_WEB_STAGE_MAX_DISK_BYTES": str(16 * 1024 * 1024),
+        }
+
+        # Use small regular --max-body (32 KiB) vs 4 MiB upload limit to prove staged routes
+        # bypass RAM buffering while regular routes stay strictly unchanged!
+        srv_plain = RunningServer(
+            BIN_ASAN, "--port", "0",
+            "--max-body", "32768", "--max-jobs", "8", "--max-conns", "32",
+            env_extra=stage_env,
+        )
+        try:
+            def upload_stats() -> dict[str, int]:
+                c, _, _, b = curl_request(
+                    f"http://127.0.0.1:{srv_plain.port}/upload-stats",
+                    extra_args=["--http1.1"],
+                )
+                assert c == 200, (c, b)
+                return {k: int(v) for k, v in (tok.split("=", 1) for tok in b.decode().strip().split())}
+
+            # 1. Reserved header spoofing is stripped on ALL routes (H1 & h2c).
+            spoof_tok = "0" * 32
+            for flag in ("--http1.1", "--http2-prior-knowledge"):
+                c, _, _, b = curl_request(
+                    f"http://127.0.0.1:{srv_plain.port}/check-reserved",
+                    extra_args=[
+                        flag,
+                        "-H", f"X-Roc-Web-Upload-Handle: {spoof_tok}",
+                        "-H", f"x-ROC-web-UPLOAD-handle: {spoof_tok}",
+                    ],
+                )
+                assert c == 200 and b"has_reserved=0" in b, (flag, c, b)
+
+            # 2. Regular routes remain strictly unchanged (<= 32 KiB succeeds, > 32 KiB -> 413).
+            small_bin = os.urandom(16384)
+            for flag in ("--http1.1", "--http2-prior-knowledge"):
+                c, _, _, b = curl_request(
+                    f"http://127.0.0.1:{srv_plain.port}/echo",
+                    method="POST", body=small_bin, extra_args=[flag],
+                )
+                assert c == 200 and b == small_bin
+                c413, _, _, _ = curl_request(
+                    f"http://127.0.0.1:{srv_plain.port}/echo",
+                    method="POST", body=b"A" * 40960, extra_args=[flag],
+                )
+                assert c413 == 413, (flag, c413)
+
+            # 3. 1.5 MiB raw binary upload (> 32 KiB regular cap AND > 256 KiB credit window)
+            # over BOTH H1 (Content-Length + chunked + spoofed header attempt) and h2c!
+            raw_1_5m = deterministic_large(1536 * 1024)
+            raw_sha = hashlib.sha256(raw_1_5m).hexdigest()
+
+            for label, flag, extra_hdrs, pub_name in (
+                ("h1_discard", "--http1.1", ["-H", f"X-Roc-Web-Upload-Handle: {spoof_tok}"], None),
+                ("h1_chunked_pub", "--http1.1", ["-H", "Transfer-Encoding: chunked"], "raw_h1.bin"),
+                ("h2c_discard", "--http2-prior-knowledge", ["-H", f"x-roc-web-upload-handle: {spoof_tok}"], None),
+                ("h2c_pub", "--http2-prior-knowledge", [], "raw_h2c.bin"),
+            ):
+                q = f"?publish={pub_name}" if pub_name else ""
+                c, _, hdrs, b = curl_request(
+                    f"http://127.0.0.1:{srv_plain.port}/upload{q}",
+                    method="POST", body=raw_1_5m,
+                    extra_args=[flag, "-H", "Content-Type: application/octet-stream", *extra_hdrs],
+                    timeout=15.0,
+                )
+                assert c == 200, (label, c, b)
+                tok = hdrs["x-upload-token"][0]
+                assert tok != spoof_tok and len(tok) == 32
+                assert hdrs["x-upload-body-len"] == ["0"]
+                meta = json.loads(b.decode("utf-8"))
+                assert meta["mode"] == "raw" and meta["total_bytes"] == len(raw_1_5m)
+                assert len(meta["parts"]) == 1
+                assert meta["parts"][0]["sha256"] == raw_sha
+                assert meta["parts"][0]["bytes"] == len(raw_1_5m)
+                # Token MUST be revoked immediately once handler returns!
+                ci, _, _, _ = curl_request(
+                    f"http://127.0.0.1:{srv_plain.port}/upload-inspect?token={tok}",
+                    extra_args=["--http1.1"],
+                )
+                assert ci == 404, f"Token not revoked after handler return ({label}): {ci}"
+                if pub_name:
+                    assert hdrs["x-published-sha256"] == [raw_sha]
+                    assert (pub_dir / pub_name).read_bytes() == raw_1_5m
+
+            # 4. Multipart/form-data (fields + 2 binary files: 1 published, 1 auto-discarded) over H1 & h2c!
+            file_a = deterministic_large(600 * 1024)
+            file_b = os.urandom(96 * 1024)
+            sha_a = hashlib.sha256(file_a).hexdigest()
+            sha_b = hashlib.sha256(file_b).hexdigest()
+            boundary = b"----RfStageBoundary987654321"
+            mp_body = build_multipart_body(
+                boundary,
+                [
+                    ("title", None, "text/plain", b"hello-roc"),
+                    ("file1", "../../evil/report.bin", "application/octet-stream", file_a),
+                    ("file2", "unused.bin", "application/octet-stream", file_b),
+                ],
+            )
+            mp_ct = f"multipart/form-data; boundary={boundary.decode()}"
+            for flag, pub_name in (("--http1.1", "mp_h1.bin"), ("--http2-prior-knowledge", "mp_h2c.bin")):
+                c, _, hdrs, b = curl_request(
+                    f"http://127.0.0.1:{srv_plain.port}/upload?publish={pub_name}&part=1",
+                    method="POST", body=mp_body,
+                    extra_args=[flag, "-H", f"Content-Type: {mp_ct}"],
+                    timeout=15.0,
+                )
+                assert c == 200, (flag, c, b)
+                assert hdrs["x-upload-body-len"] == ["0"]
+                assert hdrs["x-published-sha256"] == [sha_a]
+                meta = json.loads(b.decode("utf-8"))
+                assert meta["mode"] == "multipart" and len(meta["parts"]) == 3
+                assert meta["parts"][0]["kind"] == "field" and meta["parts"][0]["value"] == "hello-roc"
+                assert meta["parts"][1]["kind"] == "file" and meta["parts"][1]["sha256"] == sha_a
+                assert ".." not in meta["parts"][1]["filename"]
+                assert meta["parts"][2]["kind"] == "file" and meta["parts"][2]["sha256"] == sha_b
+                assert (pub_dir / pub_name).read_bytes() == file_a
+
+            # 5. Zero-byte raw upload + Expect: 100-continue accept & oversize reject!
+            for flag in ("--http1.1", "--http2-prior-knowledge"):
+                c, _, _, b = curl_request(
+                    f"http://127.0.0.1:{srv_plain.port}/upload",
+                    method="POST", body=b"",
+                    extra_args=[flag, "-H", "Content-Type: application/octet-stream"],
+                )
+                assert c == 200, (flag, c, b)
+                assert json.loads(b.decode())["total_bytes"] == 0
+
+            # Expect: 100-continue valid upload -> receives 100 Continue then 200 OK.
+            s100 = socket.create_connection(("127.0.0.1", srv_plain.port), timeout=5)
+            s100.settimeout(3.0)
+            s100.sendall(
+                b"POST /upload HTTP/1.1\r\nHost: ex\r\nContent-Type: application/octet-stream\r\n"
+                b"Expect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+            )
+            pre = s100.recv(256)
+            assert b"100 Continue" in pre, pre
+            s100.sendall(b"hello")
+            rest = b""
+            while True:
+                ch = s100.recv(4096)
+                if not ch:
+                    break
+                rest += ch
+            s100.close()
+            assert b"200 OK" in rest and b'"total_bytes":5' in rest, rest
+
+            # Expect: 100-continue with declared Content-Length > 4 MiB -> 413 WITHOUT 100 Continue!
+            s413 = socket.create_connection(("127.0.0.1", srv_plain.port), timeout=5)
+            s413.settimeout(3.0)
+            s413.sendall(
+                b"POST /upload HTTP/1.1\r\nHost: ex\r\nContent-Type: application/octet-stream\r\n"
+                b"Expect: 100-continue\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n"
+            )
+            r413 = b""
+            while True:
+                ch = s413.recv(4096)
+                if not ch:
+                    break
+                r413 += ch
+            s413.close()
+            assert b"100 Continue" not in r413 and b"413 Payload Too Large" in r413, r413
+
+            # 6. Malformed multipart (missing boundary) -> 400; chunked oversize -> 413!
+            c400, _, _, _ = curl_request(
+                f"http://127.0.0.1:{srv_plain.port}/upload",
+                method="POST", body=b"bad",
+                extra_args=["--http1.1", "-H", "Content-Type: multipart/form-data"],
+            )
+            assert c400 == 400, c400
+
+            over_5m = b"Z" * (5 * 1024 * 1024)
+            c_over_h2, _, _, _ = curl_request(
+                f"http://127.0.0.1:{srv_plain.port}/upload",
+                method="POST", body=over_5m,
+                extra_args=["--http2-prior-knowledge", "-H", "Content-Type: application/octet-stream"],
+                timeout=15.0,
+            )
+            assert c_over_h2 == 413, c_over_h2
+
+            # 7. Single H2 connection: 1.5 MiB upload on stream 1 + sibling GETs on streams 3 & 5!
+            s_mux = socket.create_connection(("127.0.0.1", srv_plain.port), timeout=5)
+            s_mux.settimeout(5.0)
+            s_mux.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, b""))
+            ft, _, _, _ = h2_recv_frame(s_mux)
+            assert ft == 0x04
+            s_mux.sendall(h2_frame(0x04, 0x01, 0, b""))
+            hb_up = (
+                hpack_lit_never(b":method", b"POST")
+                + hpack_lit_never(b":scheme", b"http")
+                + hpack_lit_never(b":authority", b"localhost")
+                + hpack_lit_never(b":path", b"/upload")
+                + hpack_lit_never(b"content-type", b"application/octet-stream")
+            )
+            hb_get = (
+                hpack_lit_never(b":method", b"GET")
+                + hpack_lit_never(b":scheme", b"http")
+                + hpack_lit_never(b":authority", b"localhost")
+                + hpack_lit_never(b":path", b"/")
+            )
+            # Send upload headers + initial 256 KiB (fills stream 1's 256 KiB receive window!),
+            # then send sibling GET on stream 3 BEFORE waiting for upload WINDOW_UPDATE!
+            s_mux.sendall(h2_frame(0x01, 0x04, 1, hb_up))
+            sent_off = 0
+            stream1_win = 256 * 1024
+            while sent_off < 256 * 1024:
+                chunk = raw_1_5m[sent_off:sent_off + 16384]
+                s_mux.sendall(h2_frame(0x00, 0x00, 1, chunk))
+                sent_off += len(chunk)
+                stream1_win -= len(chunk)
+            s_mux.sendall(h2_frame(0x01, 0x05, 3, hb_get))
+
+            mux_bodies = {1: bytearray(), 3: bytearray()}
+            mux_done: set[int] = set()
+            while len(mux_done) < 2:
+                # Pump remaining upload bytes only as server grants WINDOW_UPDATE credit!
+                while sent_off < len(raw_1_5m) and stream1_win >= 16384:
+                    chunk = raw_1_5m[sent_off:sent_off + 16384]
+                    sent_off += len(chunk)
+                    stream1_win -= len(chunk)
+                    flags_d = 0x01 if sent_off == len(raw_1_5m) else 0x00
+                    s_mux.sendall(h2_frame(0x00, flags_d, 1, chunk))
+                ft, fl, sid, pl = h2_recv_frame(s_mux)
+                if ft == 0x08 and sid == 1 and len(pl) == 4:
+                    stream1_win += struct.unpack("!I", pl)[0] & 0x7FFFFFFF
+                elif sid in mux_bodies:
+                    if ft == 0x00:
+                        mux_bodies[sid].extend(pl)
+                    if fl & 0x01:
+                        mux_done.add(sid)
+            assert bytes(mux_bodies[3]) == b"ok\n"
+            assert json.loads(bytes(mux_bodies[1]).decode())["parts"][0]["sha256"] == raw_sha
+
+            # 8. Mid-upload H2 RST_STREAM on the SAME connection: partial file removed AND
+            # connection receive credit recovered so stream 7 still succeeds!
+            s_mux.sendall(h2_frame(0x01, 0x04, 5, hb_up))
+            for _ in range(12):  # 192 KiB partial body -> creates temp file on disk
+                s_mux.sendall(h2_frame(0x00, 0x00, 5, b"P" * 16384))
+            time.sleep(0.04)
+            s_mux.sendall(h2_frame(0x03, 0x00, 5, struct.pack("!I", 0x08)))  # RST_STREAM(CANCEL)
+            s_mux.sendall(h2_frame(0x01, 0x05, 7, hb_get))
+            s7_buf = bytearray()
+            s7_done = False
+            while not s7_done:
+                ft, fl, sid, pl = h2_recv_frame(s_mux)
+                if sid == 7 and ft == 0x00:
+                    s7_buf.extend(pl)
+                if sid == 7 and (fl & 0x01):
+                    s7_done = True
+            assert bytes(s7_buf) == b"ok\n"
+            s_mux.close()
+
+            # 9. Mid-upload H1 disconnect (RST after 384 KiB of 2 MiB): partial file removed!
+            s_disc = socket.create_connection(("127.0.0.1", srv_plain.port), timeout=5)
+            set_rst_linger(s_disc)
+            s_disc.sendall(
+                b"POST /upload HTTP/1.1\r\nHost: disc\r\nContent-Type: application/octet-stream\r\n"
+                b"Content-Length: 2097152\r\n\r\n" + (b"D" * (384 * 1024))
+            )
+            time.sleep(0.04)
+            s_disc.close()
+
+            time.sleep(0.12)
+            st = upload_stats()
+            assert st["active_writers"] == 0 and st["active_handles"] == 0, st
+            assert st["active_sessions"] == 0 and st["staged_files"] == 0, st
+            assert st["staged_disk_bytes"] == 0, st
+            assert st["aborted"] >= 2, st
+            leftover_files = [p.name for p in stage_dir.iterdir()]
+            assert leftover_files == [], f"Leftover partial temp files in staging_root: {leftover_files}"
+        finally:
+            srv_plain.stop(signal.SIGTERM)
+
+        # 10. TLS ALPN (H1+H2) + TSan concurrent upload staging & disconnect stress!
+        srv_tsan = RunningServer(
+            BIN_TSAN, "--port", "0",
+            "--cert", str(CERT_FILE), "--key", str(KEY_FILE),
+            "--max-body", "32768", "--max-jobs", "8",
+            env_extra=stage_env,
+        )
+        try:
+            def run_tls_upload(i: int) -> None:
+                data = deterministic_large(320 * 1024 + i * 1024)
+                sha = hashlib.sha256(data).hexdigest()
+                flag = "--http2" if i % 2 == 0 else "--http1.1"
+                c, _, hdrs, b = curl_request(
+                    f"https://127.0.0.1:{srv_tsan.port}/upload",
+                    method="POST", body=data,
+                    extra_args=["-k", flag, "-H", "Content-Type: application/octet-stream"],
+                    timeout=15.0,
+                )
+                assert c == 200, (i, flag, c, b)
+                assert hdrs["x-upload-body-len"] == ["0"]
+                assert json.loads(b.decode())["parts"][0]["sha256"] == sha
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                list(ex.map(run_tls_upload, range(6)))
+
+            # Verify zero leftover staging files after concurrent TSan run.
+            time.sleep(0.08)
+            assert list(stage_dir.iterdir()) == []
+        finally:
+            srv_tsan.stop(signal.SIGTERM)
+
+
 def main() -> int:
     t_start = time.monotonic()
     build_binaries()
@@ -1664,7 +2256,9 @@ def main() -> int:
     test_producers_and_observer_suite()
     test_backpressure_and_timeouts_suite()
     test_wake_on_publication_suite()
-    log(f"ALL 13 E2E SUITES PASSED in {time.monotonic() - t_start:.2f}s!")
+    test_scheduler_sim_and_metrics_suite()
+    test_inbound_upload_staging_suite()
+    log(f"ALL 15 E2E SUITES PASSED in {time.monotonic() - t_start:.2f}s!")
     return 0
 
 

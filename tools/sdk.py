@@ -143,7 +143,7 @@ TARGETS: dict[str, TargetSpec] = {
     "x64glibc": TargetSpec(
         name="x64glibc",
         roc_target="x64glibc",
-        zig_target="x86_64-linux-gnu",
+        zig_target="x86_64-linux-gnu.2.39",
         binary_format="elf64",
         arch="x86_64",
         os_family="linux",
@@ -157,7 +157,7 @@ TARGETS: dict[str, TargetSpec] = {
     "arm64glibc": TargetSpec(
         name="arm64glibc",
         roc_target="arm64glibc",
-        zig_target="aarch64-linux-gnu",
+        zig_target="aarch64-linux-gnu.2.39",
         binary_format="elf64",
         arch="arm64",
         os_family="linux",
@@ -910,7 +910,16 @@ def build_app_with_sdk(
         app_archive = tmp / f"app{spec.lib_ext}"
         staged_exe = tmp / f"staged_app{spec.exe_ext}"
 
-        roc_cmd = [roc, "build", f"--opt={opt}", f"--target={spec.roc_target}", f"--output={app_archive}", str(app)]
+        # Always compile against the same platform source that shipped with this host.
+        # The platform keyword in the app header is followed by a quoted path or bundle URL.
+        app_source=app.read_text(encoding="utf-8")
+        header=re.search(r'\bplatform\s+"([^"\n]+)"', "\n".join(line for line in app_source.splitlines() if not line.lstrip().startswith("#")))
+        if header is None:raise SdkError("Cannot locate the platform dependency in the Roc app header")
+        declared=header.group(1)
+        original=declared if "://" in declared else str((app.parent/declared).resolve())
+        bundled=str((sdk_dir/"platform/main.roc").resolve())
+        replacements=[] if original==bundled else ["--replace-dep",original,bundled]
+        roc_cmd = [roc, "build", f"--opt={opt}", f"--target={spec.roc_target}", f"--output={app_archive}", *replacements,str(app)]
         proc_roc = subprocess.run(roc_cmd, env=run_env, capture_output=True, text=True)
         if proc_roc.returncode != 0:
             detail = (proc_roc.stdout + proc_roc.stderr).strip()

@@ -55,6 +55,8 @@ typedef struct {
   unsigned max_connections, max_jobs;
   rf_observer observe;
   void (*configure_tls)(void *ssl_ctx);
+  void (*on_drain)(void);
+  void (*heap_pressure)(uint64_t active);
 } rf_config;
 typedef void (*rf_handler)(const rf_request *, rf_response *);
 uint64_t rf_wake_epoch(void);

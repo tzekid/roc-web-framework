@@ -547,7 +547,10 @@ def _wait_fd_recovery(pid: int, baseline_fds: int, tolerance: int = 32, timeout_
         if fds >= 0 and fds <= baseline_fds + tolerance:
             break
         time.sleep(0.1)
-    return fds, rss
+    # Kernel descriptors can retire before the allocator returns pages to the OS.
+    # Measure after the loop's quiescent maintenance pass instead of recording immediately.
+    time.sleep(3)
+    return sample_process_open_fds(pid), sample_process_rss_kib(pid)
 
 
 def run_keepalive_phase(

@@ -31,6 +31,7 @@ def verify(binary,pebble,source):
         root=Path(work); certs=source/"test/certs";settings=json.loads((source/"test/config/pebble-config.json").read_text())
         directory,manage,challenge=port(),port(),port()
         cfg=settings["pebble"];cfg.update({"listenAddress":f"127.0.0.1:{directory}","managementListenAddress":f"127.0.0.1:{manage}","httpPort":challenge})
+        cfg["profiles"]["test-short"]={"description":"local renewal","validityPeriod":15}
         conf=root/"ca.json";conf.write_text(json.dumps(settings))
         with (root/"ca.log").open("w") as ca_log:
             ca=subprocess.Popen([pebble,"-config",conf],cwd=source,stdout=ca_log,stderr=subprocess.STDOUT,env={**os.environ,"PEBBLE_VA_NOSLEEP":"1","PEBBLE_WFE_NONCEREJECT":"0"})
@@ -40,7 +41,7 @@ def verify(binary,pebble,source):
                     try:
                         with socket.create_connection(("127.0.0.1",directory),timeout=.1):break
                     except OSError:time.sleep(.05)
-                env={"ROC_WEB_ACME_DIRECTORY":f"https://localhost:{directory}/dir","ROC_WEB_ACME_DOMAIN":"localhost","ROC_WEB_ACME_STATE":str(root/"state"),"ROC_WEB_ACME_CA":str(certs/"pebble.minica.pem"),"ROC_WEB_ACME_HTTP_PORT":str(challenge),"ROC_WEB_DB":str(root/"app.db"),"APPROVALS_EDITOR_AUTH":"test-editor","APPROVALS_READER_AUTH":"test-reader"}
+                env={"ROC_WEB_ACME_DIRECTORY":f"https://localhost:{directory}/dir","ROC_WEB_ACME_DOMAIN":"localhost","ROC_WEB_ACME_RECHECK_SECONDS":"1","ROC_WEB_ACME_PROFILE":"test-short","ROC_WEB_ACME_STATE":str(root/"state"),"ROC_WEB_ACME_CA":str(certs/"pebble.minica.pem"),"ROC_WEB_ACME_HTTP_PORT":str(challenge),"ROC_WEB_DB":str(root/"app.db"),"APPROVALS_EDITOR_AUTH":"test-editor","APPROVALS_READER_AUTH":"test-reader"}
                 p,https=listener(binary,**env)
                 try:first=peer(https)
                 finally:stop(p)
@@ -48,9 +49,15 @@ def verify(binary,pebble,source):
                 p,https=listener(binary,**env)
                 try:
                     assert peer(https)==first
+                    for _ in range(120):
+                        renewed=peer(https)
+                        if renewed!=first:break
+                        time.sleep(.2)
+                    else:raise AssertionError("certificate did not renew automatically")
+                    first=renewed
                     newcert=root/"new.pem";newkey=root/"new.key"
                     subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","2","-subj","/CN=rotation.local","-keyout",newkey,"-out",newcert],check=True,capture_output=True)
-                    newkey.replace(root/"state"/"key.pem");newcert.replace(root/"state"/"cert.pem")
+                    combined=root/"replacement.pem";combined.write_bytes(newcert.read_bytes()+newkey.read_bytes());combined.replace(root/"state"/"identity.pem")
                     for _ in range(40):
                         if peer(https)!=first:break
                         time.sleep(.15)
@@ -63,7 +70,7 @@ def verify(binary,pebble,source):
                         print(line, file=__import__("sys").stderr)
                 raise
             finally:ca.terminate();ca.wait(timeout=10)
-        print("HTTP-01 issuance, reuse after restart and live TLS key-pair rotation passed.")
+        print("HTTP-01 issuance, restart reuse, automatic renewal and live TLS key-pair rotation passed.")
 
 if __name__=="__main__":
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("binary",type=Path);ap.add_argument("--pebble",type=Path,required=True);ap.add_argument("--pebble-source",type=Path,required=True)

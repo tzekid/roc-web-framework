@@ -129,15 +129,20 @@ char *rf_effect(const char *operation, const char *json);
 
 ## Candid Platform Limits & Portability Notes
 
-1. **Windows host coverage (partial Win32 backend):** `native/effects.c` compiles cleanly across macOS (arm64/x86-64), Linux (glibc and musl), and Windows (`_WIN32` / MSVC / MinGW). On Windows, `http.request`, `multipart.parse`, `env.get`, `path.cwd`, `path.temp_dir`, `path.join`, `path.inspect`, `time.now`, and `time.sleep` are implemented natively; `fs.*`, `path.resolve_rooted`, `cmd.run`, `tcp.*`, and `env.list` currently return explicit `UnsupportedOperation` on `_WIN32` until native Win32 equivalents (`CreateFile2` + reparse-point checks, `CreateProcessW` + Job Objects, Winsock2, `GetEnvironmentStrings`) are added. Full POSIX support covers macOS and Linux (glibc and musl).
-2. **Synchronous DNS in `tcp.*`:** `tcp.connect` and `tcp.exchange` resolve hostnames with POSIX `getaddrinfo()`, which does not support a portable timeout while blocked inside the system resolver. Once resolved, TCP connect, write, and read enforce strict `CLOCK_MONOTONIC` deadlines. (`http.request` delegates DNS resolution to libcurl.)
+1. **Full cross-platform implementation (macOS, Linux glibc/musl, Windows x64 — zero stubs):** `native/effects.c` implements all 27 operations natively across POSIX (macOS arm64/x86-64, Linux glibc and musl) and Windows x64 (`_WIN32` / MSVC / MinGW) with zero POSIX-only headers in the Windows build:
+   - Windows rooted filesystem (`fs.*`, `path.resolve_rooted`): UTF-16 `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT`, component-wise `FILE_ATTRIBUTE_REPARSE_POINT` rejection (blocking NTFS symlinks and junctions), `GetFinalPathNameByHandleW` containment checks, `GetFileType == FILE_TYPE_DISK`, `MoveFileExW` atomic writes/commits, `BCryptGenRandom`, and DOS reserved-name / colon / ADS filtering.
+   - Windows command execution (`cmd.run`): powered by pinned `libuv` (`uv_loop_init`, `uv_spawn`, `uv_pipe_t`, `uv_timer_t`, `uv_write`, `uv_read_start`, `uv_process_kill`) with deterministic `uv_walk` + `uv_close` + `uv_run` + `uv_loop_close` process/pipe/timer teardown on success, spawn failure, output-cap overflow, and timeout. Note that `uv_process_kill` on Windows terminates the direct child (`TerminateProcess`) while closing parent pipes immediately so grandchildren cannot hang the call, whereas POSIX uses `POSIX_SPAWN_SETPGROUP` + `kill(-pid, SIGKILL)` to terminate the entire process group.
+   - Windows TCP (`tcp.*`): Winsock2 (`<winsock2.h>`, `<ws2tcpip.h>`, `WSAStartup` via `InitOnceExecuteOnce`, `WSAPoll`, `SRWLOCK`, `MSG_PEEK` delimiter framing).
+   - Windows environment/paths/time (`env.*`, `path.*`, `time.*`): `GetEnvironmentVariableW`, `GetEnvironmentStringsW`, `GetCurrentDirectoryW`, `GetTempPathW`, `GetSystemTimeAsFileTime`, `QueryPerformanceCounter`, `Sleep`.
+   - Verification note: On this macOS host, the Windows x64 `_WIN32` code path is cross-compiled with strict `-std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2` against the vendored `libcurl` + `libuv` headers, and the exact `libuv` `cmd.run` process/pipe backend is executed live under ASan+UBSan (`-DRF_EFFECTS_USE_UV_CMD`); native Win32 runtime execution is validated on the Windows x64 CI lane.
+2. **Synchronous DNS in `tcp.*`:** `tcp.connect` and `tcp.exchange` resolve hostnames with `getaddrinfo()`, which does not support a portable timeout while blocked inside the system resolver. Once resolved, TCP connect, write, and read enforce strict monotonic deadlines. (`http.request` delegates DNS resolution to libcurl.)
 3. **In-memory buffering & JSON/Base64 wire overhead:** All payloads crossing `Host.perform! : Str, Str => Str` are buffered in memory within hard caps (up to 16 MiB for HTTP/FS/range/multipart, 4 MiB for command/TCP) and binary payloads incur ~33% Base64 encoding overhead. Large file delivery should use bounded `fs.range_download` chunks or the host's dedicated streaming file path (`Host.file!`).
 4. **No built-in SSRF IP blocklist:** Outgoing `http.request` and `tcp.*` permit loopback and private network addresses so applications can reach internal services and local test fixtures. Applications accepting user-supplied destinations must validate host/IP allowlists before invoking network effects.
 5. **Process-wide `SIGPIPE` on Linux subprocess stdin:** macOS sets `SO_NOSIGPIPE` on sockets and `F_SETNOSIGPIPE` on stdin pipes; Linux passes `MSG_NOSIGNAL` on TCP `send()`, while writing to an early-exiting child's stdin pipe assumes the server host ignores `SIGPIPE` (`SIG_IGN`), which is standard for POSIX network servers.
-6. **`cwd` spawning portability:** macOS >= 26 uses POSIX.1-2024 `posix_spawn_file_actions_addfchdir`; older macOS and glibc >= 2.29 use `posix_spawn_file_actions_addfchdir_np`; other POSIX libcs (such as musl) fall back to `fork()` + `fchdir()` + `execve`/`execvpe` when `cwd` is requested.
+6. **`cwd` spawning portability:** On POSIX, macOS >= 26 uses POSIX.1-2024 `posix_spawn_file_actions_addfchdir`; older macOS and glibc >= 2.29 use `posix_spawn_file_actions_addfchdir_np`; other POSIX libcs (such as musl) fall back to `fork()` + `fchdir()` + `execve`/`execvpe` when `cwd` is requested. On Windows, `libuv` passes the validated UTF-8 `cwd` directly to `uv_spawn`.
 7. **libcurl TLS backend behavior:** `http.request` supports both libcurl < 7.85 (`CURLOPT_PROTOCOLS`) and >= 7.85 (`CURLOPT_PROTOCOLS_STR`, including the project's vendored curl 8.23.0 + OpenSSL). When linked against older macOS SecureTransport libcurl builds, custom `ca_bundle` PEMs require a distinct CA certificate (`CA:TRUE`) signing a server leaf certificate (`CA:FALSE`, `extendedKeyUsage=serverAuth`, `subjectAltName`).
 8. **Single-range downloads only:** `fs.range_download` rejects multi-range `Range` headers (`bytes=0-1, 4-5`) with `InvalidArgument` to avoid `multipart/byteranges` amplification.
-9. **Process-lifetime libcurl init:** `curl_global_init` is invoked once via `pthread_once` and intentionally not torn down while worker threads may remain active.
+9. **Process-lifetime libcurl init:** `curl_global_init` is invoked once via `pthread_once` / `InitOnceExecuteOnce` and intentionally not torn down while worker threads may remain active.
 10. **Platform wiring:** `platform/Effects.roc` is ready for inclusion in `platform/main.roc`'s `exposes` list by the platform coordinator.
 
 ## Running Verification
@@ -146,8 +151,9 @@ char *rf_effect(const char *operation, const char *json);
 python3 tests/effects_e2e.py
 ```
 
-This runs four stages against live local HTTP, HTTPS/TLS (ephemeral CA + leaf certificate), and TCP servers:
-1. Native C11 (`-Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2`) + AddressSanitizer/UBSan test suite (`tests/effects_native_test.c`), including an 8-thread concurrency stress test.
-2. `roc check platform/Effects.roc`.
-3. `roc test platform/Effects.roc` (pure Base64, JSON, error-typing, and response-builder unit tests).
-4. Compiled Roc E2E binary (`tests/effects_roc_e2e.roc`) linked against `platform/Effects.roc` + `native/effects.c` + `libcurl`.
+This runs five stages against live local HTTP, HTTPS/TLS (ephemeral CA + leaf certificate), and TCP servers:
+1. Native C11 (`-Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2`) + AddressSanitizer/UBSan test suite (`tests/effects_native_test.c`, POSIX `cmd.run`), including an 8-thread concurrency stress test.
+2. Native C11 + ASan/UBSan test suite compiled with `-DRF_EFFECTS_USE_UV_CMD` against `libuv`, exercising the exact `uv_spawn`/pipe/timer lifecycle cleanup used on Windows.
+3. `roc check platform/Effects.roc`.
+4. `roc test platform/Effects.roc` (pure Base64, JSON, error-typing, and response-builder unit tests).
+5. Compiled Roc E2E binary (`tests/effects_roc_e2e.roc`) linked against `platform/Effects.roc` + `native/effects.c` + `libcurl`.

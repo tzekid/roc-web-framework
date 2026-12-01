@@ -1,22 +1,22 @@
 # Storage, Migrations, and Durable Changes
 
-This document specifies the SQLite storage engine, migration ledger/rehearsal workflow, build-time checked Roc 0.1.0 SQL generator, and `platform/Db.roc` interface for the Roc web framework.
+This document specifies the portable SQLite storage engine, resource limits, single-statement authorizer, migration ledger/rehearsal/transform workflow, build-time checked Roc 0.1.0 SQL generator (including nested JSON records and tag unions), and `platform/Db.roc` interface for the Roc web framework.
 
 ## Ownership & Files
 
 | File | Role |
 | --- | --- |
-| `native/storage.h` | C ABI boundary (`rf_storage`, `rf_storage_free`, `rf_storage_shutdown`). |
-| `native/storage.c` | Self-contained SQLite storage engine (JSON parser/builder, SHA-256, WAL writer + bounded reader pool, idempotency, event log, migrations, online backup/restore). |
+| `native/storage.h` | C ABI boundary (`rf_storage`, `rf_storage_free`, `rf_storage_shutdown`) and env configuration reference. |
+| `native/storage.c` | Portable C11 SQLite storage engine backed by `libuv` (macOS, Linux, native Windows x64): JSON parser/builder, FIPS 180-4 SHA-256, WAL single writer + bounded reader pool, bounded read/write wait queues with deadlines, statement duration/row/byte caps, SQLite authorizer, idempotency, event log, migrations, online backup/restore. |
 | `platform/Db.roc` | Exposed Roc 0.1.0 `Db` module wired to private `Host.perform! : Str, Str => Str`. |
-| `tools/db.py` | Zero-dependency Python stdlib CLI for SQL checking, typed Roc 0.1.0 codegen, schema ledger verification, upgrade rehearsal, migrations, and backups. |
-| `tests/storage_c_test.c` | Native C unit + multi-threaded concurrency stress tests (ASan/UBSan/TSan clean). |
-| `tests/storage_e2e.py` | Cross-layer E2E test suite covering writing, replay, restart durability, schema upgrades, bad-SQL rejection, and live C-to-Roc 0.1.0 wire round-trips. |
-| `tests/storage_example/` | Complete working example: 3 migrations, `seed_v1.sql`, `queries.sql`, `schema.ledger.json`, and generated `TaskQueries.roc`. |
+| `tools/db.py` | Zero-dependency Python stdlib CLI for SQL checking, typed Roc 0.1.0 codegen (with nested JSON & tag-union types), schema ledger verification, strict append-only rehearsal, deterministic append-only transforms, migrations, and verified backups/restores. |
+| `tests/storage_c_test.c` | Portable `libuv` C test suite covering authorizer enforcement, collision-resistant digests, resource limits, bounded wait queues, multi-threaded stress, and seeded SQLite disk fault VFS injection (ASan/UBSan/TSan clean). |
+| `tests/storage_e2e.py` | Cross-layer E2E suite covering benign writing/replay/restart, v1→v4 upgrades, rehearsal, deterministic transforms, corrupted-backup rejection, bad-SQL/drift checks, Roc 0.1.0 nested JSON/tag-union live wire tests, and Windows x64 / Linux musl cross-compilation gates. |
+| `tests/storage_example/` | Complete working example: 4 append-only migrations, `seed_v1.sql`, `transform_backfill_history.sql`, `queries.sql`, `schema.ledger.json`, and generated `TaskQueries.roc`. |
 
 ---
 
-## 1. C Host Contract (`native/storage.h`)
+## 1. C Host Contract & Portability (`native/storage.h`)
 
 The host routes any operation beginning with `"db."` directly to `rf_storage`:
 
@@ -26,27 +26,50 @@ void  rf_storage_free(char *ptr);
 void  rf_storage_shutdown(void);
 ```
 
-- **Return value**: Always a `malloc`-owned UTF-8 JSON string (release with `free()` or `rf_storage_free()`), strictly one of:
-  - `{"ok": <json-value>}`
-  - `{"error": "<message>"}`
-- **Lazy initialization**: On the first `rf_storage("db.*", ...)` call, storage opens the SQLite database specified by `ROC_WEB_DB` (default: `roc_web.db`).
-- **Concurrency model**:
-  - **Single writer**: One `SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE` handle protected by a dedicated mutex (`g_writer_mu`). Configured with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 5000`, `PRAGMA temp_store = MEMORY`.
-  - **Bounded reader pool**: Up to `ROC_WEB_DB_MAX_READERS` read-only handles (default `4`, clamped to `1..16`), lazily opened with `SQLITE_OPEN_READONLY` and `PRAGMA query_only = ON`. Concurrent reads share the bounded pool via a condition variable; `db.restore` and `rf_storage_shutdown` cleanly drain and close all pooled readers before modifying the database.
-  - **`:memory:` fallback**: When `ROC_WEB_DB=:memory:` (or a memory URI), reads borrow the writer under lock while still rejecting mutating statements via `sqlite3_stmt_readonly`.
-- **Internal metadata tables** (created automatically on first open):
-  - `_rf_meta` — `db_epoch`, `head_revision`, `min_retained_revision`, `schema_version`
-  - `_rf_migrations` — `version`, `name`, `checksum`, `applied_at`
-  - `_rf_idempotency` — `(scope, idem_key)` primary key, `request_digest`, `response_json`, `revision`, `created_at`, `expires_at`
-  - `_rf_events` — `revision INTEGER PRIMARY KEY AUTOINCREMENT`, `epoch`, `stream`, `event_type`, `entity_id`, `payload_json`, `idempotency_scope`, `idempotency_key`, `created_at`
+- **Return value**: Always a `malloc`-owned UTF-8 JSON string (release with `free()` or `rf_storage_free()`), strictly one of `{"ok": <json-value>}` or `{"error": "<message>"}`.
+- **Cross-platform implementation (macOS, Linux, Windows x64)**: Uses `libuv` (`uv_once`, `uv_mutex_t`, `uv_cond_t`, `uv_cond_timedwait`, `uv_hrtime`, `uv_gettimeofday`, `uv_random`, `uv_os_getenv`, `uv_os_getpid`, `uv_fs_open/read/stat/unlink/rename`) with zero `<pthread.h>` or POSIX filesystem syscalls. Backup finalization uses `uv_fs_rename` (atomic replace via `MoveFileExW` on Windows and `rename(2)` on POSIX).
+- **Lazy initialization**: Opens `ROC_WEB_DB` (default `roc_web.db`) on first call in WAL mode (`PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 5000`, `PRAGMA temp_store = MEMORY`).
+- **Internal metadata tables**:
+  - `_rf_meta` (`db_epoch`, `head_revision`, `min_retained_revision`, `schema_version`)
+  - `_rf_migrations` (`version`, `name`, `checksum`, `applied_at`)
+  - `_rf_idempotency` (`(scope, idem_key)` PK, `request_digest`, `response_json`, `revision`, `created_at`, `expires_at`)
+  - `_rf_events` (`revision INTEGER PRIMARY KEY AUTOINCREMENT`, `epoch`, `stream`, `event_type`, `entity_id`, `payload_json`, `idempotency_scope`, `idempotency_key`, `created_at`)
 
 ---
 
-## 2. Parameter Binding & Wire Types
+## 2. Resource Limits, Bounded Wait Queues & SQLite Authorizer
 
-All SQL execution in `native/storage.c` uses prepared statements (`sqlite3_prepare_v2`) and real `sqlite3_bind_*` calls. Single-statement operations (`db.query`, `db.query_one`, `db.exec`, and each element of `db.command.statements`) reject stacked multi-statement SQL.
+### Configuration Environment Variables
 
-`params` may be omitted / `null` (0 parameters), a **JSON array** (1-based positional `?` / `?N`), or a **JSON object** (named `:name`, `@name`, or `$name`; keys may omit the prefix). Missing required parameters, unknown named parameters, and positional count mismatches all return `{"error": ...}`.
+| Env Var | Default | Bounds | Meaning |
+| --- | --- | --- | --- |
+| `ROC_WEB_DB` | `roc_web.db` | path / URI | SQLite file path or URI (supports `:memory:` and `file:...?vfs=...`). |
+| `ROC_WEB_DB_MAX_READERS` | `4` | `1..16` | Maximum open read-only connections in the reader pool. |
+| `ROC_WEB_DB_MAX_READ_WAITERS` | `32` | `0..1024` | Bounded reader wait queue capacity (`read_queue_full:`). |
+| `ROC_WEB_DB_READ_WAIT_MS` | `5000` | `1..300000` | Monotonic deadline for waiting on a reader slot (`read_queue_timeout:`). |
+| `ROC_WEB_DB_MAX_WRITE_WAITERS` | `32` | `0..1024` | Bounded writer wait queue capacity (`write_queue_full:`). |
+| `ROC_WEB_DB_WRITE_WAIT_MS` | `5000` | `1..300000` | Monotonic deadline for waiting on the single writer (`write_queue_timeout:`). |
+| `ROC_WEB_DB_MAX_STMT_MS` | `5000` | `1..300000` | Per-statement / per-command execution duration cap via `sqlite3_progress_handler` (`statement_timeout:`). |
+| `ROC_WEB_DB_MAX_ROWS` | `10000` | `1..1000000` | Maximum rows returned per query or command (`result_rows_limit:`). |
+| `ROC_WEB_DB_MAX_RESULT_BYTES` | `4194304` | `1024..67108864` | Maximum serialized JSON result bytes (`result_bytes_limit:`). |
+
+Read/command payloads may also specify per-request `"timeout_ms"`, `"max_rows"`, and `"max_bytes"`, which are strictly clamped to never exceed the global caps. Neither the writer mutex nor the reader pool mutex is held across SQLite I/O, so queue bounds and deadlines are evaluated immediately under contention.
+
+### Single-Statement SQLite Authorizer
+
+Every application-supplied SQL statement is prepared with `sqlite3_set_authorizer` installed (and rejected if trailing statements follow `;`):
+
+- **`db.query` / `db.query_one` (`RF_AUTH_READONLY`)**: Allows `SELECT`, `READ`, `RECURSIVE`, and built-in functions (denying `load_extension`). Denies all DML, DDL, `PRAGMA`, `ATTACH`/`DETACH`, `SAVEPOINT`, and `TRANSACTION` statements.
+- **`db.exec` / `db.command` (`RF_AUTH_DML_COMMAND`)**: Allows `SELECT`/`INSERT`/`UPDATE`/`DELETE` on application tables (`sqlite_sequence` permitted for `AUTOINCREMENT`). Denies out-of-band `BEGIN`/`COMMIT`/`ROLLBACK`/`END`, `SAVEPOINT`/`RELEASE`, `ATTACH`/`DETACH`, `PRAGMA`, runtime DDL, and direct writes to `_rf_*` or `sqlite_master` tables. Also checks `sqlite3_get_autocommit() == 0` before committing as defense-in-depth.
+- **`db.migrate` (`RF_AUTH_MIGRATION`)**: Allows application DDL and DML while still denying `TRANSACTION`, `SAVEPOINT`, `ATTACH`/`DETACH`, `PRAGMA`, and modifications to `_rf_*` internal tables.
+
+Denied statements return `"authorizer_denied: ..."` (mapped to `Db.DbError.AuthorizerDenied` in Roc) and roll back any open atomic transaction cleanly.
+
+---
+
+## 3. Parameter Binding & Operations (`db.*`)
+
+All SQL execution uses prepared statements and real `sqlite3_bind_*` calls. `params` may be omitted/`null`, a positional JSON array, or a named JSON object (`:name`, `@name`, `$name`, with or without prefix).
 
 | JSON input | SQLite binding | JSON output on read |
 | --- | --- | --- |
@@ -55,149 +78,100 @@ All SQL execution in `native/storage.c` uses prepared statements (`sqlite3_prepa
 | `3.25` (float) | `SQLITE_FLOAT` | `3.25` |
 | `true` / `false` | `SQLITE_INTEGER` (`1` / `0`) | `1` / `0` (parsed by `Db.SqlBool`) |
 | `"hello"` | `SQLITE_TEXT` | `"hello"` |
-| `{"$type":"blob","hex":"deadbeef"}` or `{"$type":"blob","base64":"..."}` or `{"blob_hex":"deadbeef"}` | `SQLITE_BLOB` | `{"$type":"blob","hex":"deadbeef","blob_hex":"deadbeef"}` |
-| `{"$type":"json","value":"{...}"}` or plain JSON object/array | `SQLITE_TEXT` (valid JSON for SQLite's native `json_*` functions) | JSON string |
+| `{"$type":"blob","hex"\|"base64":"..."}` or `{"blob_hex":"..."}` | `SQLITE_BLOB` | `{"$type":"blob","hex":"...","blob_hex":"..."}` |
+| `{"$type":"json","value":"..."}` or plain JSON object/array | `SQLITE_TEXT` (valid JSON) | JSON string |
+
+### Operations Summary
+
+- `db.ping` / `db.info` — Engine metadata, epoch, revision, schema version, reader/writer queue metrics, and configured limits.
+- `db.cursor` — Current `{epoch, revision, min_available_revision}`.
+- `db.query` / `db.query_one` — Read-only queries on the bounded reader pool returning snapshot-consistent `cursor: {epoch, revision}`.
+- `db.exec` — Single atomic write statement with optional `RETURNING` rows and optional same-transaction `event`.
+- `db.command` — Atomic multi-statement command with scoped `(scope, key)` idempotency, collision-resistant SHA-256 request digest, optional optimistic `expected_revision`, `RETURNING` rows, and same-transaction `events` + monotonic `revision`.
+- `db.events` — Cursor catch-up (`status: "ok" | "gap" | "reset"`), `stream`/`event_type` filtering, and pagination (`limit`, `has_more`, `next_cursor`).
+- `db.prune_events` — Event retention compaction (`before_revision` or `keep_last`) advancing `min_retained_revision`.
+- `db.migrate` / `db.migrations` — Ordered atomic migrations with SHA-256 ledger verification and pre-commit `PRAGMA foreign_key_check`.
+- `db.backup` — Hot online backup via `sqlite3_backup_*` with `PRAGMA integrity_check`, atomic file replace, size, and SHA-256.
+- `db.restore` — Verifies source with optional constant-time `expected_sha256` and `PRAGMA integrity_check`, drains/closes pooled readers, restores via `sqlite3_backup_*`, truncates WAL, and rotates `db_epoch` (triggering `status: "reset"` for pre-restore cursors).
+- `db.verify` — Runs `PRAGMA integrity_check` and `PRAGMA foreign_key_check`.
+
+### Collision-Resistant Idempotency Digest
+
+When `idempotency.digest` is omitted, `native/storage.c` computes a domain-separated, type-tagged, length-prefixed FIPS 180-4 SHA-256 digest (`"rf-storage-idempotency-v1\0"`) over `{scope, expected_revision, statements, events}`:
+- Object keys are canonically sorted and deduplicated (last-wins), so key-reordered replays match identically.
+- Types carry distinct tags (`'N'` null, `'B'` bool, `'I'` 64-bit LE int, `'D'` IEEE-754 LE double with `-0.0` normalized to `+0.0`, `'S'` length-prefixed string, `'A'` length-prefixed array, `'O'` length-prefixed object), preventing type-confusion (`40` vs `40.0` vs `"40"`) and string-boundary concatenation collisions (`["ab","c"]` vs `["a","bc"]`).
+- Digest comparisons use constant-time equality (`ct_str_eq`).
 
 ---
 
-## 3. Operations (`db.*`)
+## 4. Build-Time Tooling, Nested JSON/Tag Unions & Transforms (`tools/db.py`)
 
-| Operation | Connection | Purpose |
-| --- | --- | --- |
-| `db.ping` / `db.info` | Reader | Returns `path`, `sqlite_version`, `journal_mode`, `epoch`, `head_revision`, `min_available_revision`, `schema_version`, and reader pool stats. |
-| `db.cursor` | Reader | Returns current `{epoch, revision, min_available_revision}`. |
-| `db.query` | Reader | Read-only `SELECT` inside a snapshot transaction. Returns `{columns, rows, row_count, cursor}` where `cursor` is snapshot-consistent with `rows`. Supports optional `row_format: "object" \| "array"`. |
-| `db.query_one` | Reader | Read-only `SELECT` expecting 0 or 1 row (errors on >1 row). Returns `{columns, found, row, cursor}`. |
-| `db.exec` | Writer | Single atomic write statement with optional `RETURNING` rows and optional single same-transaction `event`. Returns `{changes, last_insert_rowid, columns, rows, revision, epoch, events}`. |
-| `db.command` | Writer | Atomic multi-statement command with scoped idempotency, canonical SHA-256 request digest, optional optimistic `expected_revision`, and same-transaction `events` + monotonic `revision`. |
-| `db.events` | Reader | Cursor catch-up reader with `ok` / `gap` / `reset` semantics, `stream`/`event_type` filtering, and `limit` pagination (`1..1000`). |
-| `db.prune_events` | Writer | Retention compaction (`{"before_revision": N}` or `{"keep_last": N}`) that deletes old events and advances `min_retained_revision`. |
-| `db.migrate` | Writer | Applies ordered migrations atomically, verifies recorded SHA-256 checksums, and runs `PRAGMA foreign_key_check` before each commit. |
-| `db.migrations` | Reader | Lists applied migrations from `_rf_migrations` and current `schema_version`. |
-| `db.backup` | Writer | Hot online snapshot via `sqlite3_backup_*`, atomic rename, optional `PRAGMA integrity_check` verification, file size + SHA-256. |
-| `db.restore` | Writer + Drained Readers | Verifies source backup with `PRAGMA integrity_check`, drains/closes all pooled readers, restores via `sqlite3_backup_*`, truncates WAL, and rotates `db_epoch` (default `rotate_epoch: true`). |
-| `db.verify` | Reader | Runs `PRAGMA integrity_check` and `PRAGMA foreign_key_check`. |
+`tools/db.py` uses only the Python standard library and native `sqlite3`.
 
----
+### Annotated Named Queries with Nested JSON & Tag Unions
 
-## 4. Atomic Commands, Scoped Idempotency, and Event Cursors
-
-### `db.command` Transaction Semantics
-
-```json
-{
-  "idempotency": {
-    "scope": "tasks:complete",
-    "key": "req-01J9...",
-    "digest": null,
-    "ttl_seconds": 86400
-  },
-  "expected_revision": 4,
-  "statements": [
-    {"sql": "UPDATE tasks SET done = 1 WHERE id = :id RETURNING id, title", "params": {"id": 1}}
-  ],
-  "events": [
-    {"stream": "tasks", "type": "task.completed", "entity_id": "1", "payload": {"id": 1}}
-  ]
-}
-```
-
-Inside a single `BEGIN IMMEDIATE` transaction:
-1. **Request digest**: If `idempotency.digest` is omitted, `storage.c` computes SHA-256 over canonicalized JSON (recursively sorted keys) of `{events, expected_revision, statements}`. Retries with reordered JSON keys or different whitespace yield the exact same digest.
-2. **Idempotency check** (before optimistic revision check, so retrying a committed request with its original `expected_revision` succeeds cleanly):
-   - Unexpired `(scope, key)` with matching `request_digest` -> returns the stored result immediately with `"replayed": true` and zero re-execution.
-   - Unexpired `(scope, key)` with different `request_digest` -> rolls back and returns `{"error": "idempotency_conflict: ..."}` (mapped to `Db.DbError.Conflict` in Roc).
-   - Same `key` under a different `scope` executes independently.
-   - Failed/rolled-back commands never persist an idempotency record.
-3. **Optimistic revision check**: If `expected_revision` is set and differs from `head_revision`, rolls back with `{"error": "revision_conflict: ..."}` (`Db.DbError.RevisionConflict`).
-4. **Atomic execution**: Executes all `statements` in order (collecting `RETURNING` rows), inserts all `events` into `_rf_events` with sequential `revision` values, advances `_rf_meta.head_revision`, writes `_rf_idempotency`, and commits. Any SQL or constraint error rolls back the entire transaction.
-
-### Cursor / Gap / Reset Semantics
-
-Every `db.query` and `db.query_one` returns a snapshot-consistent `cursor: {epoch, revision}` from the same read transaction. Passing that cursor to `db.events` produces one of three states:
-
-- **`"status": "ok"`**: Contiguous delivery of events with `revision > cursor.revision`, ordered ascending. When `has_more` is `true`, resume from `next_cursor`; when `has_more` is `false`, `next_cursor.revision` equals `head_revision`.
-- **`"status": "gap"`** (`reason: "history_pruned"`): `cursor.revision + 1 < min_available_revision` because older events were compacted by `db.prune_events`. Includes `gap_from`, `gap_to`, `min_available_revision`, and `next_cursor` so subscribers know to reload a fresh snapshot. (A cursor at `min_available_revision - 1` is boundary-contiguous and returns `"ok"`.)
-- **`"status": "reset"`**:
-  - `reason: "epoch_mismatch"` when `cursor.epoch != current_epoch` (e.g., after `db.restore` rotates the database epoch).
-  - `reason: "cursor_ahead_of_head"` when `cursor.revision > head_revision`.
-
----
-
-## 5. Conventions & Build-Time Tooling (`tools/db.py`)
-
-`tools/db.py` uses only Python's standard library and native `sqlite3`.
-
-### Migration Conventions (`migrations/<NNN>_<slug>.sql`)
-
-- Files must match `<NNN>_<slug>.sql` (e.g., `001_init.sql`, `002_tags_and_json.sql`, `003_archived_and_indexes.sql`) with strictly increasing positive integer versions and no duplicates.
-- Optional `-- @description: ...` comment documents the migration in the ledger.
-- Optional `-- @rollback` marker terminates forward SQL if down-migration notes follow.
-- Checksums are SHA-256 digests of `\n`-normalized forward SQL and match identically between `tools/db.py`, `schema.ledger.json`, `TaskQueries.roc`, and `native/storage.c`.
-
-### Annotated Named Query Conventions (`queries.sql`)
+Declare reusable Roc 0.1.0 domain types (including nested records, lists, and multi-variant tag unions) directly in `queries.sql` and bind them with `Json(Type)` / `NullJson(Type)`:
 
 ```sql
--- name: get_task_by_id :one
--- doc: Fetch a single task along with extracted JSON priority and tag count.
+-- type: Priority = [Low, Normal, High, Critical]
+-- type: Assignee = { handle : Str, team : Str }
+-- type: WorkflowState = [Queued, InProgress({ owner : Assignee, attempt : I64 }), Blocked({ reason : Str, blockers : List(I64) }), Completed({ actor : Str, verified : Bool })]
+-- type: TaskSpec = { priority : Priority, state : WorkflowState, labels : List(Str), reviewers : List(Assignee) }
+
+-- name: update_task_spec :one_exec
 -- param: id I64
--- col: priority NullStr
--- col: tag_count I64
+-- param: spec Json(TaskSpec)
+-- col: spec_json Json(TaskSpec)
+UPDATE tasks
+SET spec_json = json(:spec)
+WHERE id = :id
+RETURNING id, title, spec_json;
+
+-- name: get_task_spec :one
+-- param: id I64
+-- col: spec_json Json(TaskSpec)
+-- col: last_state_json NullJson(WorkflowState)
 SELECT
     t.id,
     t.title,
-    t.done,
-    t.notes,
-    t.attachment,
-    json_extract(t.meta_json, '$.priority') AS priority,
-    json_array_length(t.tags_json) AS tag_count
+    t.spec_json,
+    (
+        SELECT h.spec_snapshot_json -> '$.state'
+        FROM task_history h
+        WHERE h.task_id = t.id
+        ORDER BY h.id DESC
+        LIMIT 1
+    ) AS last_state_json
 FROM tasks t
 WHERE t.id = :id;
 ```
 
-- **Query kinds**:
-  - `:one` — read-only query returning 0 or 1 row (`Try(Db.OneResult(Row), Db.DbError)`)
-  - `:many` — read-only query returning a list of rows (`Try(Db.QueryResult(Row), Db.DbError)`)
-  - `:exec` — write statement returning no rows (`Try(Db.ExecResult, Db.DbError)`)
-  - `:one_exec` — write statement with `RETURNING` (`Try(Db.ExecOneResult(Row), Db.DbError)`)
-  - `:many_exec` — write statement with `RETURNING` (`Try(Db.ExecManyResult(Row), Db.DbError)`)
-- **Parameter annotations**: Every `:name` parameter referenced in SQL must have a `-- param: <name> <Type>` annotation (and vice versa). Positional `?` parameters are rejected in named queries.
-- **Column types**: Automatically inferred from the migrated SQLite schema (`PRAGMA table_xinfo`, table aliases in `JOIN`s, `NOT NULL` / `PRIMARY KEY`, `LEFT JOIN` nullability, and SQLite aggregate/JSON functions) and optionally refined with `-- col: <alias> <Type>`.
-- **Supported types**:
+Note: When extracting a nested tag union that includes unit tags (like `"Queued"`), use SQLite's `->` operator (which returns valid JSON `'"Queued"'` or `'{"InProgress":...}'`, or SQL `NULL` when absent) rather than `json_extract` (which strips quotes from scalar JSON strings).
 
-| Annotation | Roc Parameter Type | Roc Row Field Type |
-| --- | --- | --- |
-| `I64` | `I64` | `I64` |
-| `F64` | `F64` | `F64` |
-| `Str` | `Str` | `Str` |
-| `Json` | `Str` (bound as `$type: "json"`) | `Str` |
-| `Bool` | `Bool` | `Db.SqlBool` |
-| `Blob` | `Db.Blob` | `Db.Blob` |
-| `NullI64` / `NullF64` / `NullStr` / `NullJson` / `NullBool` / `NullBlob` | `Db.Null*` (`NullJson` uses `Db.NullStr`) | `Db.Null*` |
+`tools/db.py generate` emits:
+- Declared domain types (`Priority`, `Assignee`, `WorkflowState`, `TaskSpec`)
+- Embedded `migrations : List(Db.MigrationSpec)` with SHA-256 checksums
+- Typed parameter records encoding `Json(T)` via `Encoding.Json.to_str(...)`
+- Typed row records + automatic `WireRow` -> `Row` concrete JSON converters for `Json(T)` and `NullJson(T)` columns
+- Composable pure `stmt_<name>` builders for atomic `Db.command!` batches
 
-- **Build-time bad SQL checks**: `tools/db.py check` replays all migrations in memory and runs SQLite `EXPLAIN` plus a rolled-back `SAVEPOINT` probe on every query, failing fast on syntax errors, unknown tables/columns, unknown SQLite functions, runtime JSON errors (e.g., odd-arg `json_object`), read/write kind mismatches (via VDBE write opcodes), missing/unused parameters, positional `?` params, stacked multi-statement SQL, duplicate or unaliased non-`snake_case` columns, and invalid `-- col:` overrides.
-
-### CLI Workflow
+### Schema Rehearsal & Deterministic Append-Only Transforms
 
 ```bash
-# Write or verify the immutable migration ledger
-python3 tools/db.py ledger --migrations tests/storage_example/migrations \
-    --file tests/storage_example/schema.ledger.json --write
-
-# Check migrations, ledger integrity, and all annotated named queries
-python3 tools/db.py check \
+# Verify immutable ledger
+python3 tools/db.py ledger \
     --migrations tests/storage_example/migrations \
-    --queries tests/storage_example/queries.sql \
-    --ledger tests/storage_example/schema.ledger.json
+    --file tests/storage_example/schema.ledger.json
 
-# Rehearse clean (v0->latest), seeded (v1->latest), and/or live-DB upgrades safely in temp copies
+# Strict append-only rehearsal + dual-run determinism verification (clean + seeded v1->v4)
 python3 tools/db.py rehearse \
     --migrations tests/storage_example/migrations \
     --seed tests/storage_example/seed_v1.sql --seed-at 1 \
     --queries tests/storage_example/queries.sql \
-    --ledger tests/storage_example/schema.ledger.json
+    --ledger tests/storage_example/schema.ledger.json \
+    --strict-append-only
 
-# Generate a Roc 0.1.0 typed query + migrations module
+# Generate typed Roc 0.1.0 module
 python3 tools/db.py generate \
     --migrations tests/storage_example/migrations \
     --queries tests/storage_example/queries.sql \
@@ -205,65 +179,46 @@ python3 tools/db.py generate \
     --db-import pf.Db \
     --out tests/storage_example/TaskQueries.roc
 
-# Apply migrations, inspect status, or run verified backups/restores directly
-python3 tools/db.py migrate --db app.sqlite --migrations tests/storage_example/migrations
-python3 tools/db.py status  --db app.sqlite --migrations tests/storage_example/migrations
+# Rehearse (dry-run) or apply a deterministic, idempotent, append-only SQL transform
+python3 tools/db.py transform \
+    --db app.sqlite \
+    --sql tests/storage_example/transform_backfill_history.sql \
+    --dry-run
+
+# Verified backup & checksum-checked restore
 python3 tools/db.py backup  --db app.sqlite --out app.backup.sqlite
-python3 tools/db.py restore --db app.sqlite --from app.backup.sqlite
+python3 tools/db.py restore --db app.sqlite --from app.backup.sqlite --expected-sha256 <sha256>
 ```
+
+- `rehearse --strict-append-only` classifies each migration step's schema diff and rejects destructive DDL (`DROP TABLE`, `DROP VIEW`, `DROP COLUMN`) or shrinking table row counts, while running two independent isolated temp rehearsals and asserting identical canonical content SHA-256 hashes.
+- `transform` copies the target DB via SQLite online backup into isolated temp copies, verifies determinism (2 independent runs match), strict idempotency (pass 2 makes 0 content changes), and append-only preservation (every pre-existing row in every user table remains intact) before committing atomically to the live DB.
 
 ---
 
-## 6. Roc 0.1.0 Integration (`platform/Db.roc` & Generated Modules)
-
-`platform/Db.roc` is a headerless Roc 0.1.0 type module (`Db :: [].{ ... }`) that imports the private platform module `Host` (`Host.perform! : Str, Str => Str`).
-
-Each generated module (see the working generated example in `tests/storage_example/TaskQueries.roc`) provides:
-1. **`migrations : List(Db.MigrationSpec)`** — ready for `Db.migrate!(TaskQueries.migrations)`.
-2. **Typed param & row records** (`CreateTaskParams`, `CreateTaskRow`, `GetTaskByIdRow`, ...).
-3. **Pure `Db.Statement` builders** (`stmt_<name>`) so checked queries compose cleanly into atomic multi-statement `Db.command!` calls with scoped idempotency and same-transaction events:
-
-```roc
-import pf.Db
-import TaskQueries
-
-complete_and_emit! : I64, Str, Str => Try(Db.CommandResult, Db.DbError)
-complete_and_emit! = |task_id, actor, request_key|
-    Db.command!({
-        statements: [
-            TaskQueries.stmt_complete_task({ id: task_id, actor }),
-        ],
-        events: [
-            Db.event({
-                stream: "tasks",
-                type: "task.completed",
-                entity_id: Db.NullStr.Value(Encoding.Json.to_str(task_id)),
-                payload_json: "{\"id\":${Encoding.Json.to_str(task_id)}}",
-            }),
-        ],
-        idempotency: Db.idempotent({ scope: "tasks:complete", key: request_key }),
-        expected_revision: Db.NullI64.Null,
-    })
-```
-
-4. **Pure concrete decoders (`decode_<name>_result`)** and **effectful runners (`<name>!`)** wired directly to `Db.query_with!`, `Db.query_one_with!`, `Db.exec!`, `Db.exec_returning_with!`, and `Db.exec_returning_one_with!`.
-
----
-
-## 7. Running Tests
+## 5. Verification & Release Gates
 
 ```bash
-# Run the complete cross-layer E2E suite (C tests, ctypes writing/replay/upgrade,
-# bad-SQL detection, and Roc 0.1.0 compilation + live C->Roc wire tests)
+# Full 7-suite E2E test runner (C suite, writing/replay/restart, v1->v4 upgrade +
+# corrupted-backup rejection, bad-SQL/drift, Roc 0.1.0 nested JSON/tag-union wire
+# round-trips, append-only rehearsal/transforms, and Windows x64 + Linux musl cross-compile)
 python3 tests/storage_e2e.py
 
-# Run the native C suite directly under AddressSanitizer + UndefinedBehaviorSanitizer
+# Native C suite with ASan + UBSan (includes seeded SQLite disk fault VFS tests)
 cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow -g -O1 \
    -fsanitize=address,undefined native/storage.c tests/storage_c_test.c \
-   -lsqlite3 -lpthread -o .build/storage_c_test && .build/storage_c_test
+   $(pkg-config --cflags --libs libuv) -lsqlite3 -o .build/storage_c_test \
+   && .build/storage_c_test
 
-# Run under ThreadSanitizer
+# Native C suite with ThreadSanitizer
 cc -std=c11 -Wall -Wextra -Werror -g -O1 \
    -fsanitize=thread native/storage.c tests/storage_c_test.c \
-   -lsqlite3 -lpthread -o .build/storage_c_test_tsan && .build/storage_c_test_tsan
+   $(pkg-config --cflags --libs libuv) -lsqlite3 -o .build/storage_c_test_tsan \
+   && .build/storage_c_test_tsan
+
+# Cross-compile gate for native Windows x64 (against vendored libuv + sqlite)
+zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow -O2 \
+   -I.build/vendor/libuv/include -I.build/vendor/sqlite -c native/storage.c -o .build/storage_win64.o
+
+# Check platform/Db.roc directly against platform/Host.roc
+roc check platform/Db.roc
 ```

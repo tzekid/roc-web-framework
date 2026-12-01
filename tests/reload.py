@@ -4,6 +4,7 @@ import http.client
 import os
 from pathlib import Path
 import queue
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ def main(system_libs):
         subprocess.run([sys.executable,ROOT/"web","new",app],check=True)
         cmd=[sys.executable,ROOT/"web","dev",app/"main.roc","-o",Path(work)/"server"]
         if system_libs:cmd.append("--system-libs")
-        p=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env={**os.environ,"ROC_WEB_PORT":"0"})
+        p=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name=="nt" else 0,env={**os.environ,"ROC_WEB_PORT":"0"})
         lines=queue.Queue();tail=[]
         def read():
             for line in p.stdout:
@@ -51,7 +52,7 @@ def main(system_libs):
             assert sum(s.startswith("LISTEN ") for s in tail)==1
             print("A live listener served two generation swaps and retained the last good build.")
         finally:
-            p.terminate()
+            p.send_signal(signal.CTRL_BREAK_EVENT if os.name=="nt" else signal.SIGTERM)
             try:p.wait(timeout=20)
             except subprocess.TimeoutExpired:p.kill();p.wait()
 

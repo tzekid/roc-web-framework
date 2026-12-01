@@ -1,0 +1,264 @@
+{
+  "run": "https://github.com/tzekid/roc-web-framework/actions/runs/46554137139",
+  "revision": "1652bfb",
+  "measurements": [
+    {
+      "binary": "bench/idle/main.roc",
+      "loopback_only": "127.0.0.1",
+      "host_limits": {
+        "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.61,
+        "rlimit_nofile_soft": 1048576,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "declared_budgets": {
+        "keepalive": 10000,
+        "sse": 0,
+        "sse_mode": "h1",
+        "max_jobs": 256
+      },
+      "keepalive": {
+        "budget": 10000,
+        "achieved": 10000,
+        "still_alive_after_hold": 10000,
+        "failed": 0,
+        "ramp_seconds": 0.997,
+        "baseline_rss_kib": 5856,
+        "peak_rss_kib": 20648,
+        "recovered_rss_kib": 20652,
+        "kib_per_connection": 1.48,
+        "baseline_fds": 12,
+        "peak_fds": 10012,
+        "recovered_fds": 12,
+        "probe_ok": 20,
+        "probe_p50_ms": 0.278,
+        "probe_p95_ms": 0.37,
+        "probe_p99_ms": 0.57,
+        "post_recovery_probe_ok": 3,
+        "shutdown_exit_code": 0,
+        "qualified": true
+      },
+      "sse": null
+    },
+    {
+      "binary": "bench/idle/main.roc",
+      "loopback_only": "127.0.0.1",
+      "host_limits": {
+        "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.33,
+        "rlimit_nofile_soft": 1048576,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "declared_budgets": {
+        "keepalive": 100000,
+        "sse": 0,
+        "sse_mode": "h1",
+        "max_jobs": 256
+      },
+      "keepalive": {
+        "budget": 100000,
+        "achieved": 100000,
+        "still_alive_after_hold": 100000,
+        "failed": 0,
+        "ramp_seconds": 2.835,
+        "baseline_rss_kib": 5860,
+        "peak_rss_kib": 153152,
+        "recovered_rss_kib": 153164,
+        "kib_per_connection": 1.47,
+        "baseline_fds": 12,
+        "peak_fds": 100012,
+        "recovered_fds": 12,
+        "probe_ok": 20,
+        "probe_p50_ms": 0.137,
+        "probe_p95_ms": 0.248,
+        "probe_p99_ms": 1.169,
+        "post_recovery_probe_ok": 3,
+        "shutdown_exit_code": 0,
+        "qualified": true
+      },
+      "sse": null
+    },
+    {
+      "binary": "bench/idle/main.roc",
+      "loopback_only": "127.0.0.1",
+      "host_limits": {
+        "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.33,
+        "rlimit_nofile_soft": 1048576,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "declared_budgets": {
+        "keepalive": 1000000,
+        "sse": 0,
+        "sse_mode": "h1",
+        "max_jobs": 256
+      },
+      "keepalive": {
+        "budget": 1000000,
+        "achieved": 1000000,
+        "still_alive_after_hold": 1000000,
+        "failed": 0,
+        "ramp_seconds": 36.496,
+        "baseline_rss_kib": 5868,
+        "peak_rss_kib": 1476016,
+        "recovered_rss_kib": 1476024,
+        "kib_per_connection": 1.47,
+        "baseline_fds": 12,
+        "peak_fds": 1000012,
+        "recovered_fds": 12,
+        "probe_ok": 20,
+        "probe_p50_ms": 0.155,
+        "probe_p95_ms": 0.268,
+        "probe_p99_ms": 0.82,
+        "post_recovery_probe_ok": 3,
+        "shutdown_exit_code": 0,
+        "qualified": true
+      },
+      "sse": null
+    },
+    {
+      "binary": "bench/idle/main.roc",
+      "loopback_only": "127.0.0.1",
+      "host_limits": {
+        "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.33,
+        "rlimit_nofile_soft": 1048576,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "declared_budgets": {
+        "keepalive": 0,
+        "sse": 10000,
+        "sse_mode": "h2",
+        "max_jobs": 256
+      },
+      "keepalive": null,
+      "sse": {
+        "mode": "h2",
+        "budget": 10000,
+        "achieved": 10000,
+        "tcp_connections": 100,
+        "failed": 0,
+        "ramp_seconds": 0.167,
+        "baseline_rss_kib": 5860,
+        "peak_rss_kib": 25420,
+        "recovered_rss_kib": 25416,
+        "kib_per_stream": 1.96,
+        "baseline_fds": 12,
+        "peak_fds": 112,
+        "recovered_fds": 12,
+        "probe_ok": 20,
+        "probe_p50_ms": 0.118,
+        "probe_p95_ms": 0.188,
+        "probe_p99_ms": 0.671,
+        "publish_fanout": null,
+        "post_recovery_probe_ok": 3,
+        "shutdown_exit_code": 0,
+        "qualified": true
+      }
+    },
+    {
+      "binary": "bench/idle/main.roc",
+      "loopback_only": "127.0.0.1",
+      "host_limits": {
+        "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.33,
+        "rlimit_nofile_soft": 1048576,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "declared_budgets": {
+        "keepalive": 0,
+        "sse": 100000,
+        "sse_mode": "h2",
+        "max_jobs": 256
+      },
+      "keepalive": null,
+      "sse": {
+        "mode": "h2",
+        "budget": 100000,
+        "achieved": 100000,
+        "tcp_connections": 1000,
+        "failed": 0,
+        "ramp_seconds": 1.749,
+        "baseline_rss_kib": 5836,
+        "peak_rss_kib": 198552,
+        "recovered_rss_kib": 198552,
+        "kib_per_stream": 1.93,
+        "baseline_fds": 12,
+        "peak_fds": 1012,
+        "recovered_fds": 12,
+        "probe_ok": 20,
+        "probe_p50_ms": 0.121,
+        "probe_p95_ms": 0.3,
+        "probe_p99_ms": 0.724,
+        "publish_fanout": null,
+        "post_recovery_probe_ok": 3,
+        "shutdown_exit_code": 0,
+        "qualified": true
+      }
+    },
+    {
+      "binary": "bench/idle/main.roc",
+      "loopback_only": "127.0.0.1",
+      "host_limits": {
+        "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.33,
+        "rlimit_nofile_soft": 1048576,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "declared_budgets": {
+        "keepalive": 0,
+        "sse": 1000000,
+        "sse_mode": "h2",
+        "max_jobs": 256
+      },
+      "keepalive": null,
+      "sse": {
+        "mode": "h2",
+        "budget": 1000000,
+        "achieved": 1000000,
+        "tcp_connections": 10000,
+        "failed": 0,
+        "ramp_seconds": 18.852,
+        "baseline_rss_kib": 5940,
+        "peak_rss_kib": 1932164,
+        "recovered_rss_kib": 1932172,
+        "kib_per_stream": 1.93,
+        "baseline_fds": 12,
+        "peak_fds": 10012,
+        "recovered_fds": 12,
+        "probe_ok": 20,
+        "probe_p50_ms": 0.126,
+        "probe_p95_ms": 0.22,
+        "probe_p99_ms": 0.835,
+        "publish_fanout": null,
+        "post_recovery_probe_ok": 3,
+        "shutdown_exit_code": 0,
+        "qualified": true
+      }
+    }
+  ]
+}

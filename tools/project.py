@@ -3,6 +3,10 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import re
+import hashlib
+import json
+from .sqlmeta import catalog
 
 
 def generate(app, root):
@@ -29,6 +33,9 @@ def generate(app, root):
                     continue
                 name="".join(word[:1].upper()+word[1:] for word in queries.stem.split("_"))
                 call("db","generate","--migrations",versions,"--queries",queries,"--out",gen/(name+".roc"),"--module",name)
+                metadata=json.dumps(catalog(versions,queries),indent=2)+"\n"
+                index=gen/(name+".queries.json")
+                if not index.exists() or index.read_text()!=metadata:index.write_text(metadata)
         if desired.is_file():
             if migrations.exists():
                 raise SystemExit("Choose either db/schema.sql with an optional ledger.sql, or numbered db/migrations.")
@@ -37,6 +44,31 @@ def generate(app, root):
             header='import "../db/ledger.sql" as ledger : Str' if ledger.is_file() else 'ledger : Str\nledger = ""'
             source=('import pf.Schema\nimport "../db/schema.sql" as ddl : Str\n'+header+
                     '\nDatabase := [].{\n    open! : () => Try({},[InitFailed(Str)])\n    open! = || Schema.apply!(ddl, ledger)\n}\n')
+            transforms={f.stem:f for f in (db/"transforms").glob("*.roc")}
+            if transforms:
+                if not ledger.is_file():raise SystemExit("Roc transforms require db/ledger.sql")
+                def source_hash(f,seen):
+                    f=f.resolve()
+                    if f in seen:return b""
+                    seen.add(f);source=f.read_bytes();digest=hashlib.sha256(source)
+                    for imported in re.findall(r"^import\s+([./A-Za-z0-9_]+)",source.decode(),re.M):
+                        dep=(f.parent/imported).with_suffix(".roc")
+                        if dep.is_file():digest.update(source_hash(dep,seen))
+                    return digest.digest()
+                names={n:n+"@"+source_hash(f,set()).hex() for n,f in transforms.items()}
+                for name in names:
+                    if not re.fullmatch(r"[A-Z][A-Za-z0-9_]*",name):raise SystemExit(f"Invalid transform module name: {name}")
+                def stamped(m):
+                    if m[2] not in names:raise SystemExit(f"Missing Roc transform module {m[2]}")
+                    return m[1]+names[m[2]]+m[3]
+                steps=re.sub(r"(?im)^(\s*SELECT\s+roc_transform\s*\(\s*')([A-Za-z0-9_]+)(')",stamped,ledger.read_text())
+                stepfile=gen/"transforms.sql"
+                if not stepfile.is_file() or stepfile.read_text()!=steps:stepfile.write_text(steps)
+                imports="".join(f"import ../db/transforms/{n}\n" for n in sorted(names))
+                cases="".join(f'            "{names[n]}" => {n}.row(input)\n' for n in sorted(names))
+                source=('import pf.Schema\nimport "../db/schema.sql" as ddl : Str\nimport "transforms.sql" as ledger : Str\n'+imports+
+                        'Database := [].{\n    open! : () => Try({},[InitFailed(Str)])\n    open! = || Schema.with_transforms!(ddl,ledger,|name,input| match name {\n'+cases+
+                        '            _ => Err("Unknown migration transform")\n        })\n}\n')
             dest=gen/"Database.roc"
             if not dest.is_file() or dest.read_text()!=source:
                 dest.write_text(source)

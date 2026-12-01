@@ -31,8 +31,8 @@ def module(app, dest, target, sdk):
     if sys.platform=="darwin":
         args = ["cc","-dynamiclib","-Wl,-undefined,dynamic_lookup",f"-Wl,-force_load,{archive}","-o",dest]
     elif os.name=="nt":
-        args = ["link","/DLL","/NOLOGO",f"/OUT:{dest}",f"/WHOLEARCHIVE:{archive}",sdk,
-                "/EXPORT:rf_roc_init","/EXPORT:rf_roc_shutdown","/EXPORT:rf_roc_respond","/EXPORT:rf_roc_advance","/EXPORT:rf_roc_drop_source"]
+        args = ["link","/DLL","/NOENTRY","/NOLOGO",f"/OUT:{dest}",f"/WHOLEARCHIVE:{archive}",sdk,
+                "/EXPORT:rf_roc_init","/EXPORT:rf_roc_shutdown","/EXPORT:rf_roc_respond","/EXPORT:rf_roc_advance","/EXPORT:rf_roc_drop_source","/EXPORT:rf_roc_transform","/EXPORT:rf_roc_drop_transform"]
     else:
         args = ["cc","-shared","-Wl,--whole-archive",archive,"-Wl,--no-whole-archive","-o",dest]
     subprocess.run(args,check=True)
@@ -40,11 +40,20 @@ def module(app, dest, target, sdk):
 
 
 def serve(root, app, server, target, generate, sdk):
+    from tools.view_hot import ViewHotSession
     abi = hashlib.sha256((root/"native/roc_platform_abi.zig").read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory(prefix="dev-",dir=root/".build") as directory:
         directory=Path(directory)
         manifest=directory/"current"
         snapshot=fingerprint(app.parent)
+        view_dir=directory/"views";view_dir.mkdir()
+        views=ViewHotSession(app.parent,view_dir,generation=0)
+        views.initialize()
+        def storage_contract(snap):
+            return tuple(row for row in snap if (p:=Path(row[0])).is_relative_to(app.parent/"db") and
+                         (p.name in {"schema.sql","ledger.sql"} or "transforms" in p.parts or "migrations" in p.parts))
+        initial_storage=storage_contract(snapshot)
+
         info=directory/"status.json"
         def report(revision, error=None):
             catalogs={}
@@ -55,22 +64,39 @@ def serve(root, app, server, target, generate, sdk):
             new.write_text(json.dumps({"generation":revision,"error":error,"catalogs":catalogs}),encoding="utf-8")
             new.replace(info)
         report(0)
-        env={**os.environ,"ROC_WEB_ADDRESS":"127.0.0.1","ROC_WEB_DEV_MANIFEST":str(manifest),"ROC_WEB_DEV_INFO":str(info)}
-        proc=subprocess.Popen([server],env=env)
+        env={**os.environ,"ROC_WEB_ADDRESS":"127.0.0.1","ROC_WEB_DEV_MANIFEST":str(manifest),"ROC_WEB_DEV_INFO":str(info),"ROC_WEB_VIEW_DEV_DIR":str(view_dir)}
+        proc=subprocess.Popen([server],env=env,creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name=="nt" else 0)
         running=True
         def stop(*_):
             nonlocal running
             running=False
         signals=[signal.SIGINT,signal.SIGTERM]
+        if os.name=="nt": signals.append(signal.SIGBREAK)
         previous=[signal.signal(s,stop) for s in signals]
         try:
             revision=0
+            serving_revision=0
             while proc.poll() is None and running:
                 time.sleep(.2)
                 current=fingerprint(app.parent)
                 if snapshot==current:
                     continue
                 snapshot=current
+                if storage_contract(current)!=initial_storage:
+                    message="Restart the development process to apply changed database migrations."
+                    report(serving_revision,message);print(message,file=sys.stderr,flush=True)
+                    continue
+                decision=views.classify_and_apply(generation=serving_revision)
+                if decision.action=="hot_swapped":
+                    report(serving_revision)
+                    print(f"View hot reload ready: rev={decision.revision}",flush=True)
+                    snapshot=fingerprint(app.parent)
+                    continue
+                if decision.action=="error":
+                    report(serving_revision,decision.error)
+                    print(f"View check failed, last good view still serves: {decision.error}",file=sys.stderr,flush=True)
+                    snapshot=fingerprint(app.parent)
+                    continue
                 revision+=1
                 suffix=".dll" if os.name=="nt" else ".dylib" if sys.platform=="darwin" else ".so"
                 dest=directory/f"app-{revision}{suffix}"
@@ -78,12 +104,14 @@ def serve(root, app, server, target, generate, sdk):
                     generate()
                     module(app,dest,target,sdk)
                 except (subprocess.CalledProcessError,OSError) as exc:
-                    report(revision,str(exc))
+                    report(serving_revision,str(exc))
                     print(f"Build failed, previous generation still serves: {exc}",file=sys.stderr,flush=True)
                     continue
                 staged=directory/"next"
-                staged.write_text(f"{abi}\n{dest}\n",encoding="utf-8")
+                staged.write_text(f"{abi}\n{dest}\n{revision}\n",encoding="utf-8")
                 staged.replace(manifest)
+                serving_revision=revision
+                views.on_generation_swapped(generation=revision)
                 report(revision)
                 print(f"Reload ready: {revision}",flush=True)
                 snapshot=fingerprint(app.parent)
@@ -91,7 +119,7 @@ def serve(root, app, server, target, generate, sdk):
             for sig,old in zip(signals,previous):
                 signal.signal(sig,old)
             if proc.poll() is None:
-                proc.terminate()
+                proc.send_signal(signal.CTRL_BREAK_EVENT if os.name=="nt" else signal.SIGTERM)
             try:
                 proc.wait(timeout=12)
             except subprocess.TimeoutExpired:

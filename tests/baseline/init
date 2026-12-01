@@ -1,0 +1,7 @@
+#!/bin/busybox sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sys /sys
+/bin/busybox mount -t devtmpfs dev /dev
+/bin/busybox ip link set lo up || exit 1
+/verify
+/bin/busybox poweroff -f

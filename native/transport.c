@@ -36,6 +36,15 @@ uint64_t rf_wake_epoch(void) {
     return epoch;
 }
 
+static void rf_server_begin_shutdown(rf_server *server);
+void rf_request_stop(void) {
+    uv_once(&g_wake_once,rf_wake_global_init);
+    uv_mutex_lock(&g_wake_lock);
+    for(rf_server *s=g_active_servers_head;s;s=s->global_next){
+        s->application_stop_pending=true;uv_async_send(&s->job_done_async);
+    }
+    uv_mutex_unlock(&g_wake_lock);
+}
 void rf_notify_commit(void) {
     uv_once(&g_wake_once, rf_wake_global_init);
     uv_mutex_lock(&g_wake_lock);
@@ -76,95 +85,14 @@ static void rf_server_unregister_global(rf_server *server) {
     uv_mutex_unlock(&g_wake_lock);
 }
 
-/* ---- Revision waiter list & FIFO fair pull-ready queue (loop thread only) ---- */
-
-void rf_rev_waiter_register(rf_server *server, rf_rev_waiter *w, rf_conn *conn,
-                            int32_t stream_id, uint64_t epoch) {
-    if (w->linked) {
-        w->wake_epoch = epoch;
-        return;
-    }
-    w->conn = conn;
-    w->stream_id = stream_id;
-    w->wake_epoch = epoch;
-    w->prev = server->rev_tail;
-    w->next = NULL;
-    if (server->rev_tail) {
-        server->rev_tail->next = w;
-    } else {
-        server->rev_head = w;
-    }
-    server->rev_tail = w;
-    w->linked = true;
-}
-
-void rf_rev_waiter_unlink(rf_server *server, rf_rev_waiter *w) {
-    if (!w || !w->linked) {
-        return;
-    }
-    if (w->prev) {
-        w->prev->next = w->next;
-    } else {
-        server->rev_head = w->next;
-    }
-    if (w->next) {
-        w->next->prev = w->prev;
-    } else {
-        server->rev_tail = w->prev;
-    }
-    w->prev = NULL;
-    w->next = NULL;
-    w->conn = NULL;
-    w->linked = false;
-}
-
-void rf_pull_queue_push(rf_server *server, rf_pull_node *node, rf_conn *conn, int32_t stream_id) {
-    if (node->queued) {
-        return;
-    }
-    node->conn = conn;
-    node->stream_id = stream_id;
-    node->prev = server->pull_ready_tail;
-    node->next = NULL;
-    if (server->pull_ready_tail) {
-        server->pull_ready_tail->next = node;
-    } else {
-        server->pull_ready_head = node;
-    }
-    server->pull_ready_tail = node;
-    node->queued = true;
-}
-
-void rf_pull_queue_remove(rf_server *server, rf_pull_node *node) {
-    if (!node || !node->queued) {
-        return;
-    }
-    if (node->prev) {
-        node->prev->next = node->next;
-    } else {
-        server->pull_ready_head = node->next;
-    }
-    if (node->next) {
-        node->next->prev = node->prev;
-    } else {
-        server->pull_ready_tail = node->prev;
-    }
-    node->prev = NULL;
-    node->next = NULL;
-    node->conn = NULL;
-    node->queued = false;
-}
+/* ---- Fair pull-ready queue drain & commit-wake dispatch (delegated to scheduler.zig) ---- */
 
 void rf_server_drain_pull_ready(rf_server *server) {
-    while (server->pull_ready_head != NULL &&
-           server->active_jobs < server->max_jobs &&
-           server->active_pull_jobs < server->max_pull_jobs &&
-           !server->pool_stopped) {
-        rf_pull_node *node = server->pull_ready_head;
-        rf_conn *conn = node->conn;
-        int32_t sid = node->stream_id;
-        rf_pull_queue_remove(server, node);
-
+    uint64_t now = rf_server_now_ms(server);
+    rf_sched_stream *st = NULL;
+    while (rf_sched_pop_ready_pull(&server->sched, now, &st)) {
+        rf_conn *conn = (rf_conn *)st->ctx;
+        int32_t sid = st->stream_id;
         if (!conn || conn->closing) {
             continue;
         }
@@ -176,6 +104,23 @@ void rf_server_drain_pull_ready(rf_server *server) {
     }
 }
 
+static uint8_t rf_on_sched_rev_wake(void *user_ctx, void *stream_ctx,
+                                    int32_t stream_id, rf_sched_stream *stream) {
+    (void)user_ctx;
+    (void)stream;
+    rf_conn *conn = (rf_conn *)stream_ctx;
+    if (!conn || conn->closing) {
+        return 0u;
+    }
+    if (conn->proto == RF_PROTO_H1) {
+        return rf_h1_on_revision_wake(conn) ? 1u : 0u;
+    }
+    if (conn->proto == RF_PROTO_H2) {
+        return rf_h2_on_revision_wake(conn, stream_id) ? 1u : 0u;
+    }
+    return 0u;
+}
+
 static void on_commit_wake(uv_async_t *handle) {
     rf_server *server = (rf_server *)handle->data;
 
@@ -184,26 +129,208 @@ static void on_commit_wake(uv_async_t *handle) {
     uint64_t cur_epoch = g_wake_epoch;
     uv_mutex_unlock(&g_wake_lock);
 
-    /* Wake ONLY revision waiters whose snapshot epoch differs; ignore RF_WAIT timer streams. */
-    rf_rev_waiter *w = server->rev_head;
-    while (w) {
-        rf_rev_waiter *next = w->next;
-        if (w->wake_epoch != cur_epoch) {
-            rf_conn *conn = w->conn;
-            int32_t sid = w->stream_id;
-            rf_rev_waiter_unlink(server, w);
-            if (conn && !conn->closing) {
-                if (conn->proto == RF_PROTO_H1) {
-                    rf_h1_on_revision_wake(conn);
-                } else if (conn->proto == RF_PROTO_H2) {
-                    rf_h2_on_revision_wake(conn, sid);
-                }
-            }
+    uint64_t now = rf_server_now_ms(server);
+    (void)rf_sched_on_commit_wake(&server->sched, cur_epoch, now,
+                                  rf_on_sched_rev_wake, server);
+    rf_server_drain_pull_ready(server);
+}
+
+/* ---- Inbound body staging off-loop coordinator (loop thread only) ---- */
+
+static void rf_stage_queue_push(rf_server *server, rf_upload_stage *stage) {
+    if (stage->queued) {
+        return;
+    }
+    stage->q_prev = server->stage_ready_tail;
+    stage->q_next = NULL;
+    if (server->stage_ready_tail) {
+        server->stage_ready_tail->q_next = stage;
+    } else {
+        server->stage_ready_head = stage;
+    }
+    server->stage_ready_tail = stage;
+    stage->queued = true;
+}
+
+static void rf_stage_queue_remove(rf_server *server, rf_upload_stage *stage) {
+    if (!stage || !stage->queued) {
+        return;
+    }
+    if (stage->q_prev) {
+        stage->q_prev->q_next = stage->q_next;
+    } else {
+        server->stage_ready_head = stage->q_next;
+    }
+    if (stage->q_next) {
+        stage->q_next->q_prev = stage->q_prev;
+    } else {
+        server->stage_ready_tail = stage->q_prev;
+    }
+    stage->q_prev = NULL;
+    stage->q_next = NULL;
+    stage->queued = false;
+}
+
+rf_upload_stage *rf_stage_create(rf_server *server, rf_conn *conn, int32_t stream_id,
+                                 rf_upload_writer *writer) {
+    rf_upload_stage *st = (rf_upload_stage *)calloc(1, sizeof(rf_upload_stage));
+    if (!st) {
+        return NULL;
+    }
+    st->server = server;
+    st->conn = conn;
+    st->stream_id = stream_id;
+    st->writer = writer;
+    return st;
+}
+
+void rf_stage_free(rf_upload_stage *stage) {
+    if (!stage) {
+        return;
+    }
+    if (stage->server) {
+        rf_stage_queue_remove(stage->server, stage);
+    }
+    if (stage->writer) {
+        rf_upload_writer_abort(stage->writer);
+        stage->writer = NULL;
+    }
+    if (stage->handle) {
+        rf_upload_release(stage->handle);
+        stage->handle = NULL;
+    }
+    rf_buf_free(&stage->pending_in);
+    free(stage);
+}
+
+void rf_stage_try_dispatch(rf_upload_stage *stage) {
+    if (!stage || stage->job_in_flight) {
+        return;
+    }
+    rf_server *server = stage->server;
+    if (!stage->abort_requested) {
+        if (stage->failed || stage->handle != NULL || stage->writer == NULL) {
+            return;
         }
-        w = next;
+        if (stage->pending_in.len == 0 && !stage->eof_received) {
+            return;
+        }
+    } else {
+        if (stage->writer == NULL && stage->handle == NULL) {
+            if (stage->owner_detached) {
+                rf_stage_free(stage);
+            }
+            return;
+        }
     }
 
-    rf_server_drain_pull_ready(server);
+    if (server->sched.pool_stopped) {
+        rf_stage_queue_remove(server, stage);
+        if (stage->owner_detached || stage->abort_requested) {
+            rf_stage_free(stage);
+        }
+        return;
+    }
+
+    /* Bound concurrent disk staging workers; allow abort cleanup immediately. */
+    if (!stage->abort_requested && server->active_stage_jobs >= server->max_stage_jobs) {
+        rf_stage_queue_push(server, stage);
+        return;
+    }
+
+    rf_stage_queue_remove(server, stage);
+
+    rf_conn *job_conn = stage->owner_detached ? NULL : stage->conn;
+    rf_job *job = rf_job_create_stage(server, job_conn, stage->stream_id, stage);
+    if (!job) {
+        if (stage->abort_requested || stage->owner_detached) {
+            rf_stage_free(stage);
+        } else {
+            stage->failed = true;
+            stage->fail_status = RF_UPLOAD_ERR_OOM;
+            snprintf(stage->fail_err, sizeof(stage->fail_err), "out of memory allocating stage job");
+        }
+        return;
+    }
+
+    job->stage_writer = stage->writer;
+    stage->writer = NULL;
+    job->stage_handle = stage->handle;
+    stage->handle = NULL;
+
+    if (stage->abort_requested) {
+        rf_buf_free(&stage->pending_in);
+        stage->inflight_bytes = 0;
+        job->stage_do_abort = true;
+        job->stage_do_finish = false;
+    } else {
+        rf_buf_move(&job->stage_buf, &stage->pending_in);
+        stage->inflight_bytes = job->stage_buf.len;
+        job->stage_do_finish = stage->eof_received;
+        job->stage_do_abort = false;
+    }
+
+    if (!rf_job_pool_submit_stage(server, job)) {
+        rf_job_destroy(job);
+        if (stage->abort_requested || stage->owner_detached) {
+            rf_stage_free(stage);
+        }
+        return;
+    }
+    stage->job_in_flight = true;
+}
+
+void rf_stage_abort_and_detach(rf_upload_stage **slot) {
+    if (!slot || !*slot) {
+        return;
+    }
+    rf_upload_stage *stage = *slot;
+    *slot = NULL;
+
+    rf_stage_queue_remove(stage->server, stage);
+    stage->abort_requested = true;
+    stage->owner_detached = true;
+    stage->conn = NULL;
+    rf_buf_free(&stage->pending_in);
+
+    if (stage->job_in_flight) {
+        /* on_jobs_done will observe owner_detached and dispatch/finish abort off-loop. */
+        return;
+    }
+    if (stage->writer != NULL || stage->handle != NULL) {
+        rf_stage_try_dispatch(stage);
+    } else {
+        rf_stage_free(stage);
+    }
+}
+
+void rf_stage_release_handle_async(rf_server *server, rf_upload_handle *handle) {
+    if (!handle) {
+        return;
+    }
+    if (!server || server->sched.pool_stopped) {
+        rf_upload_release(handle);
+        return;
+    }
+    rf_upload_stage *stage = rf_stage_create(server, NULL, 0, NULL);
+    if (!stage) {
+        rf_upload_release(handle);
+        return;
+    }
+    stage->handle = handle;
+    stage->abort_requested = true;
+    stage->owner_detached = true;
+    rf_stage_try_dispatch(stage);
+}
+
+void rf_server_drain_stage_ready(rf_server *server) {
+    while (server->stage_ready_head != NULL &&
+           server->active_stage_jobs < server->max_stage_jobs &&
+           !server->sched.pool_stopped) {
+        rf_upload_stage *st = server->stage_ready_head;
+        rf_stage_queue_remove(server, st);
+        rf_stage_try_dispatch(st);
+    }
 }
 
 /* ---- Helpers & Connection Reactor ---- */
@@ -320,7 +447,8 @@ bool rf_conn_outbound_backpressured(const rf_conn *conn) {
 }
 
 void rf_conn_start_read(rf_conn *conn) {
-    if (conn->closing || conn->reading || conn->peer_eof || conn->read_paused_backpressure) {
+    if (conn->closing || conn->reading || conn->peer_eof ||
+        conn->read_paused_backpressure || conn->read_paused_stage) {
         return;
     }
     int rc = uv_read_start((uv_stream_t *)&conn->tcp, on_conn_alloc, on_conn_read);
@@ -499,9 +627,7 @@ static void on_conn_tcp_closed(uv_handle_t *handle) {
     conn->prev = NULL;
     conn->next = NULL;
 
-    if (server->active_connections > 0) {
-        server->active_connections--;
-    }
+    rf_sched_release_conn(&server->sched);
 
     rf_buf_free(&conn->wire_out);
     rf_buf_free(&conn->wire_inflight);
@@ -634,7 +760,7 @@ static void on_new_connection(uv_stream_t *listener, int status) {
         return;
     }
 
-    if (server->shutting_down || server->active_connections >= server->max_connections) {
+    if (!rf_sched_admit_conn(&server->sched)) {
         uv_tcp_t *drop = (uv_tcp_t *)malloc(sizeof(uv_tcp_t));
         if (!drop) {
             return;
@@ -650,17 +776,20 @@ static void on_new_connection(uv_stream_t *listener, int status) {
 
     rf_conn *conn = (rf_conn *)calloc(1, sizeof(rf_conn));
     if (!conn) {
+        rf_sched_release_conn(&server->sched);
         return;
     }
     conn->server = server;
 
     if (uv_tcp_init(&server->loop, &conn->tcp) != 0) {
+        rf_sched_release_conn(&server->sched);
         free(conn);
         return;
     }
     conn->tcp.data = conn;
 
     if (uv_accept(listener, (uv_stream_t *)&conn->tcp) != 0) {
+        rf_sched_release_conn(&server->sched);
         conn->closing = true;
         conn->tcp_closed = false;
         uv_close((uv_handle_t *)&conn->tcp, on_unlinked_conn_closed);
@@ -679,7 +808,6 @@ static void on_new_connection(uv_stream_t *listener, int status) {
         server->conns_head->prev = conn;
     }
     server->conns_head = conn;
-    server->active_connections++;
 
     if (server->tls_ctx) {
         conn->use_tls = true;
@@ -698,18 +826,21 @@ static void on_new_connection(uv_stream_t *listener, int status) {
 
 static void on_sweep_timer(uv_timer_t *timer) {
     rf_server *server = (rf_server *)timer->data;
-    if (server->shutting_down) {
+    if (server->sched.shutting_down) {
         return;
     }
+    if(server->heap_pressure)server->heap_pressure(server->sched.metrics.connections_active+server->sched.metrics.streams_active);
     uint64_t now = rf_server_now_ms(server);
     rf_conn *c = server->conns_head;
     while (c) {
         rf_conn *next = c->next;
         if (!c->closing) {
             if (c->write_in_flight && (now - c->write_start_ms) >= server->write_timeout_ms) {
+                rf_sched_record_drop(&server->sched, RF_DROP_WRITE_TIMEOUT);
                 rf_conn_close(c);
             } else if (c->proto == RF_PROTO_DETECT || c->proto == RF_PROTO_TLS_HANDSHAKE) {
                 if ((now - c->header_start_ms) >= server->header_timeout_ms) {
+                    rf_sched_record_drop(&server->sched, RF_DROP_HEADER_TIMEOUT);
                     rf_conn_close(c);
                 }
             } else if (c->proto == RF_PROTO_H1) {
@@ -724,36 +855,42 @@ static void on_sweep_timer(uv_timer_t *timer) {
 
 static void on_jobs_done(uv_async_t *handle) {
     rf_server *server = (rf_server *)handle->data;
+    uv_mutex_lock(&g_wake_lock);
+    bool application_stop=server->application_stop_pending;
+    server->application_stop_pending=false;
+    uv_mutex_unlock(&g_wake_lock);
+    if(application_stop)rf_server_begin_shutdown(server);
     rf_job *job = rf_job_pool_drain_done(server);
 
     while (job) {
         rf_job *next = job->next;
         job->next = NULL;
 
-        if (server->active_jobs > 0) {
-            server->active_jobs--;
-        }
-        if (job->kind == RF_JOB_PULL && server->active_pull_jobs > 0) {
-            server->active_pull_jobs--;
-        }
-
         rf_conn *conn = job->conn;
-        if (conn->pending_jobs > 0) {
+        if (conn && conn->pending_jobs > 0) {
             conn->pending_jobs--;
         }
 
         if (job->kind == RF_JOB_HANDLER) {
+            uint64_t req_start_ms = job->req_start_ms;
             rf_job_free_request_data(job);
 
-            if (conn->closing) {
+            if (!conn || conn->closing) {
+                rf_sched_finish_handler_job(&server->sched, 1u);
+                uint64_t now = rf_server_now_ms(server);
+                rf_sched_record_request_duration(&server->sched,
+                                                 now >= req_start_ms ? now - req_start_ms : 0);
                 unsigned st = (job->response.status >= 100u && job->response.status <= 999u)
                                   ? job->response.status
                                   : 500u;
                 rf_server_observe(server, st, 0, RF_TERMINAL_DISCONNECT);
                 rf_response_free(&job->response);
                 free(job);
-                rf_conn_maybe_free(conn);
+                if (conn) {
+                    rf_conn_maybe_free(conn);
+                }
             } else if (conn->proto == RF_PROTO_H1) {
+                rf_sched_finish_handler_job(&server->sched, 0u);
                 rf_response res = job->response;
                 free(job);
                 rf_h1_on_job_done(conn, &res);
@@ -761,15 +898,20 @@ static void on_jobs_done(uv_async_t *handle) {
                 int32_t sid = job->stream_id;
                 rf_response res = job->response;
                 free(job);
+                /* rf_h2_on_job_done calls rf_sched_finish_handler_job (marking late if stream closed). */
                 rf_h2_on_job_done(conn, sid, &res);
             } else {
+                rf_sched_finish_handler_job(&server->sched, 1u);
                 rf_response_free(&job->response);
                 free(job);
             }
-        } else {
-            if (conn->closing) {
+        } else if (job->kind == RF_JOB_PULL) {
+            if (!conn || conn->closing) {
+                rf_sched_pull_complete_orphaned(&server->sched);
                 rf_job_destroy(job);
-                rf_conn_maybe_free(conn);
+                if (conn) {
+                    rf_conn_maybe_free(conn);
+                }
             } else if (conn->proto == RF_PROTO_H1) {
                 rf_h1_on_pull_done(conn, job);
                 rf_job_destroy(job);
@@ -777,22 +919,72 @@ static void on_jobs_done(uv_async_t *handle) {
                 rf_h2_on_pull_done(conn, job);
                 rf_job_destroy(job);
             } else {
+                rf_sched_pull_complete_orphaned(&server->sched);
                 rf_job_destroy(job);
+            }
+        } else if (job->kind == RF_JOB_STAGE) {
+            if (server->active_stage_jobs > 0) {
+                server->active_stage_jobs--;
+            }
+            size_t staged_bytes = job->stage_buf.len;
+            rf_buf_free(&job->stage_buf);
+            rf_upload_stage *stage = job->stage;
+            job->stage = NULL;
+
+            if (stage) {
+                stage->job_in_flight = false;
+                stage->inflight_bytes = 0;
+
+                if (stage->owner_detached || stage->abort_requested || !conn || conn->closing) {
+                    stage->owner_detached = true;
+                    stage->abort_requested = true;
+                    stage->conn = NULL;
+                    if (job->stage_writer || job->stage_handle) {
+                        stage->writer = job->stage_writer;
+                        job->stage_writer = NULL;
+                        stage->handle = job->stage_handle;
+                        job->stage_handle = NULL;
+                        rf_job_destroy(job);
+                        if (conn) {
+                            rf_conn_maybe_free(conn);
+                        }
+                        rf_stage_try_dispatch(stage);
+                    } else {
+                        rf_job_destroy(job);
+                        rf_stage_free(stage);
+                        if (conn) {
+                            rf_conn_maybe_free(conn);
+                        }
+                    }
+                } else if (conn->proto == RF_PROTO_H1) {
+                    rf_h1_on_stage_done(conn, stage, job, staged_bytes);
+                    rf_job_destroy(job);
+                } else if (conn->proto == RF_PROTO_H2) {
+                    rf_h2_on_stage_done(conn, stage, job, staged_bytes);
+                    rf_job_destroy(job);
+                } else {
+                    rf_job_destroy(job);
+                    rf_stage_free(stage);
+                }
+            } else {
+                rf_job_destroy(job);
+                if (conn) {
+                    rf_conn_maybe_free(conn);
+                }
             }
         }
 
         job = next;
     }
 
+    rf_server_drain_stage_ready(server);
     rf_server_drain_pull_ready(server);
     rf_server_check_shutdown(server);
 }
 
 void rf_server_check_shutdown(rf_server *server) {
-    if (!server->shutting_down) {
-        return;
-    }
-    if (server->active_connections > 0 || server->active_jobs > 0 || server->open_wait_timers > 0) {
+    if (!rf_sched_can_complete_shutdown(&server->sched,
+                                        server->open_wait_timers + server->active_stage_jobs)) {
         return;
     }
 
@@ -827,10 +1019,11 @@ static void on_shutdown_timeout(uv_timer_t *timer) {
 }
 
 static void rf_server_begin_shutdown(rf_server *server) {
-    if (server->shutting_down) {
+    if (server->sched.shutting_down) {
         return;
     }
-    server->shutting_down = true;
+    rf_sched_begin_shutdown(&server->sched);
+    if(server->on_drain)server->on_drain();
 
     if (server->listener_open) {
         server->listener_open = false;
@@ -865,7 +1058,8 @@ static void rf_server_begin_shutdown(rf_server *server) {
         c = next;
     }
 
-    if (server->active_connections > 0 || server->active_jobs > 0 || server->open_wait_timers > 0) {
+    if (!rf_sched_can_complete_shutdown(&server->sched,
+                                        server->open_wait_timers + server->active_stage_jobs)) {
         if (uv_timer_init(&server->loop, &server->shutdown_timer) == 0) {
             server->shutdown_timer.data = server;
             server->timer_open = true;
@@ -926,6 +1120,7 @@ static void rf_server_cleanup_partial(rf_server *server) {
         rf_tls_ctx_destroy(server->tls_ctx);
         server->tls_ctx = NULL;
     }
+    rf_sched_deinit(&server->sched);
 }
 
 int rf_serve(const rf_config *cfg, rf_handler handler) {
@@ -958,24 +1153,26 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
     memset(&server, 0, sizeof(server));
     server.handler = handler;
     server.observe = cfg->observe;
+    server.on_drain=cfg->on_drain;
+    server.heap_pressure=cfg->heap_pressure;
     server.max_body_bytes = cfg->max_body_bytes > 0 ? cfg->max_body_bytes : RF_DEFAULT_MAX_BODY_BYTES;
-    server.max_connections = cfg->max_connections > 0 ? cfg->max_connections : RF_DEFAULT_MAX_CONNECTIONS;
-    server.max_jobs = cfg->max_jobs > 0 ? cfg->max_jobs : RF_DEFAULT_MAX_JOBS;
 
-    /* Reserve handler slots so commit-wake broadcast waves never starve fresh HTTP requests. */
-    if (server.max_jobs <= 1u) {
-        server.max_pull_jobs = 1u;
-    } else if (server.max_jobs <= 4u) {
-        server.max_pull_jobs = server.max_jobs - 1u;
-    } else {
-        server.max_pull_jobs = server.max_jobs - (server.max_jobs / 4u);
-    }
+    uint64_t env_streams = rf_env_u64("RF_MAX_STREAMS", 0);
+    rf_sched_config scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.max_connections = cfg->max_connections;
+    scfg.max_jobs = cfg->max_jobs;
+    scfg.max_streams = env_streams > UINT32_MAX ? UINT32_MAX : (uint32_t)env_streams;
+    scfg.default_rev_hb_ms = RF_DEFAULT_REV_HEARTBEAT_MS;
+    scfg.max_rev_hb_ms = RF_MAX_REV_HEARTBEAT_MS;
+    scfg.publish_global = 1u;
+    rf_sched_init(&server.sched, &scfg);
 
-    uint64_t def_streams = server.max_connections >= 64u
-                               ? (uint64_t)server.max_connections
-                               : (uint64_t)server.max_connections * 4u;
-    uint64_t env_streams = rf_env_u64("RF_MAX_STREAMS", def_streams);
-    server.max_active_producers = env_streams > UINT_MAX ? UINT_MAX : (unsigned)env_streams;
+    server.upload_store = rf_upload_default_store();
+    unsigned msj = server.sched.max_jobs / 2u;
+    if (msj < 1u) msj = 1u;
+    if (msj > 8u) msj = 8u;
+    server.max_stage_jobs = msj;
 
     server.header_timeout_ms = rf_env_u64("RF_HEADER_TIMEOUT_MS", RF_DEFAULT_HEADER_TIMEOUT_MS);
     server.body_timeout_ms = rf_env_u64("RF_BODY_TIMEOUT_MS", RF_DEFAULT_BODY_TIMEOUT_MS);
@@ -985,6 +1182,7 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
     if (has_cert) {
         server.tls_ctx = rf_tls_ctx_create(cfg->certificate, cfg->private_key);
         if (!server.tls_ctx) {
+            rf_sched_deinit(&server.sched);
             return -1;
         }
         if (cfg->configure_tls) {
@@ -994,12 +1192,14 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
 
     if (uv_loop_init(&server.loop) != 0) {
         rf_server_cleanup_partial(&server);
+        rf_sched_deinit(&server.sched);
         return -1;
     }
     server.loop_initialized = true;
 
     if (uv_async_init(&server.loop, &server.job_done_async, on_jobs_done) != 0) {
         rf_server_cleanup_partial(&server);
+        rf_sched_deinit(&server.sched);
         return -1;
     }
     server.job_done_async.data = &server;
@@ -1007,26 +1207,22 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
 
     if (uv_async_init(&server.loop, &server.wake_async, on_commit_wake) != 0) {
         rf_server_cleanup_partial(&server);
+        rf_sched_deinit(&server.sched);
         return -1;
     }
     server.wake_async.data = &server;
     rf_server_register_global(&server);
 
-    unsigned hw = uv_available_parallelism();
-    if (hw < 2u) {
-        hw = 2u;
-    }
-    if (hw > RF_MAX_WORKER_THREADS) {
-        hw = RF_MAX_WORKER_THREADS;
-    }
-    unsigned workers = server.max_jobs < hw ? server.max_jobs : hw;
+    unsigned workers = rf_sched_worker_count(server.sched.max_jobs, uv_available_parallelism());
     if (!rf_job_pool_start(&server, workers)) {
         rf_server_cleanup_partial(&server);
+        rf_sched_deinit(&server.sched);
         return -1;
     }
 
     if (uv_tcp_init(&server.loop, &server.listener) != 0) {
         rf_server_cleanup_partial(&server);
+        rf_sched_deinit(&server.sched);
         return -1;
     }
     server.listener.data = &server;
@@ -1034,10 +1230,11 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
 
     if (uv_tcp_bind(&server.listener, (const struct sockaddr *)&bind_addr, 0) != 0) {
         rf_server_cleanup_partial(&server);
+        rf_sched_deinit(&server.sched);
         return -1;
     }
 
-    int backlog = (int)(server.max_connections < 4096u ? server.max_connections : 4096u);
+    int backlog = (int)(server.sched.max_connections < 4096u ? server.sched.max_connections : 4096u);
     if (backlog < 128) {
         backlog = 128;
     }
@@ -1119,6 +1316,8 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
         rf_tls_ctx_destroy(server.tls_ctx);
         server.tls_ctx = NULL;
     }
+
+    rf_sched_deinit(&server.sched);
 
     return loop_rc == 0 ? 0 : -1;
 }

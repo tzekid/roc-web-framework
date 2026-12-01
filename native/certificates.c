@@ -11,6 +11,7 @@ static uv_cond_t wakeup;
 static char *cert_path, *key_path;
 static SSL_CTX *active_cert;
 static int stopping, finished, automatic;
+static uint64_t recheck = 3600;
 static uint64_t stamp;
 
 static uint64_t file_stamp(const char *file) {
@@ -37,7 +38,7 @@ static SSL_CTX *load_pair(void) {
 }
 static void watch(void *ignored) {
   (void)ignored;
-  uint64_t renew = uv_hrtime() + 3600ull * 1000000000;
+  uint64_t renew = uv_hrtime() + recheck * 1000000000ull;
   for (;;) {
     uv_mutex_lock(&mutex);
     if (!stopping)
@@ -48,7 +49,7 @@ static void watch(void *ignored) {
       break;
     if (automatic && uv_hrtime() >= renew) {
       rf_acme_refresh();
-      renew = uv_hrtime() + 3600ull * 1000000000;
+      renew = uv_hrtime() + recheck * 1000000000ull;
     }
     uint64_t a = file_stamp(cert_path), b = file_stamp(key_path),
              now = a ^ (b * 31u);
@@ -63,7 +64,7 @@ static void watch(void *ignored) {
     stamp = now;
     uv_mutex_unlock(&mutex);
     SSL_CTX_free(old);
-    fputs("TLS certificate pair reloaded\n",stderr);
+    fputs("TLS certificate pair reloaded\n", stderr);
   }
   uv_mutex_lock(&mutex);
   finished = 1;
@@ -105,6 +106,13 @@ int rf_cert_start(const char *cert, const char *key, int auto_renew) {
     goto failed_sync;
   stamp = file_stamp(cert) ^ (file_stamp(key) * 31u);
   automatic = auto_renew;
+  const char *period = getenv("ROC_WEB_ACME_RECHECK_SECONDS");
+  if (period) {
+    char *end = NULL;
+    unsigned long val = strtoul(period, &end, 10);
+    if (!*end && val >= 1 && val <= 86400)
+      recheck = val;
+  }
   finished = 0;
   stopping = 0;
   if (uv_thread_create(&worker, watch, NULL))

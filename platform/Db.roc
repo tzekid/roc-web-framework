@@ -986,9 +986,16 @@ Db :: [].{
     }
 
     command! : CommandRequest => Try(CommandResult, DbError)
-    command! = |req| {
+    command! = |req| run_command!("db.command", req)
+
+    ## Submit a background ingest command to the bounded, lower-priority writer lane.
+    ingest! : CommandRequest => Try(CommandResult, DbError)
+    ingest! = |req| run_command!("db.ingest", req)
+
+    run_command! : Str, CommandRequest => Try(CommandResult, DbError)
+    run_command! = |operation, req| {
         req_json = encode_command_json(req)?
-        ok_raw = perform_db!("db.command", req_json)?
+        ok_raw = perform_db!(operation, req_json)?
         parsed : Try(OkEnvelope(CommandResult), [InvalidJson(Str)])
         parsed = Encoding.Json.parse(ok_raw)
         match parsed {

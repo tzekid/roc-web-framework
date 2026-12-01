@@ -1,0 +1,10 @@
+[package]
+name = "static-comparator"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+axum = "=0.8.9"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net"] }
+tower-http = { version = "=0.7.1", features = ["fs"] }

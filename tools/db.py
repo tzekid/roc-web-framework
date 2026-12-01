@@ -2375,12 +2375,23 @@ def backup_db(db_path: Path, out_path: Path, verify: bool = True) -> Dict[str, A
 
 
 def restore_db(
-    db_path: Path, src_path: Path, verify: bool = True, rotate_epoch: bool = True
+    db_path: Path,
+    src_path: Path,
+    verify: bool = True,
+    rotate_epoch: bool = True,
+    expected_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     if not src_path.exists():
         raise DbToolError(f"Backup file does not exist: {src_path}")
     if db_path.exists() and db_path.resolve() == src_path.resolve():
         raise DbToolError("Restore source path must differ from destination database path")
+
+    if expected_sha256:
+        actual_sha = hashlib.sha256(src_path.read_bytes()).hexdigest()
+        if actual_sha != expected_sha256:
+            raise DbToolError(
+                f"Restore checksum mismatch: expected {expected_sha256}, got {actual_sha}"
+            )
 
     if verify:
         chk = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
@@ -2577,6 +2588,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rs = sub.add_parser("restore", help="Restore a SQLite database from a verified backup.")
     p_rs.add_argument("--db", required=True, type=Path)
     p_rs.add_argument("--from", dest="src", required=True, type=Path)
+    p_rs.add_argument("--expected-sha256", default=None)
     p_rs.add_argument("--no-verify", action="store_true")
     p_rs.add_argument("--keep-epoch", action="store_true")
     p_rs.add_argument("--json", action="store_true")
@@ -2771,7 +2783,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.command == "restore":
             res = restore_db(
-                args.db, args.src, verify=not args.no_verify, rotate_epoch=not args.keep_epoch
+                args.db,
+                args.src,
+                verify=not args.no_verify,
+                rotate_epoch=not args.keep_epoch,
+                expected_sha256=args.expected_sha256,
             )
             emit_output(
                 res,

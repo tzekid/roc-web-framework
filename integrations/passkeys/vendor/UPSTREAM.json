@@ -1,0 +1,24 @@
+{
+  "passcay": {
+    "repository": "https://github.com/uzyn/passcay",
+    "version": "3.1.0",
+    "commit": "a448bfa5613b68897e12de11e784a1d7721233a4",
+    "license": "MIT (plus BSD-3-Clause test vector attributions in NOTICE)",
+    "upstream_minimum_zig_version": "0.16.0",
+    "tested_zig_version": "0.17.1",
+    "zig_0_17_1_compatibility_changes": [
+      "src/crypto.zig:129: pass `&sig` instead of `sig` to `std.crypto.Certificate.rsa.PSSSignature.verify` (Zig 0.17.1 changed parameter `sig` from `[modulus_len]u8` to `*const [modulus_len]u8`)",
+      "src/crypto.zig:131: pass `&sig` instead of `sig` to `std.crypto.Certificate.rsa.PKCS1v1_5Signature.verify`",
+      "src/x509/mod.zig:175: pass `&s` instead of `s` to `std.crypto.Certificate.rsa.PKCS1v1_5Signature.verify`",
+      "src/x509/mod.zig:198: pass `&s` instead of `s` to `std.crypto.Certificate.rsa.PSSSignature.verify`"
+    ]
+  },
+  "zbor": {
+    "repository": "https://codeberg.org/r4gus/zbor",
+    "version": "0.21.2",
+    "commit": "658c1c0ec607557b52d2e2a42acbfad31058ecee",
+    "zig_package_hash": "zbor-0.21.2-kr-CoPF7AwAU2EqWqJzgxd1jHhpaaRBK0_c1LCgiwTbn",
+    "license": "MIT",
+    "zig_0_17_1_compatibility_changes": []
+  }
+}

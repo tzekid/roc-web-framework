@@ -12,7 +12,7 @@ def verify(exe):
         root=Path(work)/"public";root.mkdir()
         data=(b"persistent state changes\n"*4096)+bytes(range(256))
         (root/"sample.txt").write_bytes(data)
-        proc,port=listener(exe,ROC_WEB_PUBLIC=str(root),ROC_WEB_METRICS="/metrics")
+        proc,port=listener(exe,ROC_WEB_PUBLIC=str(root),ROC_WEB_METRICS="/metrics",ROC_WEB_DB=str(Path(work)/"app.db"),APPROVALS_EDITOR_AUTH="test-editor",APPROVALS_READER_AUTH="test-reader")
         def fetch(path="/assets/sample.txt",method="GET",**headers):
             c=http.client.HTTPConnection("127.0.0.1",port,timeout=10)
             try:
@@ -29,7 +29,7 @@ def verify(exe):
             code,headers,b=fetch(**{"Accept-Encoding":"gzip"});assert code==200 and headers["content-encoding"]=="gzip" and gzip.decompress(b)==data
             assert "accept-encoding" in headers["vary"].lower()
             assert fetch(**{"Accept-Encoding":"identity;q=0,*;q=0"})[0]==406
-            code,_,b=fetch("/metrics");assert code==200 and b"roc_web_terminations_total" in b and b"# EOF" in b
+            code,_,b=fetch("/metrics");assert code==200 and b"roc_web_terminations_total" in b and b"roc_web_transport_connections_high_water" in b and b.count(b"# EOF")==1
         finally:stop(proc)
         print("Native files, HEAD, conditional/range requests, gzip, 406 and metrics passed.")
 

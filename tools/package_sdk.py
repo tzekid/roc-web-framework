@@ -298,14 +298,15 @@ def _build_musl_openssl(vendor_dir: pathlib.Path, tls_prefix: pathlib.Path, spec
             "no-module",
             "no-async",
             "--libdir=lib",
-            f"--prefix={tls_prefix}",
+            "--prefix=/usr", "--openssldir=/etc/ssl",
         ],
         cwd=str(work),
         env=env,
         check=True,
     )
-    for tgt in ("build_sw", "install_dev"):
-        subprocess.run(["make", f"-j{jobs}", tgt], cwd=str(work), env=env, check=True)
+    subprocess.run(["make",f"-j{jobs}","build_sw"],cwd=str(work),env=env,check=True)
+    from vendor import install_tls_artifacts
+    install_tls_artifacts(vendor_dir/"openssl",work,tls_prefix)
     stamp_file.write_text(stamp, encoding="utf-8")
     return tls_prefix
 
@@ -348,7 +349,7 @@ def build_locked_cmake_dir(
     dummy_app_archive = build_dir / f"dummy_app{spec.lib_ext}"
     hello_roc = source_root / "examples" / "hello" / "main.roc"
     subprocess.run(
-        [roc, "build", "--opt=dev", f"--target={spec.roc_target}", f"--output={dummy_app_archive}", str(hello_roc)],
+        [roc, "build", "--opt=speed", f"--target={spec.roc_target}", f"--output={dummy_app_archive}", str(hello_roc)],
         cwd=str(source_root),
         check=True,
     )
@@ -412,7 +413,7 @@ def build_locked_cmake_dir(
                 "ReleaseSafe",
                 "-lc",
                 "-fPIC",
-                "-fcompiler-rt",
+                "-fcompiler-rt","-fstrip",
                 f"-femit-bin={host_obj}",
             ],
             cwd=str(source_root),
@@ -583,6 +584,8 @@ def package_sdk(
 
         # Strict CMakeCache qualification on the build directory
         cache = _parse_cmake_cache(active_build_dir / "CMakeCache.txt")
+        if cache.get("RF_ENABLE_PASSKEYS","").upper()=="ON":
+            raise SdkError("The base SDK must be packaged from a host without optional integrations")
         if spec.name=="x64v1musl" and cache.get("RF_BASELINE","").upper()!="ON":
             raise SdkError("The baseline CPU SDK needs a native build configured with RF_BASELINE=ON")
         if cache.get("RF_SYSTEM_LIBS", "").upper() != "OFF":

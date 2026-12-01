@@ -1,3 +1,4 @@
+#include "views.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,7 @@ typedef struct generation {
   void *state;
   uv_lib_t library;
   int dynamic;
-  void *symbols[5];
+  void *symbols[7];
 } generation;
 
 extern void *rf_create_app(void **symbols);
@@ -29,9 +30,11 @@ static generation *create(uv_lib_t *lib) {
   if (lib) {
     g->library = *lib;
     g->dynamic = 1;
-    const char *names[] = {"rf_roc_init", "rf_roc_respond", "rf_roc_shutdown",
-                           "rf_roc_advance", "rf_roc_drop_source"};
-    for (unsigned i = 0; i < 5; i++)
+    const char *names[] = {"rf_roc_init",          "rf_roc_respond",
+                           "rf_roc_shutdown",      "rf_roc_advance",
+                           "rf_roc_drop_source",   "rf_roc_transform",
+                           "rf_roc_drop_transform"};
+    for (unsigned i = 0; i < 7; i++)
       if (uv_dlsym(lib, names[i], &g->symbols[i])) {
         free(g);
         return NULL;
@@ -83,8 +86,9 @@ static void poll_generation(void) {
     uv_mutex_unlock(&reload_mutex);
     return;
   }
-  char abi[100], path[4096];
-  int ok = fgets(abi, sizeof(abi), f) && fgets(path, sizeof(path), f);
+  char abi[100], path[4096], generation_text[32];
+  int ok = fgets(abi, sizeof(abi), f) && fgets(path, sizeof(path), f) &&
+           fgets(generation_text, sizeof(generation_text), f);
   fclose(f);
   if (ok) {
     path[strcspn(path, "\r\n")] = 0;
@@ -101,6 +105,11 @@ static void poll_generation(void) {
           uv_mutex_lock(&mutex);
           generation *old = current;
           current = g;
+          char payload[96];
+          snprintf(payload, sizeof(payload), "{\"generation\":%llu}",
+                   strtoull(generation_text, NULL, 10));
+          char *view_ack = rf_view("view.set_generation", payload);
+          rf_view_free(view_ack);
           uv_mutex_unlock(&mutex);
           rf_generation_unref(old);
         } else {

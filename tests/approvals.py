@@ -79,8 +79,14 @@ def verify(exe):
             assert submit("")==422
             with ThreadPoolExecutor(max_workers=1) as pool:
                 waiting=pool.submit(event,port,page.cursor)
-                assert submit("App <review>")==303
-                delivered=waiting.result(timeout=12)
+                # Wait until an independent subscriber observes the durable commit.
+                # Drop the submitting connection before the client consumes its response.
+                lost=http.client.HTTPConnection("127.0.0.1",port,timeout=10)
+                body,headers=form({**page.fields,"title":"App <review>"},data)
+                try:
+                    lost.request("POST","/approvals",body,{**headers,"Authorization":EDITOR})
+                    delivered=waiting.result(timeout=12)
+                finally:lost.close()
             assert b"event: revision" in delivered and b"data: ok" in delivered,delivered
             assert submit("App <review>")==303
             assert submit("Changed command")==409
@@ -95,7 +101,7 @@ def verify(exe):
             replay=event(port,page.cursor)
             assert replay==delivered
         finally:stop(proc)
-        print("Form validation, scoped access, idempotency, live delivery, replay and persisted binary attachment passed.")
+        print("Form validation, scoped access, lost-response retry, replay and persisted binary attachment passed.")
 
 
 if __name__=="__main__":

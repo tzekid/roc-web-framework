@@ -23,4 +23,6 @@ Security := [].{
 			Ok(bytes)
 		}
 	}
+	digest! : Str => Str
+	digest! = |text| Host.digest!(text)
 }

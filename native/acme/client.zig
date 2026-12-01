@@ -46,6 +46,7 @@ pub const Options = struct {
 
 pub const cert_file = "cert.pem";
 pub const key_file = "key.pem";
+pub const identity_file = "identity.pem";
 const account_file = "account.key";
 /// The directory URL of the CA that issued cert.pem.
 const directory_file = "directory";
@@ -318,8 +319,11 @@ fn obtain(arena: Allocator, io: Io, dir: Io.Dir, options: Options) !void {
     const chain = try client.post(order.certificate orelse return error.AcmeNoCertificate, "");
     if (chain.status != .ok) return error.AcmeCertificateDownloadFailed;
     var key_buffer: [512]u8 = undefined;
-    try write_private(io, dir, key_file, try crypto.private_key_pem(certificate_key, &key_buffer));
+    const pem = try crypto.private_key_pem(certificate_key, &key_buffer);
+    try write_private(io, dir, key_file, pem);
     try write_private(io, dir, cert_file, chain.body);
+    const pair = try std.mem.concat(arena, u8, &.{ chain.body, "\n", pem });
+    try write_private(io, dir, identity_file, pair);
     try write_private(io, dir, directory_file, options.directory_url);
     var identifier_buffer: [identifier_record_bytes_max]u8 = undefined;
     const identifier = try identifier_record(options.identifier, &identifier_buffer);

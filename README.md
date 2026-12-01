@@ -38,3 +38,16 @@ Set the two password variables to different, nonempty values of your choice befo
 | `ROC_WEB_BODY_BYTES`, `ROC_WEB_CONNECTIONS`, `ROC_WEB_JOBS` | Set the inbound body, connection and admitted job limits. |
 
 The [parity ledger](docs/parity.md) defines the release criteria. The native CI workflow exercises a compiled application. Work toward complete platform and roadmap parity is ongoing.
+
+## Authoring and operations
+
+- Place HTML templates in `views/` or `templates/` and declare composable routes in `routes.json`. The build emits ordinary typed Roc modules into `generated/`. Run `./web check main.roc` to validate the project. Editors can use the stdio server with `./web lsp`. See [authoring](docs/authoring.md).
+- Declare your desired STRICT tables in `db/schema.sql`, with optional append-only statements in `db/ledger.sql`. Call `generated/Database.open!()` in the app’s startup function after importing that module. A rename or drop requires an explicit ledger step. `ROC_WEB_REHEARSE=1 ./my-server` applies the actual app startup and migrations to a database copy and exits before binding a listener. Numbered migrations and typed SQL have a separate [storage guide](docs/storage.md).
+- Use `Web.stream` and `Sse.unfold!` for a typed event source, or `Live.revisions!` for an authorized durable subscription. A SQL command can commit its changes and revision atomically. `Live.publish!` publishes without a request. Revision waiters yield their worker and wake on a successful commit or their heartbeat deadline.
+- The [effects guide](docs/effects.md) covers local files, outbound HTTP/TCP, time, environment and bounded commands. `Session` stores a hash of the session identifier, revokes sessions explicitly and checks form tokens. An app using sessions includes `Session.schema` in its declared schema.
+- For automatic certificate management set `ROC_WEB_ACME_DIRECTORY` to your CA directory URL, `ROC_WEB_ACME_DOMAIN` to the DNS name, and `ROC_WEB_ACME_STATE` to a private, persistent directory. HTTP-01 needs its publicly reachable challenge port (default 80). The HTTPS listener uses `ROC_WEB_PORT` separately. The app reloads a matching key and certificate together. The integration suite uses a local Pebble CA.
+- A [prebuilt SDK](docs/distribution.md) lets application developers link with Roc and Zig without rebuilding the native dependencies. `./web sdk install --help` describes installation and verification.
+
+## Verification
+
+Run `./web verify` for the application, session, migration, authoring and storage journeys. Add `--reload` to test replacement and retirement of live code generations. Browser tests use `npm ci --prefix tests`, `npx --prefix tests playwright install chromium webkit`, then `./web verify --browsers`. The compiler, CMake and native development libraries are needed for the development suites that compile independent fixtures.

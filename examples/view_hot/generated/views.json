@@ -1,0 +1,52 @@
+{
+  "ok": true,
+  "src": "examples/view_hot/views",
+  "out": "examples/view_hot/generated",
+  "html_import": "pf.Html",
+  "templates": [
+    {
+      "name": "Board",
+      "module": "Board",
+      "source": "Board.html",
+      "output": "examples/view_hot/generated/Board.roc",
+      "inferred": false,
+      "ctx": "{ banner : Html, boot_token : Str, cards : List({ id : U64, summary : Str, tag : Str, title : Str, urgent : Bool }), show_tip : Bool, title : Str }",
+      "imports": [],
+      "partials": [
+        "_LayoutHead",
+        "_Badge",
+        "_LayoutFoot"
+      ],
+      "fragments": [
+        {
+          "name": "CardRow",
+          "ctx": "{ id : U64, summary : Str, tag : Str, title : Str, urgent : Bool }",
+          "enclosing_binder": "card"
+        }
+      ],
+      "plan_enabled": true,
+      "structural_digest": "079d67bff44e43d9ba83cf5b9ad5c49af87d0d96aec25ef1c6c21adc69b9549f",
+      "default_sha256": "baa6c1bb0166d3a6d0ab0ae45f1478951e20e18ffc0b6a343babc6cd7318a026",
+      "bytecode_file": "examples/view_hot/generated/Board.vbc.b64",
+      "literal_count": 20,
+      "opcode_count": 38,
+      "contract_hash": "08da1c0c000013a4",
+      "output_hash": "817d15b67b97e614"
+    }
+  ],
+  "partials": [
+    "_Badge",
+    "_LayoutFoot",
+    "_LayoutHead"
+  ],
+  "written_files": [
+    "examples/view_hot/generated/Board.roc"
+  ],
+  "unchanged_files": [
+    "examples/view_hot/generated/Board.vbc.b64"
+  ],
+  "removed_files": [],
+  "contract_hash": "a232e4ebb17863346ca6b05b92512d26fe67dcb06930c1b57190ae5c73c0d6de",
+  "markup_hash": "c5b573fe72c182fdaf3e593254ed011fd9a4f0045d5861ea0998679740b07767",
+  "diagnostics": []
+}

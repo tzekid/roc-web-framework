@@ -84,9 +84,51 @@ static char *existing(sqlite3 *db, const char *kind, const char *name,
   sqlite3_finalize(s);
   return copy;
 }
+/* Keep only files in our published backup namespace. libuv returns directory
+ * entries in lexical order, which sorts the fixed-width UTC timestamps. */
+static int ledger_snapshot_name(const char *s) {
+  if (strlen(s) != 7 + 20 + 1 + 6 + 8 || strncmp(s, "backup-", 7) ||
+      s[27] != '-' || strcmp(s + 34, ".sqlite3"))
+    return 0;
+  for (size_t i = 7; i < 27; i++)
+    if (!isdigit((unsigned char)s[i]))
+      return 0;
+  for (size_t i = 28; i < 34; i++)
+    if (!isalnum((unsigned char)s[i]))
+      return 0;
+  return 1;
+}
+static void rotate_ledger_backups(const char *dir) {
+  uv_fs_t scan;
+  int rc = uv_fs_scandir(NULL, &scan, dir, 0, NULL);
+  char *last[4] = {0};
+  size_t count = 0;
+  uv_dirent_t e;
+  while (rc >= 0 && uv_fs_scandir_next(&scan, &e) == 0) {
+    if (e.type == UV_DIRENT_DIR || !ledger_snapshot_name(e.name))
+      continue;
+    char *file = sqlite3_mprintf("%s/%s", dir, e.name);
+    if (!file)
+      break;
+    size_t i = count++ % 4;
+    if (last[i]) {
+      uv_fs_t req;
+      uv_fs_unlink(NULL, &req, last[i], NULL);
+      uv_fs_req_cleanup(&req);
+      sqlite3_free(last[i]);
+    }
+    last[i] = file;
+  }
+  uv_fs_req_cleanup(&scan);
+  for (size_t i = 0; i < 4; i++)
+    sqlite3_free(last[i]);
+}
 /* Snapshot the last committed version before an existing database applies new
  * ledger steps. The other connection reads the pre-transaction WAL view. */
 static int ledger_backup(sqlite3 *db, char **err) {
+  const char *rehearse = getenv("ROC_WEB_REHEARSE");
+  if (rehearse && !strcmp(rehearse, "1"))
+    return 1;
   const char *path = sqlite3_db_filename(db, "main");
   if (!path || !*path) {
     failure(err, "ledger backup requires a disk database");
@@ -105,15 +147,16 @@ static int ledger_backup(sqlite3 *db, char **err) {
     failure(err, "cannot create ledger backup directory");
     return 0;
   }
-  char *pattern = sqlite3_mprintf("%s/backup-XXXXXX", dir);
-  sqlite3_free(dir);
+  char *pattern = sqlite3_mprintf("%s/.snapshot-XXXXXX", dir);
   if (!pattern) {
+    sqlite3_free(dir);
     failure(err, "out of memory");
     return 0;
   }
   int fd = uv_fs_mkstemp(NULL, &req, pattern, NULL);
   sqlite3_free(pattern);
   if (fd < 0) {
+    sqlite3_free(dir);
     uv_fs_req_cleanup(&req);
     failure(err, "cannot create ledger backup");
     return 0;
@@ -135,6 +178,23 @@ static int ledger_backup(sqlite3 *db, char **err) {
   }
   sqlite3_close(backup);
   sqlite3_close(source);
+  if (ok) {
+    uv_timeval64_t now;
+    ok = uv_gettimeofday(&now) == 0;
+    const sqlite3_uint64 micros =
+        ok ? (sqlite3_uint64)now.tv_sec * 1000000 + now.tv_usec : 0;
+    char *published = sqlite3_mprintf("%s/backup-%020llu-%s.sqlite3", dir,
+                                      micros, dst + strlen(dst) - 6);
+    if (ok && published) {
+      ok = uv_fs_rename(NULL, &req, dst, published, NULL) == 0;
+      uv_fs_req_cleanup(&req);
+    } else
+      ok = 0;
+    sqlite3_free(published);
+    if (ok)
+      rotate_ledger_backups(dir);
+  }
+  sqlite3_free(dir);
   if (!ok) {
     if (dst)
       remove(dst);
@@ -349,7 +409,112 @@ static int schema_equal(sqlite3 *db, sqlite3 *want, char **err) {
   sqlite3_finalize(b);
   return same;
 }
-char *rf_schema_apply(const char *schema, const char *steps) {
+/* Run a pure Roc projection inside the same transaction as the surrounding
+ * ledger. Snapshot the bounded input rows before touching its source tables. */
+typedef char *(*row_mapper)(void *, const char *, const char *, int *);
+typedef struct {
+  void *ctx;
+  row_mapper convert;
+} mapper;
+static void transform_rows(sqlite3_context *context, int argc,
+                           sqlite3_value **args) {
+  (void)argc;
+  mapper *m = sqlite3_user_data(context);
+  sqlite3 *db = sqlite3_context_db_handle(context);
+  const char *name = (const char *)sqlite3_value_text(args[0]),
+             *read = (const char *)sqlite3_value_text(args[1]),
+             *write = (const char *)sqlite3_value_text(args[2]);
+  sqlite3_stmt *input = NULL, *output = NULL;
+  char **rows = NULL;
+  int count = 0, rc = SQLITE_OK;
+  size_t bytes = 0;
+  const char *tail = NULL;
+  const char *err = NULL;
+  if (!name || !read || !write || !*name) {
+    err = "roc_transform requires a name, SELECT and update";
+    goto end;
+  }
+  if (sqlite3_prepare_v2(db, read, -1, &input, &tail) != SQLITE_OK || !input) {
+    err = sqlite3_errmsg(db);
+    goto end;
+  }
+  while (isspace((unsigned char)*tail))
+    tail++;
+  if (*tail || !sqlite3_stmt_readonly(input) ||
+      sqlite3_column_count(input) != 1 || sqlite3_bind_parameter_count(input)) {
+    err = "transform input must be one SELECT returning JSON text";
+    goto end;
+  }
+  if (sqlite3_prepare_v2(db, write, -1, &output, &tail) != SQLITE_OK ||
+      !output) {
+    err = sqlite3_errmsg(db);
+    goto end;
+  }
+  while (isspace((unsigned char)*tail))
+    tail++;
+  if (*tail || sqlite3_stmt_readonly(output) ||
+      sqlite3_bind_parameter_count(output) != 1 ||
+      sqlite3_column_count(output)) {
+    err = "transform output must be a single write with one JSON parameter";
+    goto end;
+  }
+  rows = calloc(10000, sizeof(*rows));
+  if (!rows) {
+    err = "out of memory";
+    goto end;
+  }
+  while ((rc = sqlite3_step(input)) == SQLITE_ROW) {
+    int len = sqlite3_column_bytes(input, 0);
+    const char *row = (const char *)sqlite3_column_text(input, 0);
+    if (sqlite3_column_type(input, 0) != SQLITE_TEXT || !row ||
+        memchr(row, 0, (size_t)len) || count == 10000 ||
+        (bytes += (size_t)len + 1) > 8 * 1024 * 1024) {
+      err = "transform input type or batch limit exceeded";
+      goto end;
+    }
+    rows[count] = sqlite3_mprintf("%s", row);
+    if (!rows[count]) {
+      err = "out of memory";
+      goto end;
+    }
+    count++;
+  }
+  if (rc != SQLITE_DONE) {
+    err = sqlite3_errmsg(db);
+    goto end;
+  }
+  for (int i = 0; i < count; i++) {
+    int ok = 0;
+    char *result = m->convert(m->ctx, name, rows[i], &ok);
+    if (!result || !ok) {
+      sqlite3_result_error(
+          context, result ? result : "Roc transform allocation failed", -1);
+      free(result);
+      goto cleanup;
+    }
+    rc = sqlite3_bind_text(output, 1, result, -1, SQLITE_TRANSIENT);
+    free(result);
+    if (rc != SQLITE_OK || sqlite3_step(output) != SQLITE_DONE) {
+      err = sqlite3_errmsg(db);
+      goto end;
+    }
+    sqlite3_reset(output);
+    sqlite3_clear_bindings(output);
+  }
+end:
+  if (err)
+    sqlite3_result_error(context, err, -1);
+  else
+    sqlite3_result_int(context, count);
+cleanup:
+  for (int i = 0; i < count; i++)
+    sqlite3_free(rows[i]);
+  free(rows);
+  sqlite3_finalize(input);
+  sqlite3_finalize(output);
+}
+char *rf_schema_apply_mapped(const char *schema, const char *steps, void *ctx,
+                             row_mapper convert) {
   sqlite3 *db = NULL, *want = NULL;
   char *err = NULL;
   const char *file = getenv("ROC_WEB_DB");
@@ -376,6 +541,13 @@ char *rf_schema_apply(const char *schema, const char *steps) {
     goto done;
   if (sqlite3_open(file, &db) != SQLITE_OK) {
     failure(&err, "cannot open application database");
+    goto done;
+  }
+  mapper mapping = {ctx, convert};
+  if (convert && sqlite3_create_function_v2(
+                     db, "roc_transform", 3, SQLITE_UTF8 | SQLITE_DIRECTONLY,
+                     &mapping, transform_rows, NULL, NULL, NULL) != SQLITE_OK) {
+    failure(&err, sqlite3_errmsg(db));
     goto done;
   }
   sqlite3_busy_timeout(db, 3000);
@@ -449,6 +621,9 @@ done:
   return err;
 }
 
+char *rf_schema_apply(const char *schema, const char *steps) {
+  return rf_schema_apply_mapped(schema, steps, NULL, NULL);
+}
 char *rf_rehearse_prepare(void) {
   char dir[4096];
   size_t len = sizeof(dir);

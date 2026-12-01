@@ -26,3 +26,9 @@ jobs:
         run: python web build examples/approvals/main.roc -o ".build/approvals${{ runner.os == 'Windows' && '.exe' || '' }}"
       - name: Exercise the compiled application
         run: python tests/approvals.py ".build/approvals${{ runner.os == 'Windows' && '.exe' || '' }}"
+      - name: Exercise multiplexed HTTP/2 and TLS from an independent client
+        run: |
+          python -m pip install h2==4.3.0
+          python tests/protocols.py ".build/approvals${{ runner.os == 'Windows' && '.exe' || '' }}"
+      - name: Verify live code generations
+        run: python tests/reload.py
