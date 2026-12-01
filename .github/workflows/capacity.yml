@@ -10,7 +10,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: '3.13'}
       - run: python tools/toolchain.py "${{ runner.temp }}/roc-web-tools"
-      - run: python web build bench/idle/main.roc -o .build/idle
+      - run: python web build bench/idle/main.roc --baseline -o .build/idle
       - uses: actions/upload-artifact@v4
         with: {name: idle-binary, path: .build/idle}
   measure:
@@ -31,6 +31,7 @@ jobs:
           SIZE: ${{ matrix.size }}
           KIND: ${{ matrix.kind }}
         run: |
+          sudo prlimit --pid "$$" --nofile=1048576:1048576
           chmod +x .build/idle
           if [ "$KIND" = sse ]; then opts="--keepalive 0 --sse $SIZE --sse-mode h2 --sse-path /events"; else opts="--keepalive $SIZE --sse 0"; fi
           set -o pipefail

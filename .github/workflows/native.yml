@@ -1,5 +1,9 @@
 name: Native application
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    paths-ignore: ["docs/**", "README.md", "bench/**", ".github/workflows/capacity.yml", ".github/workflows/sdk.yml"]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -19,6 +23,6 @@ jobs:
       - name: Install pinned compilers
         run: python tools/toolchain.py "${{ runner.temp }}/roc-web-tools"
       - name: Build application with locked sources
-        run: python web build examples/hello/main.roc -o ".build/hello${{ runner.os == 'Windows' && '.exe' || '' }}"
+        run: python web build examples/approvals/main.roc -o ".build/approvals${{ runner.os == 'Windows' && '.exe' || '' }}"
       - name: Exercise the compiled application
-        run: python tests/http_app.py ".build/hello${{ runner.os == 'Windows' && '.exe' || '' }}"
+        run: python tests/approvals.py ".build/approvals${{ runner.os == 'Windows' && '.exe' || '' }}"

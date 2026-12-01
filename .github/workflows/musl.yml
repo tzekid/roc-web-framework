@@ -1,5 +1,9 @@
 name: Static Linux packages
-on: [workflow_dispatch, push]
+on:
+  push:
+    paths-ignore: ["docs/**", "README.md", "bench/**", ".github/workflows/capacity.yml", ".github/workflows/sdk.yml"]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
