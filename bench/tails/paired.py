@@ -32,6 +32,11 @@ def main():
     ap.add_argument("kind", choices=["approvals", "analytics"])
     ap.add_argument("--runner", type=int, required=True)
     ap.add_argument("--pairs", type=int, choices=range(1, 7), default=3)
+    ap.add_argument(
+        "--one-untraced",
+        action="store_true",
+        help="Run one complete pair per host without the sync observer",
+    )
     ap.add_argument("--root", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
     opts = ap.parse_args()
@@ -90,16 +95,20 @@ def main():
             if (pair + opts.runner) % 2 == 0
             else ("candidate", "release")
         )
+        traced = not opts.one_untraced or pair != 1 + (opts.runner - 1) % opts.pairs
         for order, version in enumerate(sequence, 1):
             name = f"pair-{pair}-{version}"
             receipt = output / (name + ".json")
             trace = output / (name + ".sync")
-            env = {
-                **os.environ,
-                "RF_BENCH_PRELOAD": str(probe),
-                "RF_SYNC_TRACE": str(trace),
-                "RF_SYNC_TRACE_COMM": opts.kind,
-            }
+            env = dict(os.environ)
+            for k in ("RF_BENCH_PRELOAD", "RF_SYNC_TRACE", "RF_SYNC_TRACE_COMM"):
+                env.pop(k, None)
+            if traced:
+                env.update(
+                    RF_BENCH_PRELOAD=str(probe),
+                    RF_SYNC_TRACE=str(trace),
+                    RF_SYNC_TRACE_COMM=opts.kind,
+                )
             before = system_sample()
             with (output / (name + ".log")).open("w") as log:
                 try:
@@ -124,6 +133,7 @@ def main():
             after = system_sample()
             row = {
                 "pair": pair,
+                "traced": traced,
                 "order": order,
                 "version": version,
                 "exit": code,
@@ -172,7 +182,9 @@ def main():
             else:
                 good = False
             row["complete"] = bool(
-                code == 0 and good and trace.is_file() and trace.stat().st_size > 0
+                code == 0
+                and good
+                and (not traced or trace.is_file() and trace.stat().st_size > 0)
             )
             meta["trials"].append(row)
             (output / "trials.json").write_text(json.dumps(meta, indent=2) + "\n")

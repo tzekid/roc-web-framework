@@ -4448,7 +4448,18 @@ static bool compute_command_digest(const char *scope,
     return true;
 }
 
-static char *op_command(const rf_json *req) {
+static void abort_command(bool *group_lost) {
+    if (group_lost) {
+        if (sqlite3_get_autocommit(g_writer) ||
+            sqlite3_exec(g_writer, "ROLLBACK TO rf_member; RELEASE rf_member", NULL, NULL, NULL) != SQLITE_OK)
+            *group_lost = true;
+    } else {
+        sqlite3_exec(g_writer, "ROLLBACK", NULL, NULL, NULL);
+        release_writer();
+    }
+}
+
+static char *command_in_transaction(const rf_json *req, bool *group_lost) {
     const rf_json *statements = json_obj_get(req, "statements");
     if (!statements || statements->type != RF_JSON_ARRAY || statements->u.arr.count == 0) {
         return make_error_json("command requires non-empty array 'statements'");
@@ -4533,12 +4544,12 @@ static char *op_command(const rf_json *req) {
         final_digest = computed_digest;
     }
 
-    if (!acquire_writer(lim.timeout_ms, err, sizeof(err))) {
+    if (!group_lost && !acquire_writer(lim.timeout_ms, err, sizeof(err))) {
         return make_error_json("%s", err);
     }
 
-    if (!exec_simple_sql(g_writer, "BEGIN IMMEDIATE;", err, sizeof(err))) {
-        release_writer();
+    if (!exec_simple_sql(g_writer, group_lost ? "SAVEPOINT rf_member" : "BEGIN IMMEDIATE;", err, sizeof(err))) {
+        if (!group_lost) release_writer();
         return make_error_json("failed to begin command transaction: %s", err);
     }
 
@@ -4552,8 +4563,7 @@ static char *op_command(const rf_json *req) {
             -1, &chk, NULL);
         if (rc != SQLITE_OK) {
             snprintf(err, sizeof(err), "idempotency lookup failed: %s", sqlite3_errmsg(g_writer));
-            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-            release_writer();
+            abort_command(group_lost);
             return make_error_json("%s", err);
         }
         sqlite3_bind_text(chk, 1, idem_scope, -1, SQLITE_TRANSIENT);
@@ -4572,8 +4582,7 @@ static char *op_command(const rf_json *req) {
                 bool match = ct_str_eq(stored_digest, final_digest);
                 if (!match) {
                     sqlite3_finalize(chk);
-                    sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-                    release_writer();
+                    abort_command(group_lost);
                     return make_error_json(
                         "idempotency_conflict: scope '%s' key '%s' already committed with different request digest",
                         idem_scope, idem_key);
@@ -4593,8 +4602,7 @@ static char *op_command(const rf_json *req) {
                     buf_append_cstr(&replay, "{\"replayed\":true}");
                 }
                 sqlite3_finalize(chk);
-                sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-                release_writer();
+                abort_command(group_lost);
 
                 char *res = make_ok_wrap(&replay);
                 buf_free(&replay);
@@ -4617,8 +4625,7 @@ static char *op_command(const rf_json *req) {
     /* 2. Optimistic concurrency check on expected_revision */
     int64_t head_rev = meta_get_i64(g_writer, "head_revision", 0);
     if (has_exp_rev && head_rev != exp_rev) {
-        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-        release_writer();
+        abort_command(group_lost);
         return make_error_json("revision_conflict: expected revision %" PRId64 ", actual %" PRId64,
                                exp_rev, head_rev);
     }
@@ -4633,15 +4640,13 @@ static char *op_command(const rf_json *req) {
     for (size_t i = 0; i < statements->u.arr.count; i++) {
         const rf_json *item = statements->u.arr.items[i];
         if (!item || item->type != RF_JSON_OBJECT) {
-            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-            release_writer();
+            abort_command(group_lost);
             buf_free(&results_buf);
             return make_error_json("statement %zu must be a JSON object", i);
         }
         const char *sql = json_as_cstr(json_obj_get(item, "sql"));
         if (!sql) {
-            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-            release_writer();
+            abort_command(group_lost);
             buf_free(&results_buf);
             return make_error_json("statement %zu requires string field 'sql'", i);
         }
@@ -4649,8 +4654,7 @@ static char *op_command(const rf_json *req) {
 
         rf_prepared_stmt ps;
         if (!acquire_prepared_stmt(g_writer, &g_writer_stmt_cache, sql, RF_AUTH_DML_COMMAND, &ps, err, sizeof(err))) {
-            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-            release_writer();
+            abort_command(group_lost);
             buf_free(&results_buf);
             if (strncmp(err, "authorizer_denied:", 18) == 0) {
                 return make_error_json("authorizer_denied: statement %zu:%s", i, err + 18);
@@ -4660,8 +4664,7 @@ static char *op_command(const rf_json *req) {
         sqlite3_stmt *stmt = ps.stmt;
         if (!bind_params(stmt, params, err, sizeof(err))) {
             release_prepared_stmt(&ps, false);
-            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-            release_writer();
+            abort_command(group_lost);
             buf_free(&results_buf);
             return make_error_json("statement %zu: %s", i, err);
         }
@@ -4692,8 +4695,7 @@ static char *op_command(const rf_json *req) {
 
         if (guard.timed_out) {
             release_prepared_stmt(&ps, true);
-            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-            release_writer();
+            abort_command(group_lost);
             buf_free(&cols_buf);
             buf_free(&rows_buf);
             buf_free(&results_buf);
@@ -4702,8 +4704,7 @@ static char *op_command(const rf_json *req) {
         }
         if (rows_exceeded) {
             release_prepared_stmt(&ps, false);
-            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-            release_writer();
+            abort_command(group_lost);
             buf_free(&cols_buf);
             buf_free(&rows_buf);
             buf_free(&results_buf);
@@ -4712,8 +4713,7 @@ static char *op_command(const rf_json *req) {
         }
         if (cols_buf.limit_exceeded || rows_buf.limit_exceeded) {
             release_prepared_stmt(&ps, false);
-            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-            release_writer();
+            abort_command(group_lost);
             buf_free(&cols_buf);
             buf_free(&rows_buf);
             buf_free(&results_buf);
@@ -4723,8 +4723,7 @@ static char *op_command(const rf_json *req) {
         if (rc != SQLITE_DONE && !rows_buf.oom) {
             snprintf(err, sizeof(err), "statement %zu execution failed: %s", i, sqlite3_errmsg(g_writer));
             release_prepared_stmt(&ps, rc == SQLITE_SCHEMA || rc == SQLITE_IOERR || rc == SQLITE_CORRUPT || rc == SQLITE_INTERRUPT);
-            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-            release_writer();
+            abort_command(group_lost);
             buf_free(&cols_buf);
             buf_free(&rows_buf);
             buf_free(&results_buf);
@@ -4753,15 +4752,13 @@ static char *op_command(const rf_json *req) {
     }
 
     if (results_buf.limit_exceeded) {
-        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-        release_writer();
+        abort_command(group_lost);
         buf_free(&results_buf);
         return make_error_json("result_bytes_limit: command result exceeded maximum size of %zu bytes",
                                lim.max_bytes);
     }
     if (results_buf.oom) {
-        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-        release_writer();
+        abort_command(group_lost);
         buf_free(&results_buf);
         return make_error_json("out of memory building command results");
     }
@@ -4778,15 +4775,13 @@ static char *op_command(const rf_json *req) {
             if (!insert_event_in_tx(g_writer, events->u.arr.items[i],
                                     idem_scope, idem_key, &ev_buf, &first_ev,
                                     &ev_rev, err, sizeof(err))) {
-                sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-                release_writer();
+                abort_command(group_lost);
                 buf_free(&results_buf);
                 buf_free(&ev_buf);
                 return make_error_json("event %zu: %s", i, err);
             }
             if (ev_buf.limit_exceeded) {
-                sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-                release_writer();
+                abort_command(group_lost);
                 buf_free(&results_buf);
                 buf_free(&ev_buf);
                 return make_error_json("result_bytes_limit: command events exceeded maximum size of %zu bytes",
@@ -4796,8 +4791,7 @@ static char *op_command(const rf_json *req) {
         }
         if (new_rev > head_rev) {
             if (!meta_set_i64(g_writer, "head_revision", new_rev, err, sizeof(err))) {
-                sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-                release_writer();
+                abort_command(group_lost);
                 buf_free(&results_buf);
                 buf_free(&ev_buf);
                 return make_error_json("failed to update head_revision: %s", err);
@@ -4824,15 +4818,13 @@ static char *op_command(const rf_json *req) {
     buf_free(&ev_buf);
 
     if (resp_inner.limit_exceeded) {
-        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-        release_writer();
+        abort_command(group_lost);
         buf_free(&resp_inner);
         return make_error_json("result_bytes_limit: command response exceeded maximum size of %zu bytes",
                                lim.max_bytes);
     }
     if (resp_inner.oom) {
-        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-        release_writer();
+        abort_command(group_lost);
         buf_free(&resp_inner);
         return make_error_json("out of memory building command response");
     }
@@ -4850,8 +4842,7 @@ static char *op_command(const rf_json *req) {
             -1, &ins, NULL);
         if (rc != SQLITE_OK) {
             snprintf(err, sizeof(err), "failed to prepare idempotency insert: %s", sqlite3_errmsg(g_writer));
-            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-            release_writer();
+            abort_command(group_lost);
             buf_free(&resp_inner);
             return make_error_json("%s", err);
         }
@@ -4868,32 +4859,32 @@ static char *op_command(const rf_json *req) {
         sqlite3_finalize(ins);
         if (rc != SQLITE_DONE) {
             snprintf(err, sizeof(err), "failed to persist idempotency record: %s", sqlite3_errmsg(g_writer));
-            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-            release_writer();
+            abort_command(group_lost);
             buf_free(&resp_inner);
             return make_error_json("%s", err);
         }
     }
 
     if (sqlite3_get_autocommit(g_writer) != 0) {
-        release_writer();
+        if (!group_lost) release_writer();
         buf_free(&resp_inner);
         return make_error_json("authorizer_denied: command transaction ended unexpectedly before commit");
     }
 
-    if (!exec_simple_sql(g_writer, "COMMIT;", err, sizeof(err))) {
-        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
-        release_writer();
+    if (!exec_simple_sql(g_writer, group_lost ? "RELEASE rf_member" : "COMMIT;", err, sizeof(err))) {
+        abort_command(group_lost);
         buf_free(&resp_inner);
         return make_error_json("command commit failed: %s", err);
     }
 
-    release_writer();
+    if (!group_lost) release_writer();
 
     char *res = make_ok_wrap_capped(&resp_inner, lim.max_bytes);
     buf_free(&resp_inner);
     return res;
 }
+
+static char *op_command(const rf_json *req) { return command_in_transaction(req, NULL); }
 
 static char *op_events(const rf_json *req) {
     const char *req_epoch = NULL;
@@ -6756,4 +6747,133 @@ char *rf_storage(const char *operation, const char *json) {
 
     json_free(req);
     return result;
+}
+/* Only group independent, keyed DML requests that are already waiting. All
+ * result buffers are private to the writer until the outer COMMIT returns. */
+static bool group_sql(const char *sql) {
+    if (!sql)
+        return false;
+    while (isspace((unsigned char)*sql))
+        ++sql;
+    /* False positives in quoted strings simply select ordinary execution. */
+    if (sqlite3_strlike("%rollback%", sql, 0) == 0) return false;
+    const char *const verbs[] = {"insert", "update", "delete", "replace"};
+    for (size_t i = 0; i < sizeof(verbs) / sizeof(verbs[0]); ++i) {
+        size_t n = strlen(verbs[i]);
+        if (sqlite3_strnicmp(sql, verbs[i], (int)n) == 0 && isspace((unsigned char)sql[n])) return true;
+    }
+    return false;
+}
+
+static bool groupable(const rf_json *r) {
+    if (!r || r->type != RF_JSON_OBJECT)
+        return false;
+    const rf_json *expected = json_obj_get(r, "expected_revision");
+    const rf_json *idem = json_obj_get(r, "idempotency");
+    const rf_json *stmts = json_obj_get(r, "statements");
+    if ((expected && expected->type != RF_JSON_NULL) || !stmts || stmts->type != RF_JSON_ARRAY ||
+        !stmts->u.arr.count)
+        return false;
+    const char *scope = json_as_cstr(json_obj_get(idem, "scope"));
+    const char *key = json_as_cstr(json_obj_get(idem, "key"));
+    if (!scope || !*scope || !key || !*key)
+        return false;
+    for (size_t i = 0; i < stmts->u.arr.count; ++i)
+        if (!group_sql(json_as_cstr(json_obj_get(stmts->u.arr.items[i], "sql"))))
+            return false;
+    return true;
+}
+
+/* A savepoint release cannot stand in for a deferred FK check. A trigger or a
+ * table-level ROLLBACK conflict action can roll back a containing transaction.
+ * Check the current schema after BEGIN IMMEDIATE, including temporary objects. */
+static bool group_schema_safe(void) {
+    const char *sql =
+        "SELECT EXISTS(SELECT 1 FROM (SELECT type,sql FROM main.sqlite_schema "
+        "UNION ALL SELECT type,sql FROM temp.sqlite_schema) WHERE type='trigger' OR "
+        "(type='table' AND (instr(upper(sql),'DEFERRABLE') OR instr(upper(sql),'ROLLBACK') "
+        "OR instr(upper(sql),'VIRTUAL')))) OR (SELECT defer_foreign_keys FROM pragma_defer_foreign_keys)";
+    sqlite3_stmt *s = NULL;
+    bool safe = sqlite3_prepare_v2(g_writer, sql, -1, &s, NULL) == SQLITE_OK &&
+                sqlite3_step(s) == SQLITE_ROW && sqlite3_column_int(s, 0) == 0;
+    sqlite3_finalize(s);
+    return safe;
+}
+
+int rf_storage_command_group(const char *const *payloads, char **results, unsigned count) {
+    if (!payloads || !results || count < 2 || count > RF_STORAGE_COMMAND_GROUP_MAX)
+        return RF_GROUP_UNAVAILABLE;
+    rf_json *requests[RF_STORAGE_COMMAND_GROUP_MAX] = {0};
+    char err[512] = "";
+    int outcome = RF_GROUP_UNAVAILABLE;
+    for (unsigned i = 0; i < count; ++i) {
+        results[i] = NULL;
+        if (!payloads[i])
+            goto done;
+        requests[i] = json_parse(payloads[i], err, sizeof(err));
+        if (!groupable(requests[i]))
+            goto done;
+    }
+    if (!ensure_initialized(err, sizeof(err)))
+        goto done;
+    /* Never create an extra waiter or bypass a pending lease to form a batch. */
+    if (!check_scope_no_active_lease("group commit", err, sizeof(err)))
+        goto done;
+    uv_mutex_lock(&g_writer_mu);
+    bool available = g_initialized && g_writer && !g_writer_busy && !g_writer_waiters;
+    if (available)
+        g_writer_busy = true;
+    uv_mutex_unlock(&g_writer_mu);
+    if (!available)
+        goto done;
+    uv_mutex_lock(&g_readers_mu);
+    bool leased = g_active_read_leases != 0;
+    uv_mutex_unlock(&g_readers_mu);
+    if (leased) goto unlock;
+    if (!exec_simple_sql(g_writer, "BEGIN IMMEDIATE", err, sizeof(err))) goto failed;
+    if (!group_schema_safe()) {
+        if (sqlite3_exec(g_writer, "ROLLBACK", NULL, NULL, NULL) != SQLITE_OK)
+            goto failed;
+        goto unlock;
+    }
+    bool lost = false;
+    for (unsigned i = 0; i < count; ++i) {
+        results[i] = command_in_transaction(requests[i], &lost);
+        if (lost || sqlite3_get_autocommit(g_writer) || !results[i]) {
+            /* An interrupted DML statement can roll back the whole transaction.
+             * No COMMIT has been attempted. Use serial execution only after a
+             * confirmed rollback, so an innocent neighbour can still commit. */
+            if (sqlite3_get_autocommit(g_writer) ||
+                sqlite3_exec(g_writer, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK) {
+                for (unsigned j = 0; j <= i; ++j) {
+                    free(results[j]);
+                    results[j] = NULL;
+                }
+                goto unlock;
+            }
+            goto failed;
+        }
+    }
+    if (!exec_simple_sql(g_writer, "COMMIT", err, sizeof(err)))
+        goto failed;
+    outcome = RF_GROUP_COMMITTED;
+    goto unlock;
+failed:
+    if (!*err)
+        snprintf(err, sizeof(err), "transaction interrupted: %s", sqlite3_errmsg(g_writer));
+    if (!sqlite3_get_autocommit(g_writer))
+        sqlite3_exec(g_writer, "ROLLBACK", NULL, NULL, NULL);
+    for (unsigned i = 0; i < count; ++i) {
+        /* Even a provisional conflict can depend on a member that rolled back. */
+        free(results[i]);
+        results[i] = make_error_json("group commit failed: %s", err);
+    }
+    outcome = RF_GROUP_FAILED;
+unlock:
+    release_writer();
+done:
+    for (unsigned i = 0; i < count; ++i)
+        if (requests[i])
+            json_free(requests[i]);
+    return outcome;
 }

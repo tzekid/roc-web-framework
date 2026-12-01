@@ -147,11 +147,11 @@ pub const Stream = extern struct {
     _pad: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
 
     fn getState(self: *const Stream) StreamState {
-        return @fromBackingInt(@intCast(self.state));
+        return @enumFromInt(self.state);
     }
 
     fn setState(self: *Stream, st: StreamState) void {
-        self.state = @backingInt(st);
+        self.state = @intFromEnum(st);
     }
 };
 
@@ -400,7 +400,7 @@ fn recordQueueAge(s: *Scheduler, age_ms: u64) void {
 }
 
 fn recordDropInternal(s: *Scheduler, reason: DropReason) void {
-    const idx = @backingInt(reason);
+    const idx = @intFromEnum(reason);
     s.metrics.drops[idx] += 1;
     syncGlobalArrayWord(s, "drops", idx, s.metrics.drops[idx]);
 }
@@ -704,13 +704,13 @@ fn parkRevision(s: *Scheduler, st: *Stream, snap_epoch: u64, wait_ms: u32, cur_e
         } else {
             st.setState(.idle);
         }
-        return .{ .kind = @backingInt(PullActionKind.rewake_now), .timer_ms = 0 };
+        return .{ .kind = @intFromEnum(PullActionKind.rewake_now), .timer_ms = 0 };
     }
     revListPush(s, st, snap_epoch);
     var hb: u32 = if (wait_ms > 0) wait_ms else s.default_rev_hb_ms;
     if (hb > s.max_rev_hb_ms) hb = s.max_rev_hb_ms;
     if (hb == 0) hb = 1;
-    return .{ .kind = @backingInt(PullActionKind.start_rev_wait), .timer_ms = hb };
+    return .{ .kind = @intFromEnum(PullActionKind.start_rev_wait), .timer_ms = hb };
 }
 
 pub export fn rf_sched_park_after_data(s: *Scheduler, st: *Stream, snap_epoch: u64, wait_ms: u32, cur_epoch: u64, now_ms: u64) callconv(.c) PullAction {
@@ -732,37 +732,37 @@ pub export fn rf_sched_stream_on_pull_result(
     if (st.admitted == 0 or st.getState() != .pulling) {
         s.metrics.late_completions_total += 1;
         syncGlobalWord(s, "late_completions_total", s.metrics.late_completions_total);
-        return .{ .kind = @backingInt(PullActionKind.drop_late), .timer_ms = 0 };
+        return .{ .kind = @intFromEnum(PullActionKind.drop_late), .timer_ms = 0 };
     }
 
     const res: PullResult = std.enums.fromInt(PullResult, pull_result) orelse .err;
     switch (res) {
         .data => {
             st.setState(.idle);
-            return .{ .kind = @backingInt(PullActionKind.emit_data), .timer_ms = 0 };
+            return .{ .kind = @intFromEnum(PullActionKind.emit_data), .timer_ms = 0 };
         },
         .wait => {
             const delay: u32 = if (wait_ms > 0) wait_ms else 1;
             st.setState(.waiting_timer);
             s.active_timer_waiters += 1;
-            return .{ .kind = @backingInt(PullActionKind.start_timer), .timer_ms = delay };
+            return .{ .kind = @intFromEnum(PullActionKind.start_timer), .timer_ms = delay };
         },
         .wait_revision => return parkRevision(s, st, snap_epoch, wait_ms, cur_epoch, now_ms),
         .end => {
             st.setState(.eof);
-            return .{ .kind = @backingInt(PullActionKind.emit_eof), .timer_ms = 0 };
+            return .{ .kind = @intFromEnum(PullActionKind.emit_eof), .timer_ms = 0 };
         },
         .err => {
             st.setState(.idle);
             recordDropInternal(s, .producer_error);
-            return .{ .kind = @backingInt(PullActionKind.fail_error), .timer_ms = 0 };
+            return .{ .kind = @intFromEnum(PullActionKind.fail_error), .timer_ms = 0 };
         },
     }
 }
 
 pub export fn rf_sched_stream_on_timer(s: *Scheduler, st: *Stream, now_ms: u64) callconv(.c) u32 {
     if (st.admitted == 0) {
-        return @backingInt(TimerAction.ignore);
+        return @intFromEnum(TimerAction.ignore);
     }
     switch (st.getState()) {
         .waiting_timer => {
@@ -770,10 +770,10 @@ pub export fn rf_sched_stream_on_timer(s: *Scheduler, st: *Stream, now_ms: u64) 
             s.active_timer_waiters -= 1;
             if (s.pool_stopped != 0) {
                 st.setState(.idle);
-                return @backingInt(TimerAction.ignore);
+                return @intFromEnum(TimerAction.ignore);
             }
             pullQueuePush(s, st, now_ms);
-            return @backingInt(TimerAction.enqueued);
+            return @intFromEnum(TimerAction.enqueued);
         },
         .waiting_rev => {
             revListUnlink(s, st);
@@ -781,12 +781,12 @@ pub export fn rf_sched_stream_on_timer(s: *Scheduler, st: *Stream, now_ms: u64) 
             syncGlobalWord(s, "rev_heartbeats_total", s.metrics.rev_heartbeats_total);
             if (s.pool_stopped != 0) {
                 st.setState(.idle);
-                return @backingInt(TimerAction.ignore);
+                return @intFromEnum(TimerAction.ignore);
             }
             pullQueuePush(s, st, now_ms);
-            return @backingInt(TimerAction.enqueued);
+            return @intFromEnum(TimerAction.enqueued);
         },
-        else => return @backingInt(TimerAction.ignore),
+        else => return @intFromEnum(TimerAction.ignore),
     }
 }
 
@@ -993,7 +993,7 @@ pub export fn rf_sched_format_metrics(
     // Finite-enum drops
     w.writeBytes("# TYPE roc_web_transport_drops counter\n");
     inline for (@typeInfo(DropReason).@"enum".field_values) |v| {
-        const reason: DropReason = @fromBackingInt(@intCast(v));
+        const reason: DropReason = @enumFromInt(v);
         w.writeBytes("roc_web_transport_drops_total{reason=\"");
         w.writeBytes(reason.label());
         w.writeBytes("\"} ");
@@ -1313,12 +1313,12 @@ fn runOneSeed(seed: u64) !void {
         if (step == shutdown_step) {
             rf_sched_begin_shutdown(&world.sched);
             // Verify new connections & handler jobs are strictly rejected during shutdown.
-            const prev_drops = world.sched.metrics.drops[@backingInt(DropReason.shutting_down)];
+            const prev_drops = world.sched.metrics.drops[@intFromEnum(DropReason.shutting_down)];
             try std.testing.expectEqual(@as(u8, 0), rf_sched_admit_conn(&world.sched));
             try std.testing.expectEqual(@as(u8, 0), rf_sched_admit_handler_job(&world.sched));
             try std.testing.expectEqual(
                 prev_drops + 2,
-                world.sched.metrics.drops[@backingInt(DropReason.shutting_down)],
+                world.sched.metrics.drops[@intFromEnum(DropReason.shutting_down)],
             );
         }
 
@@ -1413,14 +1413,14 @@ fn runOneSeed(seed: u64) !void {
                     if (ss.has_inflight_pull) {
                         ss.has_inflight_pull = false;
                         const pr: u32 = switch (rng.uintLessThan(u8, 10)) {
-                            0, 1, 2 => @backingInt(PullResult.data),
-                            3, 4 => @backingInt(PullResult.wait),
-                            5, 6, 7 => @backingInt(PullResult.wait_revision),
-                            8 => @backingInt(PullResult.end),
-                            else => @backingInt(PullResult.err),
+                            0, 1, 2 => @intFromEnum(PullResult.data),
+                            3, 4 => @intFromEnum(PullResult.wait),
+                            5, 6, 7 => @intFromEnum(PullResult.wait_revision),
+                            8 => @intFromEnum(PullResult.end),
+                            else => @intFromEnum(PullResult.err),
                         };
                         // Optionally inject a commit BEFORE registration to exercise lost-wake race!
-                        if (pr == @backingInt(PullResult.wait_revision) and rng.uintLessThan(u8, 3) == 0) {
+                        if (pr == @intFromEnum(PullResult.wait_revision) and rng.uintLessThan(u8, 3) == 0) {
                             world.epoch += 1;
                         }
                         const wait_ms = rng.intRangeAtMost(u32, 0, 500);
@@ -1436,9 +1436,9 @@ fn runOneSeed(seed: u64) !void {
                             world.now_ms,
                         );
                         if (!was_alive) {
-                            try std.testing.expectEqual(@backingInt(PullActionKind.drop_late), act.kind);
+                            try std.testing.expectEqual(@intFromEnum(PullActionKind.drop_late), act.kind);
                         } else {
-                            switch (@as(PullActionKind, @fromBackingInt(@intCast(act.kind)))) {
+                            switch (@as(PullActionKind, @enumFromInt(act.kind))) {
                                 .emit_data => {
                                     // Immediately request next pull or simulate backpressure.
                                     if (rng.uintLessThan(u8, 4) != 0) {
@@ -1512,11 +1512,11 @@ fn runOneSeed(seed: u64) !void {
                     ss.timer_is_rev = false;
                     world.open_timers -= 1;
                     const ta = rf_sched_stream_on_timer(&world.sched, &ss.node, world.now_ms);
-                    try std.testing.expectEqual(@backingInt(TimerAction.enqueued), ta);
+                    try std.testing.expectEqual(@intFromEnum(TimerAction.enqueued), ta);
                 } else {
                     // Spurious / stale timer fire MUST be safely ignored!
                     const ta = rf_sched_stream_on_timer(&world.sched, &ss.node, world.now_ms);
-                    try std.testing.expectEqual(@backingInt(TimerAction.ignore), ta);
+                    try std.testing.expectEqual(@intFromEnum(TimerAction.ignore), ta);
                 }
             },
             9 => {
@@ -1570,13 +1570,13 @@ fn runOneSeed(seed: u64) !void {
             const act = rf_sched_stream_on_pull_result(
                 &world.sched,
                 &ss.node,
-                @backingInt(PullResult.data),
+                @intFromEnum(PullResult.data),
                 ss.pull_snap_epoch,
                 0,
                 world.epoch,
                 world.now_ms,
             );
-            try std.testing.expectEqual(@backingInt(PullActionKind.drop_late), act.kind);
+            try std.testing.expectEqual(@intFromEnum(PullActionKind.drop_late), act.kind);
         }
     }
     while (world.orphaned_pulls > 0) {
@@ -1654,13 +1654,13 @@ test "lost-wake race, FIFO fairness, timer isolation, and OpenMetrics formatting
     const act1 = rf_sched_stream_on_pull_result(
         &s,
         &st_rev,
-        @backingInt(PullResult.wait_revision),
+        @intFromEnum(PullResult.wait_revision),
         5,
         30_000,
         6,
         112,
     );
-    try std.testing.expectEqual(@backingInt(PullActionKind.rewake_now), act1.kind);
+    try std.testing.expectEqual(@intFromEnum(PullActionKind.rewake_now), act1.kind);
     try std.testing.expectEqual(StreamState.queued, st_rev.getState());
     try std.testing.expectEqual(@as(u64, 1), s.metrics.rev_immediate_rewakes_total);
 
@@ -1671,15 +1671,15 @@ test "lost-wake race, FIFO fairness, timer isolation, and OpenMetrics formatting
     try std.testing.expectEqual(@as(u8, 1), rf_sched_admit_pull_job(&s, &st_timer));
 
     // st_timer parks on RF_WAIT(500ms); st_rev parks on RF_WAIT_REVISION(epoch=6).
-    const act_t = rf_sched_stream_on_pull_result(&s, &st_timer, @backingInt(PullResult.wait), 0, 500, 6, 115);
-    try std.testing.expectEqual(@backingInt(PullActionKind.start_timer), act_t.kind);
+    const act_t = rf_sched_stream_on_pull_result(&s, &st_timer, @intFromEnum(PullResult.wait), 0, 500, 6, 115);
+    try std.testing.expectEqual(@intFromEnum(PullActionKind.start_timer), act_t.kind);
     try std.testing.expectEqual(@as(u32, 500), act_t.timer_ms);
 
     try std.testing.expectEqual(@as(u8, 1), rf_sched_pop_ready_pull(&s, 115, &popped));
     try std.testing.expectEqual(&st_rev, popped.?);
     try std.testing.expectEqual(@as(u8, 1), rf_sched_admit_pull_job(&s, &st_rev));
-    const act_r = rf_sched_stream_on_pull_result(&s, &st_rev, @backingInt(PullResult.wait_revision), 6, 0, 6, 120);
-    try std.testing.expectEqual(@backingInt(PullActionKind.start_rev_wait), act_r.kind);
+    const act_r = rf_sched_stream_on_pull_result(&s, &st_rev, @intFromEnum(PullResult.wait_revision), 6, 0, 6, 120);
+    try std.testing.expectEqual(@intFromEnum(PullActionKind.start_rev_wait), act_r.kind);
     try std.testing.expectEqual(@as(u32, 30_000), act_r.timer_ms);
 
     // Commit advances epoch to 7 -> wakes ONLY st_rev, NEVER st_timer!

@@ -58,20 +58,25 @@ def exercise(binary):
                 lock.execute("BEGIN IMMEDIATE")
                 writers = []
                 try:
-                    for i in range(6):
-                        writers.append(pool.submit(submit, i))
-                    deadline = time.monotonic() + 2
-                    while time.monotonic() < deadline:
-                        metrics = request(port, "/metrics")[1]
-                        m = re.search(
-                            rb'roc_web_writer_queue_depth\{lane="interactive"\} (\d+)',
-                            metrics,
-                        )
-                        if m and int(m[1]) >= 5:
-                            break
-                        time.sleep(0.005)
-                    else:
-                        raise AssertionError("Write queue did not fill behind the lock")
+                    # Put exactly one command in the SQLite busy handler before
+                    # filling the queue. Otherwise the first dequeue can take a
+                    # group and the expected five queued commands never exist.
+                    writers.append(pool.submit(submit, 0))
+                    assert sent[0].wait(1)
+                    for expected, indices in ((0, range(1, 6)), (1, ())):
+                        deadline = time.monotonic() + 2
+                        while time.monotonic() < deadline:
+                            metrics = request(port, "/metrics")[1]
+                            def metric(name):
+                                m = re.search(rb'roc_web_writer_' + name + rb'\{lane="interactive"\} (\d+)', metrics)
+                                return int(m[1]) if m else -1
+                            if metric(b"queue_high_water") >= 1 and (metric(b"queue_depth") == 0 if expected == 0 else metric(b"queue_depth") >= expected):
+                                break
+                            time.sleep(0.005)
+                        else:
+                            raise AssertionError(f"Writer queue did not reach depth {expected}")
+                        for i in indices:
+                            writers.append(pool.submit(submit, i))
                     for i in range(6, len(sent)):
                         writers.append(pool.submit(submit, i))
                     for event in sent:
@@ -91,12 +96,16 @@ def exercise(binary):
                 assert all(f.result(timeout=5) == 303 for f in writers)
             persisted = request(port, "/", READER)[1]
             assert persisted.count(b"queued-") == len(sent)
+            metric = re.search(rb"roc_web_writer_grouped_commands_total (\d+)", request(port, "/metrics")[1])
+            grouped = int(metric[1]) if metric else 0
+            assert not immediate or grouped >= 2, grouped
             print(
                 json.dumps(
                     {
                         "read_completed_while_writer_locked": immediate,
                         "probe_ms": round(elapsed * 1000, 2),
                         "committed_after_unlock": len(sent),
+                        "commands_in_group_commits": grouped,
                     }
                 ),
                 flush=True,

@@ -26,39 +26,47 @@ import (
 )
 
 type result struct {
-	seq            int
-	offsetNs       int64
-	latency        time.Duration
-	pacerDelay     time.Duration
-	launchDelay    time.Duration
-	sendDelay      time.Duration
-	connWait       time.Duration
-	ttfb           time.Duration
-	httpRTT        time.Duration
-	inFlightAtSend int32
-	status         int
-	write          bool
-	connReused     bool
+	seq             int
+	offsetNs        int64
+	scheduledUnixNs int64
+	startUnixNs     int64
+	endUnixNs       int64
+	latency         time.Duration
+	pacerDelay      time.Duration
+	launchDelay     time.Duration
+	sendDelay       time.Duration
+	connWait        time.Duration
+	ttfb            time.Duration
+	httpRTT         time.Duration
+	inFlightAtSend  int32
+	status          int
+	write           bool
+	connReused      bool
 }
 
 type sampleRecord struct {
-	Seq            int     `json:"seq"`
-	Method         string  `json:"method"`
-	OffsetMs       float64 `json:"offset_ms"`
-	Status         int     `json:"status"`
-	TotalMs        float64 `json:"total_ms"`
-	PacerDelayMs   float64 `json:"pacer_delay_ms"`
-	LaunchDelayMs  float64 `json:"launch_delay_ms"`
-	SendDelayMs    float64 `json:"send_delay_ms"`
-	ConnWaitMs     float64 `json:"conn_wait_ms"`
-	TTFBMs         float64 `json:"ttfb_ms"`
-	HTTPRTTMs      float64 `json:"http_rtt_ms"`
-	ConnReused     bool    `json:"conn_reused"`
-	InFlightAtSend int32   `json:"in_flight_at_send"`
+	Seq             int     `json:"seq"`
+	Method          string  `json:"method"`
+	OffsetMs        float64 `json:"offset_ms"`
+	ScheduledUnixNs int64   `json:"scheduled_unix_ns"`
+	StartUnixNs     int64   `json:"start_unix_ns"`
+	EndUnixNs       int64   `json:"end_unix_ns"`
+	Status          int     `json:"status"`
+	TotalMs         float64 `json:"total_ms"`
+	PacerDelayMs    float64 `json:"pacer_delay_ms"`
+	LaunchDelayMs   float64 `json:"launch_delay_ms"`
+	SendDelayMs     float64 `json:"send_delay_ms"`
+	ConnWaitMs      float64 `json:"conn_wait_ms"`
+	TTFBMs          float64 `json:"ttfb_ms"`
+	HTTPRTTMs       float64 `json:"http_rtt_ms"`
+	ConnReused      bool    `json:"conn_reused"`
+	InFlightAtSend  int32   `json:"in_flight_at_send"`
 }
 
 type windowSummary struct {
 	Second       int     `json:"second"`
+	StartUnixNs  int64   `json:"start_unix_ns"`
+	EndUnixNs    int64   `json:"end_unix_ns"`
 	Count        int     `json:"count"`
 	Reads        int     `json:"reads"`
 	Writes       int     `json:"writes"`
@@ -436,19 +444,22 @@ func toSampleRecord(r result) sampleRecord {
 		method = "POST"
 	}
 	return sampleRecord{
-		Seq:            r.seq,
-		Method:         method,
-		OffsetMs:       roundMs(float64(r.offsetNs) / 1e6),
-		Status:         r.status,
-		TotalMs:        roundMs(durationMs(r.latency)),
-		PacerDelayMs:   roundMs(durationMs(r.pacerDelay)),
-		LaunchDelayMs:  roundMs(durationMs(r.launchDelay)),
-		SendDelayMs:    roundMs(durationMs(r.sendDelay)),
-		ConnWaitMs:     roundMs(durationMs(r.connWait)),
-		TTFBMs:         roundMs(durationMs(r.ttfb)),
-		HTTPRTTMs:      roundMs(durationMs(r.httpRTT)),
-		ConnReused:     r.connReused,
-		InFlightAtSend: r.inFlightAtSend,
+		Seq:             r.seq,
+		Method:          method,
+		OffsetMs:        roundMs(float64(r.offsetNs) / 1e6),
+		ScheduledUnixNs: r.scheduledUnixNs,
+		StartUnixNs:     r.startUnixNs,
+		EndUnixNs:       r.endUnixNs,
+		Status:          r.status,
+		TotalMs:         roundMs(durationMs(r.latency)),
+		PacerDelayMs:    roundMs(durationMs(r.pacerDelay)),
+		LaunchDelayMs:   roundMs(durationMs(r.launchDelay)),
+		SendDelayMs:     roundMs(durationMs(r.sendDelay)),
+		ConnWaitMs:      roundMs(durationMs(r.connWait)),
+		TTFBMs:          roundMs(durationMs(r.ttfb)),
+		HTTPRTTMs:       roundMs(durationMs(r.httpRTT)),
+		ConnReused:      r.connReused,
+		InFlightAtSend:  r.inFlightAtSend,
 	}
 }
 
@@ -606,7 +617,7 @@ func buildRuntimeCorrelation(pre, post metricsSnapshot, dbLive, walLive, shmLive
 	extraStorage := map[string]any{}
 	extraKeys := make([]string, 0)
 	for k := range post.raw {
-		if strings.HasPrefix(k, "roc_web_checkpoint_") || strings.HasPrefix(k, "roc_web_storage_") || strings.Contains(k, "writer_batch") || strings.Contains(k, "writer_commit") {
+		if strings.HasPrefix(k, "roc_web_checkpoint_") || strings.HasPrefix(k, "roc_web_storage_") || strings.Contains(k, "writer_batch") || strings.Contains(k, "writer_commit") || strings.Contains(k, "writer_group") {
 			extraKeys = append(extraKeys, k)
 		}
 	}
@@ -619,8 +630,10 @@ func buildRuntimeCorrelation(pre, post metricsSnapshot, dbLive, walLive, shmLive
 	}
 
 	out := map[string]any{
-		"writer_interactive": laneSummary("interactive"),
-		"writer_ingest":      laneSummary("ingest"),
+		"writer_interactive":          laneSummary("interactive"),
+		"writer_ingest":               laneSummary("ingest"),
+		"writer_relief_workers_total": post.raw["roc_web_writer_relief_workers_total"],
+		"writer_relief_workers_delta": metricDelta(post.raw, pre.raw, "roc_web_writer_relief_workers_total"),
 		"transport": map[string]any{
 			"jobs_high_water":                 post.raw["roc_web_transport_jobs_high_water"],
 			"connections_high_water":          post.raw["roc_web_transport_connections_high_water"],
@@ -776,6 +789,7 @@ func main() {
 	total := *rate * (*duration)
 	observed := make(chan result, total)
 	var start time.Time
+	var windowStartUnixNs int64
 	execute := func(seq int, scheduled time.Time, dispatched time.Time, record bool) {
 		goroutineStart := time.Now()
 		write := seq%10 == 0
@@ -849,20 +863,24 @@ func main() {
 			if !firstByteAt.IsZero() && firstByteAt.After(reqStart) {
 				ttfb = firstByteAt.Sub(reqStart)
 			}
+			schedOffsetNs := scheduled.Sub(start).Nanoseconds()
 			observed <- result{
-				seq:            seq,
-				offsetNs:       scheduled.Sub(start).Nanoseconds(),
-				latency:        doneAt.Sub(scheduled),
-				pacerDelay:     dispatched.Sub(scheduled),
-				launchDelay:    goroutineStart.Sub(scheduled),
-				sendDelay:      reqStart.Sub(scheduled),
-				connWait:       connWait,
-				ttfb:           ttfb,
-				httpRTT:        doneAt.Sub(reqStart),
-				inFlightAtSend: curInFlight,
-				status:         status,
-				write:          write,
-				connReused:     connReused,
+				seq:             seq,
+				offsetNs:        schedOffsetNs,
+				scheduledUnixNs: windowStartUnixNs + schedOffsetNs,
+				startUnixNs:     windowStartUnixNs + reqStart.Sub(start).Nanoseconds(),
+				endUnixNs:       windowStartUnixNs + doneAt.Sub(start).Nanoseconds(),
+				latency:         doneAt.Sub(scheduled),
+				pacerDelay:      dispatched.Sub(scheduled),
+				launchDelay:     goroutineStart.Sub(scheduled),
+				sendDelay:       reqStart.Sub(scheduled),
+				connWait:        connWait,
+				ttfb:            ttfb,
+				httpRTT:         doneAt.Sub(reqStart),
+				inFlightAtSend:  curInFlight,
+				status:          status,
+				write:           write,
+				connReused:      connReused,
 			}
 		} else if write && status != 303 {
 			panic(fmt.Sprintf("warmup write %d returned HTTP %d (expected 303)", seq, status))
@@ -874,6 +892,7 @@ func main() {
 	}
 	preMetrics := fetchMetrics(&client, address)
 	start = time.Now()
+	windowStartUnixNs = start.UnixNano()
 	for i := 0; i < total; i++ {
 		scheduled := start.Add(time.Duration(int64(time.Second) * int64(i) / int64(*rate)))
 		if wait := time.Until(scheduled); wait > 0 {
@@ -891,6 +910,7 @@ func main() {
 		time.Sleep(rem)
 	}
 	elapsed := time.Since(start)
+	windowEndUnixNs := windowStartUnixNs + elapsed.Nanoseconds()
 	close(observed)
 	client.CloseIdleConnections()
 	postMetrics := fetchMetrics(&client, address)
@@ -981,8 +1001,15 @@ func main() {
 	windowSummaries := make([]windowSummary, winCount)
 	for i := 0; i < winCount; i++ {
 		wb := &windows[i]
+		winStart := windowStartUnixNs + int64(i)*int64(time.Second)
+		winEnd := winStart + int64(time.Second)
+		if i == winCount-1 && windowEndUnixNs > winEnd {
+			winEnd = windowEndUnixNs
+		}
 		windowSummaries[i] = windowSummary{
 			Second:       i,
+			StartUnixNs:  winStart,
+			EndUnixNs:    winEnd,
 			Count:        wb.count,
 			Reads:        wb.readCount,
 			Writes:       wb.writeCount,
@@ -1042,7 +1069,7 @@ func main() {
 		return map[string]float64{"p50_ms": get(.5), "p95_ms": get(.95), "p99_ms": get(.99), "p999_ms": get(.999)}
 	}
 	receipt := map[string]any{
-		"window_start_unix_ns": start.UnixNano(), "window_end_unix_ns": start.Add(elapsed).UnixNano(),
+		"window_start_unix_ns": windowStartUnixNs, "window_end_unix_ns": windowEndUnixNs,
 		"profile":                               fmt.Sprintf("approval queue, 90%% HTML reads and 10%% authenticated multipart writes, %s SQLite durability, 100 warm rows", syncMode),
 		"loopback_only":                         "127.0.0.1",
 		"sqlite_synchronous":                    syncMode,

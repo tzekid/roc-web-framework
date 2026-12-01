@@ -42,7 +42,13 @@ extern "C" {
  */
 char *rf_storage(const char *operation, const char *json);
 
-/* Release a response string returned by rf_storage(). */
+#define RF_STORAGE_COMMAND_GROUP_MAX 8u
+enum { RF_GROUP_UNAVAILABLE, RF_GROUP_COMMITTED, RF_GROUP_FAILED };
+/* UNAVAILABLE: no member committed and no COMMIT was attempted. Run serially.
+ * Other outcomes resolve the entire list. Never resubmit on a commit error. */
+int rf_storage_command_group(const char *const *payloads, char **results, unsigned count);
+
+/* Release a response returned by either storage entry point. */
 void rf_storage_free(char *ptr);
 
 /*

@@ -23,7 +23,7 @@ platform "roc-web-framework"
 		"rf_roc_configure": Host.configure!,
 		"rf_roc_digest": Host.digest!,
 		"rf_roc_equal": Host.secret_matches!,
-
+		"rf_roc_feed_lookup": Host.feed_lookup!,
 		"rf_roc_file": Host.file!,
 		"rf_roc_hex": Host.hex!,
 		"rf_roc_log": Host.log!,

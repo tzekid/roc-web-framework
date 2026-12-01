@@ -27,7 +27,19 @@ Host := [].{
 	drop_job! : Job => {}
 	drop_job! = |_job| {}
 
+	FeedHit : {
+		hit : Bool,
+		status : Str,
+		event : Str,
+		next_epoch : Str,
+		next_revision : I64,
+		has_events : Bool,
+		has_more : Bool,
+		data : Str,
+	}
+
 	perform! : Str, Str => Str
+	feed_lookup! : Str, Str, Str, I64, I64 => FeedHit
 	log! : Str => {}
 	stream! : Sse.Source => {}
 	file! : Str => {}

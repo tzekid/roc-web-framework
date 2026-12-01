@@ -168,6 +168,8 @@ typedef struct {
     uv_thread_t *threads;
     unsigned thread_count;
     unsigned thread_limit;
+    unsigned base_threads;
+    unsigned executing;
     unsigned waiting_writers;
     bool initialized;
     bool stopping;

@@ -466,7 +466,7 @@ func scrapeTransportMetrics(client *http.Client, baseURL string) map[string]floa
 			continue
 		}
 		key := fields[0]
-		if wanted[key] || strings.HasPrefix(key, "roc_web_writer_") || strings.HasPrefix(key, "roc_web_transport_drops_total{") {
+		if wanted[key] || strings.HasPrefix(key, "roc_web_writer_") || strings.HasPrefix(key, "roc_web_checkpoint_") || strings.HasPrefix(key, "roc_web_transport_drops_total{") {
 			if val, err := strconv.ParseFloat(fields[1], 64); err == nil {
 				if wanted[key] || val > 0 || strings.HasPrefix(key, "roc_web_writer_") {
 					out[key] = val
@@ -681,6 +681,25 @@ func runSSEStream(
 			return
 		}
 	}
+}
+
+// Sample only at the workload boundaries so client instrumentation does not
+// interrupt frame parsing. CPU covers the writers and all local subscribers.
+type clientUsage struct {
+	cpuSeconds float64
+	allocated  uint64
+	gcCount    uint32
+	pauseNs    uint64
+}
+
+func sampleClientUsage() clientUsage {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		panic(err)
+	}
+	return clientUsage{float64(ru.Utime.Sec+ru.Stime.Sec) + float64(ru.Utime.Usec+ru.Stime.Usec)/1e6, m.TotalAlloc, m.NumGC, m.PauseTotalNs}
 }
 
 func main() {
@@ -987,6 +1006,7 @@ func main() {
 		}
 	}
 
+	clientBefore := sampleClientUsage()
 	start := time.Now()
 	var writeWg sync.WaitGroup
 
@@ -1128,6 +1148,7 @@ func main() {
 		time.Sleep(20 * time.Millisecond)
 	}
 	drainElapsed := time.Since(drainStart)
+	clientAfter := sampleClientUsage()
 
 	survivedStreams := 0
 	caughtUpStreams := 0
@@ -1394,6 +1415,11 @@ func main() {
 		"write_stages": stageMetrics,
 		"per_revision_fanout": map[string]any{"first_subscriber_ms": quantiles(firstReceipt), "last_subscriber_ms": quantiles(lastReceipt),
 			"first_to_last_ms": quantiles(spread), "incomplete_revisions": incompleteRevisions, "receipts_before_postcommit_stamp": negativeReceipts},
+		"client_during_workload": map[string]any{
+			"cpu_seconds":       round3(clientAfter.cpuSeconds - clientBefore.cpuSeconds),
+			"allocated_bytes":   clientAfter.allocated - clientBefore.allocated,
+			"gc_count":          clientAfter.gcCount - clientBefore.gcCount,
+			"gc_pause_total_ms": float64(clientAfter.pauseNs-clientBefore.pauseNs) / 1e6},
 		"projection_mode":                       projectionMode,
 		"shared_projection_requested":           *shared,
 		"loopback_only":                         "127.0.0.1",

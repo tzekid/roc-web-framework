@@ -316,6 +316,44 @@ extern fn rf_view([*:0]const u8, [*:0]const u8) ?[*:0]u8;
 extern fn rf_view_shutdown() void;
 extern fn rf_inbound_effect([*:0]const u8, [*:0]const u8) ?[*:0]u8;
 extern fn rf_feed_call_scoped(u64, [*:0]const u8, [*:0]const u8) ?[*:0]u8;
+const FeedLookupResult = @typeInfo(@TypeOf(abi.rf_roc_feed_lookup)).@"fn".return_type.?;
+const FeedHitView = extern struct {
+    status: [*]const u8,
+    status_len: usize,
+    event: [*]const u8,
+    event_len: usize,
+    next_epoch: [*]const u8,
+    next_epoch_len: usize,
+    data: [*]const u8,
+    data_len: usize,
+    next_revision: i64,
+    has_events: u8,
+    has_more: u8,
+};
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@offsetOf(FeedHitView, "status") != 0) @compileError("FeedHitView.status offset mismatch");
+        if (@offsetOf(FeedHitView, "data") != 48) @compileError("FeedHitView.data offset mismatch");
+        if (@offsetOf(FeedHitView, "next_revision") != 64) @compileError("FeedHitView.next_revision offset mismatch");
+        if (@offsetOf(FeedHitView, "has_events") != 72) @compileError("FeedHitView.has_events offset mismatch");
+        if (@offsetOf(FeedHitView, "has_more") != 73) @compileError("FeedHitView.has_more offset mismatch");
+        if (@sizeOf(FeedHitView) != 80) @compileError("FeedHitView size mismatch");
+    }
+}
+const FeedHitCopyFn = *const fn (*const FeedHitView, ?*anyopaque) callconv(.c) c_int;
+extern fn rf_feed_hit_scoped(
+    u64,
+    ?[*]const u8,
+    usize,
+    ?[*]const u8,
+    usize,
+    ?[*]const u8,
+    usize,
+    i64,
+    i64,
+    FeedHitCopyFn,
+    ?*anyopaque,
+) callconv(.c) c_int;
 extern fn rf_feed_on_commit() void;
 extern fn rf_feed_invalidate() void;
 extern fn rf_feed_shutdown() void;
@@ -470,6 +508,79 @@ export fn rf_roc_perform(operation: abi.RocStr, argument: abi.RocStr) callconv(.
     defer operation.decref(&host);
     defer argument.decref(&host);
     return perform(operation.asSlice(), argument.asSlice()) catch abi.RocStr.fromSlice("{\"error\":\"invalid effect argument or allocation failure\"}", &host);
+}
+
+fn feedLookupMiss() FeedLookupResult {
+    return .{
+        .hit = false,
+        .status = .empty(),
+        .event = .empty(),
+        .next_epoch = .empty(),
+        .next_revision = 0,
+        .has_events = false,
+        .has_more = false,
+        .data = .empty(),
+    };
+}
+
+fn copyFeedHit(view: *const FeedHitView, raw_ctx: ?*anyopaque) callconv(.c) c_int {
+    const out: *FeedLookupResult = @ptrCast(@alignCast(raw_ctx orelse return 0));
+    const status = if (view.status_len == 0) "" else view.status[0..view.status_len];
+    const event = if (view.event_len == 0) "" else view.event[0..view.event_len];
+    const next_epoch = if (view.next_epoch_len == 0) "" else view.next_epoch[0..view.next_epoch_len];
+    const data = if (view.data_len == 0) "" else view.data[0..view.data_len];
+    out.* = .{
+        .hit = true,
+        .status = .fromSlice(status, &host),
+        .event = .fromSlice(event, &host),
+        .next_epoch = .fromSlice(next_epoch, &host),
+        .next_revision = view.next_revision,
+        .has_events = view.has_events != 0,
+        .has_more = view.has_more != 0,
+        .data = .fromSlice(data, &host),
+    };
+    return 1;
+}
+
+export fn rf_roc_feed_lookup(
+    topic: abi.RocStr,
+    projection: abi.RocStr,
+    epoch: abi.RocStr,
+    after_revision: i64,
+    limit: i64,
+) callconv(.c) FeedLookupResult {
+    defer topic.decref(&host);
+    defer projection.decref(&host);
+    defer epoch.decref(&host);
+    if (rehearsing) return feedLookupMiss();
+    const topic_slice = topic.asSlice();
+    const projection_slice = projection.asSlice();
+    const epoch_slice = epoch.asSlice();
+    if (topic_slice.len == 0 or topic_slice.len > 256 or
+        projection_slice.len == 0 or projection_slice.len > 256 or
+        epoch_slice.len > 256 or
+        after_revision < 0 or limit < 1 or limit > 65536)
+    {
+        return feedLookupMiss();
+    }
+    var out = feedLookupMiss();
+    const generation: u64 = if (lease_context) |scope| scope.generation else 0;
+    if (rf_feed_hit_scoped(
+        generation,
+        topic_slice.ptr,
+        topic_slice.len,
+        projection_slice.ptr,
+        projection_slice.len,
+        if (epoch_slice.len == 0) null else epoch_slice.ptr,
+        epoch_slice.len,
+        after_revision,
+        limit,
+        &copyFeedHit,
+        &out,
+    ) != 0) {
+        return out;
+    }
+    return feedLookupMiss();
 }
 
 fn validHead(req: *const Request) bool {

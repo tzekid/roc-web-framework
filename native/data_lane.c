@@ -10,6 +10,7 @@
  */
 extern int rf_http_writer_wait_begin(void);
 extern void rf_http_writer_wait_end(void);
+extern size_t rf_checkpoint_metrics_format(char *, size_t);
 
 typedef struct write_job {
   const char *op, *json;
@@ -31,6 +32,7 @@ static struct {
   queue urgent, batch;
   unsigned streak;
   unsigned borrowed_workers;
+  uint64_t groups, grouped_commands;
   int running, stop;
 } lane;
 static uv_once_t once = UV_ONCE_INIT, locks = UV_ONCE_INIT;
@@ -59,38 +61,100 @@ static void remove_job(queue *q, write_job *job) {
   q->count--;
   cur->next = NULL;
 }
+/* Selection stays FIFO within each lane, with at most four urgent dequeues
+ * before a waiting ingest. Do not pass a restore, migration, or raw exec. */
+static queue *next_queue(void) {
+  if (lane.batch.first && (!lane.urgent.first || lane.streak >= 4))
+    return &lane.batch;
+  return &lane.urgent;
+}
+static void retire(write_job *job, queue *q, char *answer, uint64_t work) {
+  q->completed++;
+  q->work_ns += work;
+  if (work > q->work_max_ns)
+    q->work_max_ns = work;
+  job->result = answer;
+  job->done = 1;
+  uv_cond_signal(&job->wake);
+}
 static void writer(void *unused) {
   (void)unused;
   uv_mutex_lock(&lane.lock);
   for (;;) {
     while (!lane.stop && !lane.urgent.first && !lane.batch.first)
       uv_cond_wait(&lane.ready, &lane.lock);
-    if (lane.stop && !lane.urgent.first && !lane.batch.first)
+    if (!lane.urgent.first && !lane.batch.first)
       break;
-    queue *q = &lane.urgent;
-    if (lane.batch.first && (!lane.urgent.first || lane.streak >= 4)) {
-      q = &lane.batch;
-      lane.streak = 0;
-    } else if (lane.streak < 4)
-      lane.streak++;
-    write_job *job = q->first;
-    remove_job(q, job);
-    job->started = 1;
-    uint64_t begin = uv_hrtime(), wait = begin - job->enqueued;
-    q->wait_ns += wait;
-    if (wait > q->wait_max_ns)
-      q->wait_max_ns = wait;
+    write_job *jobs[RF_STORAGE_COMMAND_GROUP_MAX];
+    queue *owners[RF_STORAGE_COMMAND_GROUP_MAX];
+    const char *payloads[RF_STORAGE_COMMAND_GROUP_MAX];
+    char *answers[RF_STORAGE_COMMAND_GROUP_MAX] = {0};
+    unsigned n = 0;
+    uint64_t begin = uv_hrtime();
+    while (n < RF_STORAGE_COMMAND_GROUP_MAX && (lane.urgent.first || lane.batch.first)) {
+      queue *q = next_queue();
+      write_job *job = q->first;
+      int command = !strcmp(job->op, "db.command");
+      if (n && !command)
+        break;
+      remove_job(q, job);
+      uint64_t wait = begin - job->enqueued;
+      if (wait >= 1000000000ULL) {
+        q->rejected++;
+        job->result = rejected();
+        job->done = 1;
+        uv_cond_signal(&job->wake);
+        continue;
+      }
+      if (q == &lane.batch)
+        lane.streak = 0;
+      else if (lane.streak < 4)
+        lane.streak++;
+      job->started = 1;
+      q->wait_ns += wait;
+      if (wait > q->wait_max_ns)
+        q->wait_max_ns = wait;
+      jobs[n] = job;
+      owners[n] = q;
+      payloads[n++] = job->json;
+      if (!command)
+        break;
+    }
+    if (n == 0)
+      continue;
     uv_mutex_unlock(&lane.lock);
-    char *answer = rf_storage(job->op, job->json);
-    uv_mutex_lock(&lane.lock);
-    uint64_t work = uv_hrtime() - begin;
-    q->completed++;
-    q->work_ns += work;
-    if (work > q->work_max_ns)
-      q->work_max_ns = work;
-    job->result = answer;
-    job->done = 1;
-    uv_cond_signal(&job->wake);
+    int outcome = n > 1 ? rf_storage_command_group(payloads, answers, n)
+                        : RF_GROUP_UNAVAILABLE;
+    if (outcome != RF_GROUP_UNAVAILABLE) {
+      uv_mutex_lock(&lane.lock);
+      uint64_t elapsed = uv_hrtime() - begin;
+      if (outcome == RF_GROUP_COMMITTED) {
+        lane.groups++;
+        lane.grouped_commands += n;
+      }
+      for (unsigned i = 0; i < n; i++)
+        retire(jobs[i], owners[i], answers[i], elapsed);
+      continue;
+    }
+
+    /* A declined group has no committed work. Release each caller immediately
+     * after its own transaction, respecting its original queue deadline. */
+    for (unsigned i = 0; i < n; i++) {
+      uint64_t started = uv_hrtime();
+      int expired = n > 1 && started - jobs[i]->enqueued >= 1000000000ULL;
+      char *answer = expired ? rejected() : rf_storage(jobs[i]->op, payloads[i]);
+      uv_mutex_lock(&lane.lock);
+      if (expired) {
+        owners[i]->rejected++;
+        jobs[i]->result = answer;
+        jobs[i]->done = 1;
+        uv_cond_signal(&jobs[i]->wake);
+      } else {
+        retire(jobs[i], owners[i], answer, uv_hrtime() - started);
+      }
+      if (i + 1 < n)
+        uv_mutex_unlock(&lane.lock);
+    }
   }
   uv_mutex_unlock(&lane.lock);
 }
@@ -177,9 +241,16 @@ size_t rf_writer_metrics_format(char *out, size_t cap) {
   snapshot[0] = lane.urgent;
   snapshot[1] = lane.batch;
   unsigned borrowed = lane.borrowed_workers;
+  uint64_t groups = lane.groups, grouped = lane.grouped_commands;
   uv_mutex_unlock(&lane.lock);
-  int header = snprintf(out, cap, "roc_web_writer_relief_workers_total %u\n", borrowed);
-  if (header < 0 || (size_t)header >= cap) return cap;
+  int header = snprintf(out, cap,
+                        "roc_web_writer_relief_workers_total %u\n"
+                        "roc_web_writer_groups_total "
+                        "%llu\nroc_web_writer_grouped_commands_total %llu\n",
+                        borrowed, (unsigned long long)groups,
+                        (unsigned long long)grouped);
+  if (header < 0 || (size_t)header >= cap)
+    return cap;
   size_t used = (size_t)header;
   for (unsigned i = 0; i < 2; ++i) {
     const queue *q = &snapshot[i];
@@ -204,5 +275,7 @@ size_t rf_writer_metrics_format(char *out, size_t cap) {
       used += (size_t)n;
     }
   }
-  return used;
+  size_t remaining = cap - used;
+  size_t n = rf_checkpoint_metrics_format(out + used, remaining);
+  return n < remaining ? used + n : cap;
 }

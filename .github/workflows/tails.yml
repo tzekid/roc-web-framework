@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [perf/durable-tail-study]
+    paths-ignore: ["docs/**", "bench/results/**", "README.md"]
 permissions:
   contents: read
 
@@ -24,6 +25,22 @@ jobs:
         run: |
           python web build examples/approvals/main.roc --baseline -o .build/approvals
           python web build bench/analytics/main.roc --baseline -o .build/analytics
+      - name: Exercise sync failure and power cuts on grouped writes
+        if: matrix.variant == 'candidate'
+        run: |
+          sudo apt-get install -y libuv1-dev libsqlite3-dev
+          cc -D_GNU_SOURCE -std=c11 -O2 tests/durable_batch.c native/storage.c $(pkg-config --cflags --libs sqlite3 libuv) -o .build/test-batch
+          .build/test-batch
+          cc -D_GNU_SOURCE -std=c11 -O2 -Inative tests/checkpoint_test.c $(pkg-config --cflags --libs sqlite3 libuv) -o .build/test-checkpoint
+          .build/test-checkpoint
+      - name: Verify read isolation and revision wakes on the candidate
+        if: matrix.variant == 'candidate'
+        env: {CURL: /usr/bin/curl}
+        run: |
+          python3 tests/writer_read_progress.py .build/approvals
+          python3 tests/revision_frame.py .build/analytics
+          python3 tests/feed_fast_hit.py .build/analytics
+          python3 bench/tails/test_sync_trace.py
       - uses: actions/upload-artifact@v4
         with:
           name: binaries-${{ matrix.variant }}
@@ -47,7 +64,7 @@ jobs:
         with: {name: binaries-release, path: .build/paired/release}
       - uses: actions/download-artifact@v4
         with: {name: binaries-candidate, path: .build/paired/candidate}
-      - name: Compare three pairs sequentially on the same runner
+      - name: Compare four pairs sequentially on the same runner
         env:
           WORKLOAD: ${{ matrix.workload }}
           RUNNER_ID: ${{ matrix.runner }}
@@ -56,7 +73,7 @@ jobs:
           chmod +x .build/paired/{candidate,release}/{approvals,analytics}
           go build -o ".build/paired/$WORKLOAD-meter" "bench/$WORKLOAD/main.go"
           cc -O2 -shared -fPIC -o .build/paired/sync_trace.so bench/tails/sync_trace.c -ldl -pthread
-          python3 bench/tails/paired.py "$WORKLOAD" --runner "$RUNNER_ID" --root .build/paired --output .build/observations
+          python3 bench/tails/paired.py "$WORKLOAD" --runner "$RUNNER_ID" --pairs 4 --one-untraced --root .build/paired --output .build/observations
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import os
 from pathlib import Path
 import queue
 import subprocess
@@ -16,7 +17,7 @@ def check_stream(port, protocol, encoding, directory, index):
     headers = directory / "response.headers"
     proc = subprocess.Popen(
         [
-            "curl",
+            os.environ.get("CURL", "curl"),
             protocol,
             "--compressed",
             "--no-buffer",

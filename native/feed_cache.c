@@ -4,11 +4,19 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <uv.h>
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(size_t) != 8 || offsetof(rf_feed_hit_view, next_revision) == 64, "rf_feed_hit_view layout mismatch");
+_Static_assert(sizeof(size_t) != 8 || offsetof(rf_feed_hit_view, has_events) == 72, "rf_feed_hit_view layout mismatch");
+_Static_assert(sizeof(size_t) != 8 || offsetof(rf_feed_hit_view, has_more) == 73, "rf_feed_hit_view layout mismatch");
+_Static_assert(sizeof(size_t) != 8 || sizeof(rf_feed_hit_view) == 80, "rf_feed_hit_view size mismatch");
+#endif
 
 #define FC_DEFAULT_MAX_ENTRIES 512u
 #define FC_MIN_MAX_ENTRIES 16u
@@ -560,13 +568,22 @@ typedef struct fc_entry {
 
     uint64_t commit_gen;
     uint64_t invalidation_gen;
+    int64_t next_revision;
     bool has_events;
     bool is_ok_status;
     bool has_more;
 
-    /* Pre-serialized JSON tail starting with ,"status":...}} */
-    char *json_tail;
-    size_t json_tail_len;
+    /* Canonical raw payload fields packed in `blob` (JSON formatted on demand). */
+    char *status;
+    size_t status_len;
+    char *event;
+    size_t event_len;
+    char *next_epoch;
+    size_t next_epoch_len;
+    char *data;
+    size_t data_len;
+
+    char *blob;
     size_t total_bytes;
 } fc_entry;
 
@@ -615,6 +632,7 @@ static uint64_t g_invalidation_gen = 1u;
 
 /* Counters */
 static uint64_t g_hits = 0;
+static uint64_t g_fast_hits = 0;
 static uint64_t g_misses = 0;
 static uint64_t g_singleflight_waits = 0;
 static uint64_t g_singleflight_hits = 0;
@@ -655,6 +673,19 @@ static void fc_ensure_ready(void) {
     uv_once(&g_once, fc_init_once);
 }
 
+static bool fc_validate_key(const fc_key_view *k) {
+    if (!k) return false;
+    if (!k->topic || k->topic_len == 0 || k->topic_len > RF_FEED_MAX_TOPIC_LEN) return false;
+    if (!k->projection || k->projection_len == 0 || k->projection_len > RF_FEED_MAX_PROJECTION_LEN) return false;
+    if (k->epoch_len > RF_FEED_MAX_EPOCH_LEN || (k->epoch_len > 0 && !k->epoch)) return false;
+    if (k->after_revision < 0) return false;
+    if (k->limit < 1 || k->limit > RF_FEED_MAX_LIMIT) return false;
+    if (memchr(k->topic, '\0', k->topic_len) != NULL) return false;
+    if (memchr(k->projection, '\0', k->projection_len) != NULL) return false;
+    if (k->epoch_len > 0 && memchr(k->epoch, '\0', k->epoch_len) != NULL) return false;
+    return true;
+}
+
 static bool fc_entry_matches(const fc_entry *e, const fc_key_view *k) {
     return e->generation == k->generation && e->hash == k->hash &&
            e->after_revision == k->after_revision &&
@@ -664,7 +695,7 @@ static bool fc_entry_matches(const fc_entry *e, const fc_key_view *k) {
            e->epoch_len == k->epoch_len &&
            memcmp(e->topic, k->topic, k->topic_len) == 0 &&
            memcmp(e->projection, k->projection, k->projection_len) == 0 &&
-           memcmp(e->epoch, k->epoch, k->epoch_len) == 0;
+           (k->epoch_len == 0 || memcmp(e->epoch, k->epoch, k->epoch_len) == 0);
 }
 
 static bool fc_inflight_matches(const fc_inflight *s, const fc_key_view *k) {
@@ -676,15 +707,94 @@ static bool fc_inflight_matches(const fc_inflight *s, const fc_key_view *k) {
            s->epoch_len == k->epoch_len &&
            memcmp(s->topic, k->topic, k->topic_len) == 0 &&
            memcmp(s->projection, k->projection, k->projection_len) == 0 &&
-           memcmp(s->epoch, k->epoch, k->epoch_len) == 0;
+           (k->epoch_len == 0 || memcmp(s->epoch, k->epoch, k->epoch_len) == 0);
+}
+
+static bool fc_add_size(size_t *acc, size_t add) {
+    if (add > SIZE_MAX - *acc) return false;
+    *acc += add;
+    return true;
+}
+
+static fc_entry *fc_entry_alloc(const fc_key_view *k,
+                                uint64_t commit_gen, uint64_t invalidation_gen,
+                                const char *status, size_t status_len,
+                                const char *event_name, size_t event_len,
+                                const char *next_epoch, size_t next_epoch_len,
+                                int64_t next_revision,
+                                bool has_events, bool is_ok_status, bool has_more,
+                                const char *data, size_t data_len,
+                                size_t str_bytes, size_t entry_bytes) {
+    fc_entry *e = (fc_entry *)calloc(1, sizeof(fc_entry));
+    if (!e) return NULL;
+    char *blob = (char *)malloc(str_bytes);
+    if (!blob) {
+        free(e);
+        return NULL;
+    }
+    e->blob = blob;
+    char *p = blob;
+
+    e->topic = p;
+    if (k->topic_len > 0) memcpy(p, k->topic, k->topic_len);
+    p[k->topic_len] = '\0';
+    p += k->topic_len + 1u;
+
+    e->projection = p;
+    if (k->projection_len > 0) memcpy(p, k->projection, k->projection_len);
+    p[k->projection_len] = '\0';
+    p += k->projection_len + 1u;
+
+    e->epoch = p;
+    if (k->epoch_len > 0) memcpy(p, k->epoch, k->epoch_len);
+    p[k->epoch_len] = '\0';
+    p += k->epoch_len + 1u;
+
+    e->status = p;
+    if (status_len > 0) memcpy(p, status, status_len);
+    p[status_len] = '\0';
+    p += status_len + 1u;
+
+    e->event = p;
+    if (event_len > 0) memcpy(p, event_name, event_len);
+    p[event_len] = '\0';
+    p += event_len + 1u;
+
+    e->next_epoch = p;
+    if (next_epoch_len > 0) memcpy(p, next_epoch, next_epoch_len);
+    p[next_epoch_len] = '\0';
+    p += next_epoch_len + 1u;
+
+    e->data = p;
+    if (data_len > 0) memcpy(p, data, data_len);
+    p[data_len] = '\0';
+
+    e->generation = k->generation;
+    e->hash = k->hash;
+    e->topic_len = k->topic_len;
+    e->projection_len = k->projection_len;
+    e->epoch_len = k->epoch_len;
+    e->after_revision = k->after_revision;
+    e->limit = k->limit;
+
+    e->commit_gen = commit_gen;
+    e->invalidation_gen = invalidation_gen;
+    e->next_revision = next_revision;
+    e->has_events = has_events;
+    e->is_ok_status = is_ok_status;
+    e->has_more = has_more;
+
+    e->status_len = status_len;
+    e->event_len = event_len;
+    e->next_epoch_len = next_epoch_len;
+    e->data_len = data_len;
+    e->total_bytes = entry_bytes;
+    return e;
 }
 
 static void fc_entry_free(fc_entry *e) {
     if (!e) return;
-    free(e->topic);
-    free(e->projection);
-    free(e->epoch);
-    free(e->json_tail);
+    free(e->blob);
     free(e);
 }
 
@@ -749,16 +859,36 @@ static bool fc_entry_valid_locked(const fc_entry *e) {
 
 static char *fc_format_hit_locked(const fc_entry *e) {
     bool eff_has_more = e->has_more || (e->commit_gen < g_commit_gen);
-    const char *prefix = eff_has_more
-                             ? "{\"ok\":{\"hit\":true,\"has_more\":true"
-                             : "{\"ok\":{\"hit\":true,\"has_more\":false";
-    size_t plen = strlen(prefix);
-    char *out = (char *)malloc(plen + e->json_tail_len + 1u);
-    if (!out) return NULL;
-    memcpy(out, prefix, plen);
-    memcpy(out + plen, e->json_tail, e->json_tail_len);
-    out[plen + e->json_tail_len] = '\0';
-    return out;
+    fc_buf b;
+    fc_buf_init(&b);
+    size_t hint = 160u;
+    if (fc_add_size(&hint, e->status_len) &&
+        fc_add_size(&hint, e->event_len) &&
+        fc_add_size(&hint, e->next_epoch_len) &&
+        fc_add_size(&hint, e->data_len)) {
+        (void)fc_buf_reserve(&b, hint);
+    }
+    fc_buf_append_cstr(&b, eff_has_more
+                               ? "{\"ok\":{\"hit\":true,\"has_more\":true"
+                               : "{\"ok\":{\"hit\":true,\"has_more\":false");
+    fc_buf_append_cstr(&b, ",\"status\":");
+    fc_buf_append_json_str(&b, e->status, e->status_len);
+    fc_buf_append_cstr(&b, ",\"event\":");
+    fc_buf_append_json_str(&b, e->event, e->event_len);
+    fc_buf_append_cstr(&b, ",\"next_epoch\":");
+    fc_buf_append_json_str(&b, e->next_epoch, e->next_epoch_len);
+    fc_buf_append_cstr(&b, ",\"next_revision\":");
+    fc_buf_append_i64(&b, e->next_revision);
+    fc_buf_append_cstr(&b, ",\"has_events\":");
+    fc_buf_append_cstr(&b, e->has_events ? "true" : "false");
+    fc_buf_append_cstr(&b, ",\"data\":");
+    fc_buf_append_json_str(&b, e->data, e->data_len);
+    fc_buf_append_cstr(&b, "}}");
+    if (b.oom || !b.data) {
+        fc_buf_free(&b);
+        return NULL;
+    }
+    return b.data;
 }
 
 static void fc_inflight_unref_locked(fc_inflight *s) {
@@ -834,12 +964,13 @@ static char *fc_format_miss(uint64_t ticket, uint64_t commit_gen, uint64_t inv_g
 
 static bool fc_extract_key(const fc_jobj *obj, fc_key_view *k, uint64_t generation) {
     memset(k, 0, sizeof(*k));
-    if (!fc_get_str(obj, "topic", &k->topic, &k->topic_len) || k->topic_len == 0) return false;
-    if (!fc_get_str(obj, "projection", &k->projection, &k->projection_len) || k->projection_len == 0) return false;
+    if (!fc_get_str(obj, "topic", &k->topic, &k->topic_len)) return false;
+    if (!fc_get_str(obj, "projection", &k->projection, &k->projection_len)) return false;
     if (!fc_get_str(obj, "epoch", &k->epoch, &k->epoch_len)) return false;
-    if (!fc_get_i64(obj, "after_revision", &k->after_revision) || k->after_revision < 0) return false;
-    if (!fc_get_i64(obj, "limit", &k->limit) || k->limit < 1) return false;
+    if (!fc_get_i64(obj, "after_revision", &k->after_revision)) return false;
+    if (!fc_get_i64(obj, "limit", &k->limit)) return false;
     k->generation = generation;
+    if (!fc_validate_key(k)) return false;
     k->hash = fc_hash_key(k);
     return true;
 }
@@ -855,8 +986,10 @@ static char *fc_op_lookup(const fc_jobj *obj, uint64_t generation) {
     fc_entry *e = fc_find_entry_locked(&k);
     if (e) {
         if (fc_entry_valid_locked(e)) {
-            fc_lru_remove_locked(e);
-            fc_lru_push_front_locked(e);
+            if (e != g_lru_head) {
+                fc_lru_remove_locked(e);
+                fc_lru_push_front_locked(e);
+            }
             g_hits++;
             char *reply = fc_format_hit_locked(e);
             uv_mutex_unlock(&g_mu);
@@ -881,8 +1014,10 @@ static char *fc_op_lookup(const fc_jobj *obj, uint64_t generation) {
         /* Re-check cache after leader finished. */
         e = fc_find_entry_locked(&k);
         if (e && fc_entry_valid_locked(e)) {
-            fc_lru_remove_locked(e);
-            fc_lru_push_front_locked(e);
+            if (e != g_lru_head) {
+                fc_lru_remove_locked(e);
+                fc_lru_push_front_locked(e);
+            }
             g_hits++;
             g_singleflight_hits++;
             char *reply = fc_format_hit_locked(e);
@@ -974,39 +1109,43 @@ static char *fc_op_store(const fc_jobj *obj, uint64_t generation) {
     uint64_t store_ig = (uint64_t)ig_i64;
     bool is_ok = (status_len == 2u && memcmp(status, "ok", 2u) == 0);
 
-    /* Pre-serialize immutable JSON tail outside mutex! */
-    fc_buf tail;
-    fc_buf_init(&tail);
-    fc_buf_append_cstr(&tail, ",\"status\":");
-    fc_buf_append_json_str(&tail, status, status_len);
-    fc_buf_append_cstr(&tail, ",\"event\":");
-    fc_buf_append_json_str(&tail, event_name, event_len);
-    fc_buf_append_cstr(&tail, ",\"next_epoch\":");
-    fc_buf_append_json_str(&tail, next_epoch, next_epoch_len);
-    fc_buf_append_cstr(&tail, ",\"next_revision\":");
-    fc_buf_append_i64(&tail, next_rev);
-    fc_buf_append_cstr(&tail, ",\"has_events\":");
-    fc_buf_append_cstr(&tail, has_events ? "true" : "false");
-    fc_buf_append_cstr(&tail, ",\"data\":");
-    fc_buf_append_json_str(&tail, data, data_len);
-    fc_buf_append_cstr(&tail, "}}");
+    /* Compute exact canonical entry size and pack outside the cache mutex. */
+    size_t str_bytes = 7u; /* NUL terminators for the 7 stored strings */
+    size_t entry_bytes = sizeof(fc_entry);
+    bool size_ok = fc_add_size(&str_bytes, k.topic_len) &&
+                   fc_add_size(&str_bytes, k.projection_len) &&
+                   fc_add_size(&str_bytes, k.epoch_len) &&
+                   fc_add_size(&str_bytes, status_len) &&
+                   fc_add_size(&str_bytes, event_len) &&
+                   fc_add_size(&str_bytes, next_epoch_len) &&
+                   fc_add_size(&str_bytes, data_len) &&
+                   fc_add_size(&entry_bytes, str_bytes);
 
-    if (tail.oom || !tail.data) {
-        fc_buf_free(&tail);
-        if (ticket != 0u) {
-            uv_mutex_lock(&g_mu);
-            fc_inflight *s = fc_unlink_inflight_by_ticket_locked(ticket, generation);
-            if (s) {
-                s->done = true;
-                uv_cond_broadcast(&s->cond);
-                fc_inflight_unref_locked(s);
+    bool oversized = !size_ok || entry_bytes > g_max_entry_bytes || entry_bytes > g_max_bytes;
+    fc_entry *ne = NULL;
+    if (!oversized) {
+        ne = fc_entry_alloc(&k, store_cg, store_ig,
+                            status, status_len,
+                            event_name, event_len,
+                            next_epoch, next_epoch_len,
+                            next_rev,
+                            has_events, is_ok, has_more,
+                            data, data_len,
+                            str_bytes, entry_bytes);
+        if (!ne) {
+            if (ticket != 0u) {
+                uv_mutex_lock(&g_mu);
+                fc_inflight *s = fc_unlink_inflight_by_ticket_locked(ticket, generation);
+                if (s) {
+                    s->done = true;
+                    uv_cond_broadcast(&s->cond);
+                    fc_inflight_unref_locked(s);
+                }
+                uv_mutex_unlock(&g_mu);
             }
-            uv_mutex_unlock(&g_mu);
+            return fc_make_error("out of memory storing cache entry");
         }
-        return fc_make_error("out of memory serializing cache entry");
     }
-
-    size_t entry_bytes = sizeof(fc_entry) + k.topic_len + k.projection_len + k.epoch_len + tail.len + 4u;
 
     uv_mutex_lock(&g_mu);
 
@@ -1016,10 +1155,9 @@ static char *fc_op_store(const fc_jobj *obj, uint64_t generation) {
 
     if (stale) {
         g_stale_discards++;
-        fc_buf_free(&tail);
-    } else if (entry_bytes > g_max_entry_bytes || entry_bytes > g_max_bytes) {
+        fc_entry_free(ne);
+    } else if (oversized) {
         g_bypasses++;
-        fc_buf_free(&tail);
     } else {
         fc_entry *existing = fc_find_entry_locked(&k);
         if (existing) {
@@ -1030,42 +1168,17 @@ static char *fc_op_store(const fc_jobj *obj, uint64_t generation) {
             fc_delete_entry_locked(g_lru_tail, true);
         }
         if (g_entry_count < g_max_entries && g_total_bytes + entry_bytes <= g_max_bytes) {
-            fc_entry *ne = (fc_entry *)calloc(1, sizeof(fc_entry));
-            if (ne) {
-                ne->topic = fc_strdup_n(k.topic, k.topic_len);
-                ne->projection = fc_strdup_n(k.projection, k.projection_len);
-                ne->epoch = fc_strdup_n(k.epoch, k.epoch_len);
-                if (ne->topic && ne->projection && ne->epoch) {
-                    ne->generation = k.generation; ne->hash = k.hash;
-                    ne->topic_len = k.topic_len;
-                    ne->projection_len = k.projection_len;
-                    ne->epoch_len = k.epoch_len;
-                    ne->after_revision = k.after_revision;
-                    ne->limit = k.limit;
-                    ne->commit_gen = store_cg;
-                    ne->invalidation_gen = store_ig;
-                    ne->has_events = has_events;
-                    ne->is_ok_status = is_ok;
-                    ne->has_more = has_more;
-                    ne->json_tail = tail.data;
-                    ne->json_tail_len = tail.len;
-                    ne->total_bytes = entry_bytes;
-                    tail.data = NULL;
-
-                    size_t idx = (size_t)(ne->hash & FC_BUCKET_MASK);
-                    ne->hash_next = g_buckets[idx];
-                    g_buckets[idx] = ne;
-                    fc_lru_push_front_locked(ne);
-                    g_entry_count++;
-                    g_total_bytes += entry_bytes;
-                    g_stores++;
-                    stored = true;
-                } else {
-                    fc_entry_free(ne);
-                }
-            }
+            size_t idx = (size_t)(ne->hash & FC_BUCKET_MASK);
+            ne->hash_next = g_buckets[idx];
+            g_buckets[idx] = ne;
+            fc_lru_push_front_locked(ne);
+            g_entry_count++;
+            g_total_bytes += entry_bytes;
+            g_stores++;
+            stored = true;
+            ne = NULL;
         }
-        fc_buf_free(&tail);
+        fc_entry_free(ne);
     }
 
     if (ticket != 0u) {
@@ -1106,6 +1219,7 @@ static char *fc_op_cancel(const fc_jobj *obj, uint64_t generation) {
 static char *fc_op_stats(void) {
     uv_mutex_lock(&g_mu);
     uint64_t hits = g_hits;
+    uint64_t fast_hits = g_fast_hits;
     uint64_t misses = g_misses;
     uint64_t sf_waits = g_singleflight_waits;
     uint64_t sf_hits = g_singleflight_hits;
@@ -1127,6 +1241,8 @@ static char *fc_op_stats(void) {
     fc_buf_init(&b);
     fc_buf_append_cstr(&b, "{\"ok\":{\"hits\":");
     fc_buf_append_u64(&b, hits);
+    fc_buf_append_cstr(&b, ",\"fast_hits\":");
+    fc_buf_append_u64(&b, fast_hits);
     fc_buf_append_cstr(&b, ",\"misses\":");
     fc_buf_append_u64(&b, misses);
     fc_buf_append_cstr(&b, ",\"singleflight_waits\":");
@@ -1169,8 +1285,72 @@ static char *fc_op_stats(void) {
  * Public C API
  * ============================================================================ */
 
+int rf_feed_hit_scoped(uint64_t generation,
+                       const char *topic, size_t topic_len,
+                       const char *projection, size_t projection_len,
+                       const char *epoch, size_t epoch_len,
+                       int64_t after_revision,
+                       int64_t limit,
+                       rf_feed_hit_copy_fn copy_fn,
+                       void *copy_ctx) {
+    if (!copy_fn) return 0;
+
+    fc_key_view k;
+    k.topic = topic;
+    k.topic_len = topic_len;
+    k.projection = projection;
+    k.projection_len = projection_len;
+    k.epoch = epoch;
+    k.epoch_len = epoch_len;
+    k.after_revision = after_revision;
+    k.limit = limit;
+    k.generation = generation;
+    if (!fc_validate_key(&k)) return 0;
+    k.hash = fc_hash_key(&k);
+
+    fc_ensure_ready();
+    uv_mutex_lock(&g_mu);
+
+    fc_entry *e = fc_find_entry_locked(&k);
+    if (!e) {
+        uv_mutex_unlock(&g_mu);
+        return 0;
+    }
+    if (!fc_entry_valid_locked(e)) {
+        fc_delete_entry_locked(e, false);
+        uv_mutex_unlock(&g_mu);
+        return 0;
+    }
+
+    rf_feed_hit_view view;
+    view.status = e->status;
+    view.status_len = e->status_len;
+    view.event = e->event;
+    view.event_len = e->event_len;
+    view.next_epoch = e->next_epoch;
+    view.next_epoch_len = e->next_epoch_len;
+    view.data = e->data;
+    view.data_len = e->data_len;
+    view.next_revision = e->next_revision;
+    view.has_events = e->has_events ? 1u : 0u;
+    view.has_more = (e->has_more || (e->commit_gen < g_commit_gen)) ? 1u : 0u;
+
+    int copied = copy_fn(&view, copy_ctx);
+    if (copied != 0) {
+        if (e != g_lru_head) {
+            fc_lru_remove_locked(e);
+            fc_lru_push_front_locked(e);
+        }
+        g_hits++;
+        g_fast_hits++;
+    }
+
+    uv_mutex_unlock(&g_mu);
+    return copied != 0 ? 1 : 0;
+}
+
 char *rf_feed_call(const char *operation, const char *json) {
-    return rf_feed_call_scoped(0,operation,json);
+    return rf_feed_call_scoped(0, operation, json);
 }
 
 char *rf_feed_call_scoped(uint64_t generation, const char *operation, const char *json) {
@@ -1233,6 +1413,7 @@ void rf_feed_shutdown(void) {
     uv_mutex_lock(&g_mu);
     fc_evict_all_locked();
     g_hits = 0;
+    g_fast_hits = 0;
     g_misses = 0;
     g_singleflight_waits = 0;
     g_singleflight_hits = 0;

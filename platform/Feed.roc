@@ -88,6 +88,17 @@ Feed := [].{
 		if !cfg.use_cache {
 			return load!(cursor)
 		}
+		fast = Host.feed_lookup!(cfg.topic, cfg.projection, cursor.epoch, cursor.revision, cfg.limit)
+		if fast.hit {
+			return Ok({
+				status: fast.status,
+				event: fast.event,
+				next_cursor: { epoch: fast.next_epoch, revision: fast.next_revision },
+				has_events: fast.has_events,
+				has_more: fast.has_more,
+				data: fast.data,
+			})
+		}
 		lookup_json = Json.to_str({
 			topic: cfg.topic,
 			projection: cfg.projection,

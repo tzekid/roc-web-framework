@@ -458,13 +458,15 @@ static void rf_worker_main(void *arg) {
     uv_key_set(&worker_pool_key, pool);
     for (;;) {
         uv_mutex_lock(&pool->lock);
-        while (!pool->pending_head && !pool->stopping) {
+        while (!pool->stopping &&
+               (!pool->pending_head || pool->executing >= pool->base_threads + pool->waiting_writers)) {
             uv_cond_wait(&pool->cond, &pool->lock);
         }
         if (!pool->pending_head && pool->stopping) {
             uv_mutex_unlock(&pool->lock);
             return;
         }
+        ++pool->executing;
         rf_job *job = pool->pending_head;
         pool->pending_head = job->next;
         if (!pool->pending_head) {
@@ -542,8 +544,10 @@ static void rf_worker_main(void *arg) {
             }
         }
 
-        /* Hand completed job back to the event loop thread. */
+        /* A previously borrowed thread returns to the ordinary runnable budget
+         * once the durable writer resumes. */
         uv_mutex_lock(&pool->lock);
+        --pool->executing;
         if (pool->done_tail) {
             pool->done_tail->next = job;
         } else {
@@ -563,6 +567,7 @@ int rf_http_writer_wait_begin(void) {
     int added = 0;
     uv_mutex_lock(&pool->lock);
     ++pool->waiting_writers;
+    if (pool->pending_head) uv_cond_signal(&pool->cond);
     if (!pool->stopping && pool->thread_count < pool->thread_limit &&
         pool->thread_count - pool->waiting_writers < 2) {
         if (uv_thread_create(&pool->threads[pool->thread_count], rf_worker_main, pool) == 0) {
@@ -601,6 +606,7 @@ bool rf_job_pool_start(rf_server *server, unsigned worker_count, unsigned thread
     if (worker_count == 0) {
         worker_count = 1;
     }
+    pool->base_threads = worker_count;
     pool->thread_limit = thread_limit < worker_count ? worker_count : thread_limit;
     pool->threads = (uv_thread_t *)calloc(pool->thread_limit, sizeof(uv_thread_t));
     if (!pool->threads) {
