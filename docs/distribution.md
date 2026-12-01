@@ -1,11 +1,11 @@
 # Prebuilt Native Host SDK Distribution
 
-Prebuilt native host SDK bundles allow Roc web applications to compile and link natively with only `roc` and `zig` installed—without rebuilding OpenSSL, SQLite, libcurl, libuv, or other C dependencies, and without requiring CMake or `pkg-config` at application build time.
+Prebuilt native host SDK bundles allow Roc web applications to compile and link natively with Roc, Zig and the target system development kit installed—without rebuilding OpenSSL, SQLite, libcurl, libuv, or other C dependencies, and without requiring CMake or `pkg-config` at application build time.
 
 ## Components
 
 - [tools/package_sdk.py](../tools/package_sdk.py): Builds (or reuses) locked native host artifacts (`RF_SYSTEM_LIBS=OFF`, `RF_DEV_HOST=OFF`), qualifies every binary header and static archive member, bundles required notices and `platform/*.roc`, and emits a reproducible per-target archive (`.tar.gz` or `.zip`) plus `.sha256`.
-- [tools/sdk.py](../tools/sdk.py): Verifies, installs, inspects, and links Roc applications against an installed SDK using `roc build` and `zig cc` as linker driver. Also provides `verify-install` for isolated clean-install testing.
+- [tools/sdk.py](../tools/sdk.py): Verifies, installs, inspects, and links Roc applications against an installed SDK using `roc build` and the native target linker. Also provides `verify-install` for isolated clean-install testing.
 - [.github/workflows/sdk.yml](../.github/workflows/sdk.yml): Stages per-target SDK archives and SHA-256 checksums as GitHub Actions workflow artifacts (no release publishing).
 - [tests/sdk_test.py](../tests/sdk_test.py): End-to-end validation covering native Apple Silicon packaging, isolated clean install without CMake/`pkg-config`, binary qualification, tamper/hygiene refusal, and Windows/musl qualification logic.
 
@@ -178,3 +178,6 @@ result = sdk.build_app_with_sdk(
 ```
 
 An application built against an installed SDK points its platform header at `<installed_sdk>/platform/main.roc` (or passes `--replace-dep <old_platform> <installed_sdk>/platform/main.roc` if overriding an existing checkout path).
+
+
+On Windows, run the installer and build commands in an x64 Visual Studio Native Tools prompt with the Windows SDK installed. The linker resolves the Roc and Zig COFF runtime aliases using MSVC semantics. On macOS, install the Xcode command-line tools. The glibc SDKs target Linux distributions with glibc 2.39 or newer. The Linux musl SDKs produce static executables.

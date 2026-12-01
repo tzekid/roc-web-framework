@@ -3,6 +3,15 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      target:
+        description: Build one target, or all
+        type: choice
+        options: [all, arm64mac, x64mac, x64musl, x64v1musl, arm64musl, x64glibc, arm64glibc, x64win]
+        default: all
+      version:
+        description: Optional SDK version label
+        type: string
 
 permissions:
   contents: read
@@ -40,30 +49,36 @@ jobs:
             ext: zip
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - if: inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - if: inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target
+        uses: actions/setup-python@v5
         with:
           python-version: '3.13'
 
-      - if: runner.os == 'Windows'
+      - if: runner.os == 'Windows' && (inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target)
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Install pinned compilers
+      - if: inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target
+        name: Install pinned compilers
         run: python tools/toolchain.py "${{ runner.temp }}/roc-web-tools"
 
-      - name: Package locked SDK from staged Git checkout and verify clean install
+      - if: inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target
+        name: Package locked SDK from staged Git checkout and verify clean install
         run: >-
           python tools/package_sdk.py package
           --target "${{ matrix.target }}"
           --out-dir "${{ runner.temp }}/sdk-dist"
+          --version "${{ inputs.version || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || format('0.1.0-dev.{0}',github.sha) }}"
           --git-ref HEAD
           --verify
           --json
 
-      - name: Verify staged SDK archive integrity and binary qualification
+      - if: inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target
+        name: Verify staged SDK archive integrity and binary qualification
         run: >-
           python -c "import pathlib, subprocess, sys;
           dist = pathlib.Path(sys.argv[1]);
@@ -74,7 +89,8 @@ jobs:
           subprocess.run([sys.executable, 'tools/sdk.py', 'verify', str(matches[0]), '--target', target, '--json'], check=True)"
           "${{ runner.temp }}/sdk-dist" "${{ matrix.ext }}" "${{ matrix.target }}"
 
-      - name: Stage SDK archive and checksum as CI artifact
+      - if: inputs.target == '' || inputs.target == 'all' || inputs.target == matrix.target
+        name: Stage SDK archive and checksum as CI artifact
         uses: actions/upload-artifact@v4
         with:
           name: roc-web-sdk-${{ matrix.target }}

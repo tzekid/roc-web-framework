@@ -156,7 +156,7 @@ class NativeHostSdkEndToEndTests(unittest.TestCase):
         res = json.loads(r.stdout)
         self.assertTrue(res["ok"])
         self.assertEqual(res["target"], self.target)
-        self.assertEqual(res["linker"], "zig cc")
+        self.assertEqual(res["linker"], "MSVC link" if self.target == "x64win" else "zig cc")
         self.assertFalse(res["cmake_used"])
         self.assertFalse(res["pkg_config_used"])
         self.assertEqual(res["http_checks_passed"], ["GET /", "POST /echo", "GET /url", "GET /missing"])
@@ -380,7 +380,7 @@ class HygieneAndQualificationUnitTests(unittest.TestCase):
                     "system_link_flags": list(x64musl_spec.system_link_flags),
                 },
             }
-            musl_cmd = sdk_lib.build_zig_link_command(dummy_dir, musl_manifest, tmp / "app.a", tmp / "app")
+            musl_cmd = sdk_lib.build_link_command(dummy_dir, musl_manifest, tmp / "app.a", tmp / "app")
             self.assertIn("-target", musl_cmd)
             self.assertIn("x86_64-linux-musl", musl_cmd)
             self.assertIn("-Wl,--start-group", musl_cmd)
@@ -395,10 +395,10 @@ class HygieneAndQualificationUnitTests(unittest.TestCase):
                     "system_link_flags": list(x64win_spec.system_link_flags),
                 },
             }
-            win_cmd = sdk_lib.build_zig_link_command(dummy_dir, win_manifest, tmp / "app.lib", tmp / "app.exe")
-            self.assertIn("x86_64-windows-msvc", win_cmd)
-            self.assertIn("-lws2_32", win_cmd)
-            self.assertIn("-ladvapi32", win_cmd)
+            win_cmd = sdk_lib.build_link_command(dummy_dir, win_manifest, tmp / "app.lib", tmp / "app.exe")
+            self.assertEqual(win_cmd[0], "link.exe")
+            self.assertIn("ws2_32.lib", win_cmd)
+            self.assertIn("advapi32.lib", win_cmd)
             self.assertNotIn("-Wl,--start-group", win_cmd)
 
     def test_refuses_linking_foreign_target_sdk_on_current_host(self) -> None:

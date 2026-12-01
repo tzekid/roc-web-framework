@@ -558,6 +558,8 @@ def package_sdk(
     cpu_jobs = jobs or min(8, os.cpu_count() or 1)
     src_root = source_root.resolve()
     sdk_ver = version or default_sdk_version(src_root)
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.+-]{0,80}", sdk_ver):
+        raise SdkError("Use a version composed of letters, digits, dots, plus or minus signs")
     if not re.fullmatch(r"[A-Za-z0-9._+-]+", sdk_ver):
         raise SdkError(f"Invalid SDK version string `{sdk_ver}`")
 
@@ -863,7 +865,7 @@ def main(argv: list[str] | None = None) -> int:
             f"objects={res['native_object_count']}, libs={res['static_lib_count']}, notices={res['notice_count']})"
         )
         if res["clean_install_verified"]:
-            print("sdk clean install verification: PASSED (no CMake, no pkg-config, Zig linker driver)")
+            print("sdk clean install verification: PASSED (no CMake or pkg-config)")
     return 0
 
 

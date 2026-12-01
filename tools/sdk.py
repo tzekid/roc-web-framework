@@ -189,6 +189,8 @@ TARGETS: dict[str, TargetSpec] = {
             "-liphlpapi",
             "-luserenv",
             "-ladvapi32",
+            "-lkernel32", "-lpsapi", "-luser32", "-ldbghelp", "-lole32", "-lshell32",
+            "-lsynchronization", "-lgdi32", "-loleaut32", "-luuid", "-lcomdlg32",
         ),
     ),
 }
@@ -811,7 +813,7 @@ def install_sdk(
 # ---------------------------------------------------------------------------
 
 
-def build_zig_link_command(
+def build_link_command(
     sdk_dir: pathlib.Path,
     manifest: dict[str, Any],
     app_archive: pathlib.Path,
@@ -819,7 +821,7 @@ def build_zig_link_command(
     zig_bin: str = "zig",
     macos_sdk_path: str | None = None,
 ) -> list[str]:
-    """Construct the exact `zig cc` link command from a verified SDK manifest."""
+    """Construct the target link command from a verified SDK manifest."""
     spec = get_target_spec(manifest["target"])
     root = sdk_dir.resolve()
     native_sec = manifest["native"]
@@ -829,6 +831,12 @@ def build_zig_link_command(
     libs = [str(root / rel) for rel in native_sec["static_libs"]]
     sys_flags = list(native_sec.get("system_link_flags") or spec.system_link_flags)
 
+    if spec.os_family == "windows":
+        # Roc and Zig ship weak COFF runtime aliases. Use MSVC's linker, the
+        # same linker used by the source build, with its native Windows SDK.
+        windows_libs = [f"{flag[2:]}.lib" for flag in sys_flags]
+        return ["link.exe", "/NOLOGO", "/MACHINE:X64", "/SUBSYSTEM:CONSOLE",
+                f"/OUT:{output_binary}", host_obj, *objs, str(app_archive), *libs, *windows_libs]
     cmd: list[str] = [zig_bin, "cc"]
 
     if spec.os_family == "macos":
@@ -928,7 +936,7 @@ def build_app_with_sdk(
             raise SdkError(f"`roc build` did not produce expected archive `{app_archive}`")
 
         macos_sdk = _find_macos_sdk(run_env) if spec.os_family == "macos" else None
-        zig_cmd = build_zig_link_command(
+        zig_cmd = build_link_command(
             sdk_dir=sdk_dir,
             manifest=manifest,
             app_archive=app_archive,
@@ -939,7 +947,7 @@ def build_app_with_sdk(
         proc_zig = subprocess.run(zig_cmd, env=run_env, capture_output=True, text=True)
         if proc_zig.returncode != 0:
             detail = (proc_zig.stdout + proc_zig.stderr).strip()
-            raise SdkError(f"`zig cc` link failed (exit {proc_zig.returncode}):\n{detail}")
+            raise SdkError(f"`{zig_cmd[0]}` link failed (exit {proc_zig.returncode}):\n{detail}")
 
         staged_exe.replace(out)
 
@@ -949,7 +957,7 @@ def build_app_with_sdk(
         "sdk": str(sdk_dir.resolve()),
         "target": target_name,
         "output": str(out),
-        "linker": "zig cc",
+        "linker": "MSVC link" if spec.os_family == "windows" else "zig cc",
     }
 
 
