@@ -122,7 +122,8 @@ def sample_process_rss_kib(pid: int) -> int:
 def sample_process_open_fds(pid: int) -> int:
     if sys.platform.startswith("linux"):
         try:
-            return len(os.listdir(f"/proc/{pid}/fd"))
+            with os.scandir(f"/proc/{pid}/fd") as it:
+                return sum(1 for _ in it)
         except OSError:
             return -1
     try:
@@ -629,6 +630,7 @@ def run_keepalive_phase(
 
         peak_rss = sample_process_rss_kib(srv.proc.pid)
         peak_fds = sample_process_open_fds(srv.proc.pid)
+        log(f"Reached {achieved:,}/{budget:,} after {ramp_s:.3f}s; server FDs={peak_fds:,}, RSS={peak_rss:,} KiB; pid_status={srv.proc.poll()}")
         probe_ok, probe_lats = probe_http(srv.port, probe_path, count=20)
 
         # Verify sockets are still alive (non-blocking peek returns EAGAIN, not EOF).
@@ -744,6 +746,7 @@ def run_sse_phase(
         peak_memory = memory_snapshot(srv.proc.pid)
         peak_rss = sample_process_rss_kib(srv.proc.pid)
         peak_fds = sample_process_open_fds(srv.proc.pid)
+        log(f"Reached {achieved:,}/{budget:,} after {ramp_s:.3f}s; server FDs={peak_fds:,}, RSS={peak_rss:,} KiB; pid_status={srv.proc.poll()}")
         probe_ok, probe_lats = probe_http(srv.port, probe_path, count=20)
 
         # Optional live wake-on-publication fan-out check across all parked SSE streams (H1 or H2).

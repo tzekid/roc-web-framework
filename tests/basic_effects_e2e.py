@@ -194,6 +194,8 @@ def main() -> int:
         env["ROC_WEB_STAGE_PATH"] = "/stage-read"
         env["ROC_WEB_STAGE_ROOT"] = str(stage_dir)
         env["ROC_WEB_FILES"] = str(files_dir)
+        env["ROC_WEB_CMD_JOBS"]="1"
+        env["TEST_CHILD_EXECUTABLE"]=sys.executable
 
         proc = subprocess.Popen(
             [str(binary)],
@@ -469,6 +471,16 @@ def main() -> int:
             assert exp_res["read_expired"] is True and exp_res["open_expired"] is True, exp_res
 
             # Verify zero staged files / zero disk bytes remain
+            (files_dir/"lines.txt").write_bytes(b"first line\nlast line")
+            st, body=curl_req("POST", f"{base}/file-journey")
+            assert st==200,(st,body)
+            journey=json.loads(body)
+            assert journey["first"]=="first line\n" and journey["last"]=="last line" and journey["os"] and journey["executable"],journey
+            assert not (files_dir/"folder").exists()
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                statuses=list(pool.map(lambda _:curl_req("POST",f"{base}/child")[0],range(4)))
+            assert statuses.count(200)==1 and statuses.count(503)==3,statuses
             st, body = curl_req("GET", f"{base}/stats")
             assert st == 200, (st, body)
             stats = json.loads(body)

@@ -2509,7 +2509,8 @@ static bool rf_valid_header_value(const char *s, size_t len) {
 }
 
 #include "http_pool.h"
-void rf_effect_pool_stop(void){rf_http_pool_close();}
+static void readers_close(void);
+void rf_effect_pool_stop(void){rf_http_pool_close(); readers_close();}
 
 static char *rf_op_http_request(const rf_json *req) {
     rf_curl_ensure_init();
@@ -9381,6 +9382,9 @@ static char *rf_op_stdio_write(const rf_json *req, bool is_stderr) {
  * Public C Entrypoint: rf_effect
  * ========================================================================= */
 
+#include "effects_fs_ops.h"
+#include "effects_reader.h"
+
 char *rf_effect(const char *operation, const char *json) {
     if (!operation || operation[0] == '\0') {
         return rf_err_fmt("invalid_argument", "operation must be a non-empty string");
@@ -9438,7 +9442,7 @@ char *rf_effect(const char *operation, const char *json) {
     } else if (strcmp(operation, "fs.range_download") == 0) {
         reply = rf_op_fs_range_download(req);
     } else if (strcmp(operation, "cmd.run") == 0) {
-        reply = rf_op_cmd_run(req);
+        reply = rf_run_admitted_command(req);
     } else if (strcmp(operation, "tcp.exchange") == 0) {
         reply = rf_op_tcp_exchange(req);
     } else if (strcmp(operation, "tcp.connect") == 0) {
@@ -9449,6 +9453,14 @@ char *rf_effect(const char *operation, const char *json) {
         reply = rf_op_tcp_read(req);
     } else if (strcmp(operation, "tcp.close") == 0) {
         reply = rf_op_tcp_close(req);
+    } else if (!strcmp(operation,"fs.mkdir") || !strcmp(operation,"fs.rename") || !strcmp(operation,"fs.hard_link")) {
+        reply = rf_op_fs_change(operation,req);
+    } else if (!strcmp(operation,"fs.delete_tree")) {
+        reply=rf_op_delete_tree(req);
+    } else if (!strncmp(operation,"file.",5)) {
+        reply=reader_call(operation,req);
+    } else if (!strcmp(operation,"env.host")) {
+        reply = rf_op_host_info();
     } else if (strcmp(operation, "env.list") == 0) {
         reply = rf_op_env_list(req);
     } else if (strcmp(operation, "path.resolve_rooted") == 0) {

@@ -3,6 +3,7 @@ app [Context, program] { pf: platform "../../../../platform/main.roc" }
 import pf.Db
 import pf.Host
 import pf.Web
+import pf.Url
 import generated/Queries
 
 Context : {}
@@ -51,29 +52,14 @@ db_err_response = |e| {
 
 query_param : Str, Str -> Str
 query_param = |target, key| {
-    qs =
-        match target.split_first("?") {
-            Ok({ after, .. }) => after
-            Err(NotFound) => ""
-        }
-    if qs.is_empty() {
-        return ""
-    }
-    prefix = "${key}="
-    Str.split_on(qs, "&").fold(
-        "",
-        |acc, part|
-            if !acc.is_empty() {
-                acc
-            } else if part.starts_with(prefix) {
-                match part.split_first("=") {
-                    Ok({ after, .. }) => after
-                    Err(NotFound) => ""
-                }
-            } else {
-                ""
-            },
-    )
+	url = match Url.parse("http://localhost${target}") {
+		Ok(parsed) => parsed
+		Err(_) => return ""
+	}
+	match url.query_pairs().find_first(|pair| pair.0 == key) {
+		Ok(pair) => pair.1
+		Err(_) => ""
+	}
 }
 
 query_param_i64 : Str, Str, I64 -> I64

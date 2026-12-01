@@ -83,7 +83,7 @@ def stage_and_build_fixture(src_dir: Path, stage_dir: Path, out_bin: Path) -> Pa
     main_roc.write_text(updated, encoding="utf-8")
 
     proc = subprocess.run(
-        [sys.executable, str(WEB_CLI), "build", str(main_roc), "-o", str(out_bin)],
+        [sys.executable, str(WEB_CLI), "build", str(main_roc), "-o", str(out_bin), *(["--system-libs"] if os.getenv("ROC_WEB_TEST_SYSTEM_LIBS")=="1" else [])],
         capture_output=True,
         text=True,
         cwd=str(REPO_ROOT),

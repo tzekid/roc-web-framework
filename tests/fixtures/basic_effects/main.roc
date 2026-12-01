@@ -72,13 +72,11 @@ upload_err_str = |err| match err {
 
 read_err_json : Upload.ReadErr -> Str
 read_err_json = |err| match err {
-	TooLarge({ limit_bytes, received_at_least }) => Json.to_str(
-		{
-			err: "too_large",
-			limit_bytes,
-			received_at_least,
-		},
-	)
+	TooLarge({ limit_bytes, received_at_least }) => Json.to_str({
+		err: "too_large",
+		limit_bytes,
+		received_at_least,
+	})
 	Expired => Json.to_str({ err: "expired" })
 	AlreadyConsumed => Json.to_str({ err: "already_consumed" })
 	ReadFailed(m) => Json.to_str({ err: "read_failed", detail: m })
@@ -86,13 +84,11 @@ read_err_json = |err| match err {
 
 buf_err_json : Upload.BufferedErr -> Str
 buf_err_json = |err| match err {
-	TooLarge({ limit_bytes, received_at_least }) => Json.to_str(
-		{
-			err: "too_large",
-			limit_bytes,
-			received_at_least,
-		},
-	)
+	TooLarge({ limit_bytes, received_at_least }) => Json.to_str({
+		err: "too_large",
+		limit_bytes,
+		received_at_least,
+	})
 }
 
 error_tag : Effects.Error -> Str
@@ -109,6 +105,7 @@ error_tag = |err| match err {
 	TlsError(_) => "tls_error"
 	IoError(_) => "io_error"
 	ProcessError(_) => "process_error"
+	CommandSaturated(_) => "command_saturated"
 	MultipartError(_) => "multipart_error"
 	ProtocolError(_) => "protocol_error"
 	Utf8Error(_) => "utf8_error"
@@ -127,12 +124,10 @@ handle_stdio! = || {
 	Ok(
 		Web.json(
 			200,
-			Json.to_str(
-				{
-					stdout_bytes: o1 + o2 + o3,
-					stderr_bytes: e1 + e2 + e3,
-				},
-			),
+			Json.to_str({
+				stdout_bytes: o1 + o2 + o3,
+				stderr_bytes: e1 + e2 + e3,
+			}),
 		),
 	)
 }
@@ -165,17 +160,15 @@ handle_fs_os! = |ctx| {
 	rel_os = Effects.os_path_utf8(good_rel)
 	payload : List(U8)
 	payload = [0x00, 0x41, 0x42, 0xFE, 0xFF, 0x10]
-	wr = Effects.fs_write_os_bytes!(
-		{
-			root,
-			path: rel_os,
-			content: payload,
-			max_bytes: 1024,
-			create_dirs: Bool.True,
-			overwrite: Bool.True,
-			sync: Bool.True,
-		},
-	) ? |e| RequestFailed(Effects.error_to_str(e))
+	wr = Effects.fs_write_os_bytes!({
+		root,
+		path: rel_os,
+		content: payload,
+		max_bytes: 1024,
+		create_dirs: Bool.True,
+		overwrite: Bool.True,
+		sync: Bool.True,
+	}) ? |e| RequestFailed(Effects.error_to_str(e))
 
 	meta = Effects.fs_metadata!({ root, path: rel_os }) ? |e| RequestFailed(Effects.error_to_str(e))
 	entries = Effects.fs_list_os!({ root, path: Effects.os_path_utf8("os_demo"), max_entries: 64 }) ? |e| RequestFailed(Effects.error_to_str(e))
@@ -200,17 +193,15 @@ handle_fs_os! = |ctx| {
 
 	# 4. Non-UTF-8 raw Unix byte filename: full roundtrip on Linux ext4/tmpfs, or VFS IoError (EILSEQ) on macOS APFS.
 	raw_unix = Effects.os_path_unix_bytes([111, 115, 95, 100, 101, 109, 111, 47, 114, 97, 119, 95, 0xFF, 0xFE, 46, 98, 105, 110])
-	raw_unix_mode = match Effects.fs_write_os_bytes!(
-		{
-			root,
-			path: raw_unix,
-			content: [1, 2, 3, 4],
-			max_bytes: 1024,
-			create_dirs: Bool.False,
-			overwrite: Bool.True,
-			sync: Bool.False,
-		},
-	) {
+	raw_unix_mode = match Effects.fs_write_os_bytes!({
+		root,
+		path: raw_unix,
+		content: [1, 2, 3, 4],
+		max_bytes: 1024,
+		create_dirs: Bool.False,
+		overwrite: Bool.True,
+		sync: Bool.False,
+	}) {
 		Ok(rw) => {
 			rd2 = Effects.fs_read_os_bytes!({ root, path: raw_unix, max_bytes: 1024 }) ? |e| RequestFailed(Effects.error_to_str(e))
 			_ = Effects.fs_delete_os!({ root, path: raw_unix, remove_empty_dir: Bool.False }) ? |e| RequestFailed(Effects.error_to_str(e))
@@ -229,29 +220,27 @@ handle_fs_os! = |ctx| {
 	Ok(
 		Web.json(
 			200,
-			Json.to_str(
-				{
-					good_name_ok,
-					bad_dot_rej,
-					bad_win_rej,
-					bad_len_rej,
-					bad_esc_rej,
-					written_bytes: wr.bytes,
-					meta_exists: meta.exists,
-					meta_is_file: meta.kind == File,
-					meta_size: meta.size,
-					meta_readable: meta.readable,
-					meta_writable: meta.writable,
-					meta_mtime_pos: meta.mtime_ms > 0,
-					meta_atime_pos: meta.atime_ms > 0,
-					found_entry: $found_entry,
-					read_matches: rd.content == payload,
-					cwd_nonempty: !Effects.os_path_display(cwd_os).is_empty(),
-					tmp_nonempty: !Effects.os_path_display(tmp_os).is_empty(),
-					unpaired_rej,
-					raw_unix_mode,
-				},
-			),
+			Json.to_str({
+				good_name_ok,
+				bad_dot_rej,
+				bad_win_rej,
+				bad_len_rej,
+				bad_esc_rej,
+				written_bytes: wr.bytes,
+				meta_exists: meta.exists,
+				meta_is_file: meta.kind == File,
+				meta_size: meta.size,
+				meta_readable: meta.readable,
+				meta_writable: meta.writable,
+				meta_mtime_pos: meta.mtime_ms > 0,
+				meta_atime_pos: meta.atime_ms > 0,
+				found_entry: $found_entry,
+				read_matches: rd.content == payload,
+				cwd_nonempty: !Effects.os_path_display(cwd_os).is_empty(),
+				tmp_nonempty: !Effects.os_path_display(tmp_os).is_empty(),
+				unpaired_rej,
+				raw_unix_mode,
+			}),
 		),
 	)
 }
@@ -288,13 +277,11 @@ handle_download! = |req, ctx| {
 		}
 	}
 
-	base = Effects.http_default_download_request(
-		{
-			url: p.url,
-			root: Effects.os_path_utf8(ctx.files_root),
-			path: Effects.os_path_utf8(p.dest),
-		},
-	)
+	base = Effects.http_default_download_request({
+		url: p.url,
+		root: Effects.os_path_utf8(ctx.files_root),
+		path: Effects.os_path_utf8(p.dest),
+	})
 	dl_req = {
 		..base,
 		max_bytes: p.max_bytes,
@@ -302,7 +289,11 @@ handle_download! = |req, ctx| {
 		overwrite: p.overwrite,
 		create_dirs: Bool.True,
 		follow_redirects: p.follow,
-		max_redirects: if p.follow { 5 } else { 0 },
+		max_redirects: if p.follow {
+			5
+		} else {
+			0
+		},
 		expected_sha256: expected_sha,
 	}
 
@@ -310,15 +301,13 @@ handle_download! = |req, ctx| {
 		Ok(dl) => Ok(
 			Web.json(
 				200,
-				Json.to_str(
-					{
-						status: dl.status,
-						bytes: dl.bytes,
-						sha256: dl.sha256,
-						path: dl.path,
-						redirects: dl.redirects,
-					},
-				),
+				Json.to_str({
+					status: dl.status,
+					bytes: dl.bytes,
+					sha256: dl.sha256,
+					path: dl.path,
+					redirects: dl.redirects,
+				}),
 			),
 		)
 		Err(e) => Ok(
@@ -393,18 +382,16 @@ handle_stage_read! = |req, query, ctx| {
 						Ok(
 							Web.json(
 								200,
-								Json.to_str(
-									{
-										mode: info.mode,
-										first_len: List.len(first_bytes),
-										rem_len: List.len(rem_bytes),
-										total: List.len(first_bytes) + List.len(rem_bytes),
-										checksum: cs2,
-										end_repeat_ok: e1 and e2,
-										second_open_rejected,
-										publish_rejected,
-									},
-								),
+								Json.to_str({
+									mode: info.mode,
+									first_len: List.len(first_bytes),
+									rem_len: List.len(rem_bytes),
+									total: List.len(first_bytes) + List.len(rem_bytes),
+									checksum: cs2,
+									end_repeat_ok: e1 and e2,
+									second_open_rejected,
+									publish_rejected,
+								}),
 							),
 						)
 					}
@@ -420,13 +407,11 @@ handle_stage_read! = |req, query, ctx| {
 		fold_res = Upload.PartReader.fold_chunks!(
 			reader,
 			{ bytes: 0.U64, chunks: 0.U64, checksum: fnv_init },
-			|st, chunk| Ok(
-				{
-					bytes: st.bytes + List.len(chunk),
-					chunks: st.chunks + 1,
-					checksum: fnv_update(st.checksum, chunk),
-				},
-			),
+			|st, chunk| Ok({
+				bytes: st.bytes + List.len(chunk),
+				chunks: st.chunks + 1,
+				checksum: fnv_update(st.checksum, chunk),
+			}),
 		)
 		match fold_res {
 			Ok(st) => {
@@ -435,18 +420,16 @@ handle_stage_read! = |req, query, ctx| {
 				Ok(
 					Web.json(
 						200,
-						Json.to_str(
-							{
-								mode: info.mode,
-								part_count: List.len(info.parts),
-								total: st.bytes,
-								chunks: st.chunks,
-								checksum: st.checksum,
-								end_repeat_ok: e1 and e2,
-								second_open_rejected,
-								publish_rejected,
-							},
-						),
+						Json.to_str({
+							mode: info.mode,
+							part_count: List.len(info.parts),
+							total: st.bytes,
+							chunks: st.chunks,
+							checksum: st.checksum,
+							end_repeat_ok: e1 and e2,
+							second_open_rejected,
+							publish_rejected,
+						}),
 					),
 				)
 			}
@@ -491,26 +474,22 @@ handle_buffered! = |req, query| {
 		res = Upload.buffered_fold_chunks!(
 			b,
 			{ bytes: 0.U64, chunks: 0.U64, checksum: fnv_init },
-			|st, chunk| Ok(
-				{
-					bytes: st.bytes + List.len(chunk),
-					chunks: st.chunks + 1,
-					checksum: fnv_update(st.checksum, chunk),
-				},
-			),
+			|st, chunk| Ok({
+				bytes: st.bytes + List.len(chunk),
+				chunks: st.chunks + 1,
+				checksum: fnv_update(st.checksum, chunk),
+			}),
 		)
 		match res {
 			Ok({ state, body: done_b }) => Ok(
 				Web.json(
 					200,
-					Json.to_str(
-						{
-							total: state.bytes,
-							chunks: state.chunks,
-							checksum: state.checksum,
-							end_repeat_ok: is_buf_end(done_b),
-						},
-					),
+					Json.to_str({
+						total: state.bytes,
+						chunks: state.chunks,
+						checksum: state.checksum,
+						end_repeat_ok: is_buf_end(done_b),
+					}),
 				),
 			)
 			Err(ChunkReadErr({ err, .. })) => Ok(Web.json(413, buf_err_json(err)))
@@ -525,15 +504,13 @@ handle_buffered! = |req, query| {
 					Ok(
 						Web.json(
 							200,
-							Json.to_str(
-								{
-									first_len: List.len(first_bytes),
-									rem_len: List.len(rem_bytes),
-									total: List.len(first_bytes) + List.len(rem_bytes),
-									checksum: cs2,
-									end_repeat_ok: is_buf_end(done_b),
-								},
-							),
+							Json.to_str({
+								first_len: List.len(first_bytes),
+								rem_len: List.len(rem_bytes),
+								total: List.len(first_bytes) + List.len(rem_bytes),
+								checksum: cs2,
+								end_repeat_ok: is_buf_end(done_b),
+							}),
 						),
 					)
 				}
@@ -559,20 +536,50 @@ handle_expired_read! = |query| {
 	Ok(
 		Web.json(
 			200,
-			Json.to_str(
-				{
-					read_expired: raw_chunk.contains("not_found:"),
-					open_expired: raw_open.contains("not_found:"),
-				},
-			),
+			Json.to_str({
+				read_expired: raw_chunk.contains("not_found:"),
+				open_expired: raw_open.contains("not_found:"),
+			}),
 		),
 	)
+}
+
+file_journey! : Context => Try(Web.Response, Effects.Error)
+file_journey! = |ctx| {
+	root = Effects.os_path_utf8(ctx.files_root)
+	path = Effects.os_path_utf8
+	info = Effects.host_info!()?
+	Effects.fs_mkdir!({ root, path: path("folder") })?
+	Effects.fs_hard_link!({ root, path: path("lines.txt"), to: path("folder/copy") })?
+	reader = Effects.file_open_reader!({ root, path: path("folder/copy") })?
+	Effects.fs_rename!({ root, path: path("lines.txt"), to: path("folder/moved") })?
+	one = Effects.file_read_line!(reader, 64)?
+	two = Effects.file_read!(reader, 64)?
+	Effects.file_close!(reader)?
+	Effects.fs_delete_all!({ root, path: path("folder"), max_entries: 32 })?
+	Ok(Web.json(200, Json.to_str({ first: Str.from_utf8_lossy(one.bytes), last: Str.from_utf8_lossy(two.bytes), os: info.os, executable: info.executable })))
 }
 
 respond! : Web.Request, Context => Try(Web.Response, [RequestFailed(Str)])
 respond! = |req, ctx| {
 	{ path, query } = split_target(req.target)
 
+	if req.method == "POST" and path == "/file-journey" {
+		return file_journey!(ctx).map_err(|e| RequestFailed(Effects.error_to_str(e)))
+	}
+	if req.method == "POST" and path == "/child" {
+		child = Effects.env_get!("TEST_CHILD_EXECUTABLE") ? |e| RequestFailed(Effects.error_to_str(e))
+		match child {
+			Some(program_path) => {
+				match Effects.cmd_run!({ ..Effects.cmd_default_request(program_path, ["-c", "import time; time.sleep(0.5)"]), inherit_env: Bool.True }) {
+					Ok(child_result) => return Ok(Web.text(if child_result.exit_code == 0 200 else 500, "done"))
+					Err(CommandSaturated(_)) => return Ok(Web.text(503, "busy"))
+					Err(e) => return Err(RequestFailed(Effects.error_to_str(e)))
+				}
+			}
+			None => return Err(RequestFailed("missing test child"))
+		}
+	}
 	if req.method == "GET" and path == "/health" {
 		return Ok(Web.text(200, "ok"))
 	}

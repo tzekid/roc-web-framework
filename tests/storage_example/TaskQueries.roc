@@ -12,6 +12,14 @@ TaskQueries :: [].{
 
     TaskSpec : { priority : Priority, state : WorkflowState, labels : List(Str), reviewers : List(Assignee) }
 
+    encode_capped_statement_json : Db.Statement, I64 -> Try(Str, Db.DbError)
+    encode_capped_statement_json = |st, max_rows| {
+        sql_json = Encoding.Json.to_str(st.sql)
+        params_json = Db.encode_params_json(st.params)?
+        max_json = Encoding.Json.to_str(max_rows)
+        Ok("{\"sql\":${sql_json},\"params\":${params_json},\"max_rows\":${max_json}}")
+    }
+
     migrations : List(Db.MigrationSpec)
     migrations = [
         {
@@ -89,6 +97,9 @@ TaskQueries :: [].{
         parsed = Encoding.Json.parse(raw)
         match parsed {
             Ok(env) => {
+                if env.ok.rows.len() > 1 {
+                    return Err(LimitExceeded("result_rows_limit: query 'create_project' (:one_exec) returned ${env.ok.rows.len().to_str()} rows; expected at most 1"))
+                }
                 row =
                     match env.ok.rows.first() {
                         Ok(r) => Found(r)
@@ -108,7 +119,11 @@ TaskQueries :: [].{
     }
 
     create_project! : CreateProjectParams => Try(Db.ExecOneResult(CreateProjectRow), Db.DbError)
-    create_project! = |params| Db.exec_returning_one_with!(stmt_create_project(params), decode_create_project_result)
+    create_project! = |params| {
+        req_json = encode_capped_statement_json(stmt_create_project(params), 1)?
+        ok_raw = Db.perform_db!("db.exec", req_json)?
+        decode_create_project_result(ok_raw)
+    }
 
     ## Look up a project by its unique slug.
     GetProjectBySlugParams : {
@@ -194,6 +209,9 @@ TaskQueries :: [].{
         parsed = Encoding.Json.parse(raw)
         match parsed {
             Ok(env) => {
+                if env.ok.rows.len() > 1 {
+                    return Err(LimitExceeded("result_rows_limit: query 'create_task' (:one_exec) returned ${env.ok.rows.len().to_str()} rows; expected at most 1"))
+                }
                 row =
                     match env.ok.rows.first() {
                         Ok(r) => Found(r)
@@ -213,7 +231,11 @@ TaskQueries :: [].{
     }
 
     create_task! : CreateTaskParams => Try(Db.ExecOneResult(CreateTaskRow), Db.DbError)
-    create_task! = |params| Db.exec_returning_one_with!(stmt_create_task(params), decode_create_task_result)
+    create_task! = |params| {
+        req_json = encode_capped_statement_json(stmt_create_task(params), 1)?
+        ok_raw = Db.perform_db!("db.exec", req_json)?
+        decode_create_task_result(ok_raw)
+    }
 
     ## Fetch a single task along with extracted JSON priority and tag count.
     GetTaskByIdParams : {
@@ -502,6 +524,9 @@ TaskQueries :: [].{
         parsed = Encoding.Json.parse(raw)
         match parsed {
             Ok(env) => {
+                if env.ok.rows.len() > 1 {
+                    return Err(LimitExceeded("result_rows_limit: query 'update_task_spec' (:one_exec) returned ${env.ok.rows.len().to_str()} rows; expected at most 1"))
+                }
                 row =
                     match env.ok.rows.first() {
                         Ok(w) => Found(convert_update_task_spec_row(w)?)
@@ -521,7 +546,11 @@ TaskQueries :: [].{
     }
 
     update_task_spec! : UpdateTaskSpecParams => Try(Db.ExecOneResult(UpdateTaskSpecRow), Db.DbError)
-    update_task_spec! = |params| Db.exec_returning_one_with!(stmt_update_task_spec(params), decode_update_task_spec_result)
+    update_task_spec! = |params| {
+        req_json = encode_capped_statement_json(stmt_update_task_spec(params), 1)?
+        ok_raw = Db.perform_db!("db.exec", req_json)?
+        decode_update_task_spec_result(ok_raw)
+    }
 
     ## Fetch a task's strongly typed nested TaskSpec and optional latest snapshot WorkflowState.
     GetTaskSpecParams : {
@@ -727,6 +756,9 @@ TaskQueries :: [].{
         parsed = Encoding.Json.parse(raw)
         match parsed {
             Ok(env) => {
+                if env.ok.rows.len() > 1 {
+                    return Err(LimitExceeded("result_rows_limit: query 'append_task_history' (:one_exec) returned ${env.ok.rows.len().to_str()} rows; expected at most 1"))
+                }
                 row =
                     match env.ok.rows.first() {
                         Ok(w) => Found(convert_append_task_history_row(w)?)
@@ -746,7 +778,11 @@ TaskQueries :: [].{
     }
 
     append_task_history! : AppendTaskHistoryParams => Try(Db.ExecOneResult(AppendTaskHistoryRow), Db.DbError)
-    append_task_history! = |params| Db.exec_returning_one_with!(stmt_append_task_history(params), decode_append_task_history_result)
+    append_task_history! = |params| {
+        req_json = encode_capped_statement_json(stmt_append_task_history(params), 1)?
+        ok_raw = Db.perform_db!("db.exec", req_json)?
+        decode_append_task_history_result(ok_raw)
+    }
 
     ## Read the append-only task_history audit log for a task in chronological order.
     ListTaskHistoryParams : {

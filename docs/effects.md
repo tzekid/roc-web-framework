@@ -204,3 +204,11 @@ This runs five stages against live local HTTP, HTTPS/TLS (ephemeral CA + leaf ce
 3. `roc check platform/Effects.roc`.
 4. `roc test platform/Effects.roc` (pure Base64, JSON, error-typing, and response-builder unit tests).
 5. Compiled Roc E2E binary (`tests/effects_roc_e2e.roc`) linked against `platform/Effects.roc` + `native/effects.c` + `libcurl`.
+
+### Local file management and process admission
+
+`Effects.fs_mkdir!`, `fs_rename!`, `fs_hard_link!` and `fs_delete_all!` operate under one supplied root and accept OS paths. Recursive removal accepts a maximum entry count and stops at 64 directory levels. A reported error can leave part of the tree removed. The root itself cannot be removed through this API.
+
+Open a bounded file reader with `Effects.file_open_reader!`. `file_read!` and `file_read_line!` advance the same handle. Each result contains bytes and an end-of-file flag. Close it with `file_close!`. Each read is limited to 1 MiB and the process admits up to 64 open file readers. `Effects.host_info!` reports the OS, machine architecture and executable path.
+
+The process admits eight simultaneous child commands by default. Configure `ROC_WEB_CMD_JOBS` (1–128) to change the limit. Excess launches return `CommandSaturated` immediately.

@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main(args):
+    if args.system_libs:
+        os.environ["ROC_WEB_TEST_SYSTEM_LIBS"]="1"
     build = ROOT / ".build" / "verification"
     build.mkdir(parents=True, exist_ok=True)
     records = []
@@ -48,6 +50,12 @@ def main(args):
         approval,
     )
     command("files and observability", sys.executable, "tests/files.py", approval)
+    command(
+        "structured telemetry and shutdown flush",
+        sys.executable,
+        "tests/observability.py",
+        approval,
+    )
     if args.browsers:
         command("browser form and live reader", "node", "tests/browser.cjs", approval)
     lifecycle = app("lifecycle", "tests/fixtures/lifecycle/main.roc")
@@ -77,12 +85,32 @@ def main(args):
         command("typed native effects", sys.executable, "tests/effects_e2e.py")
         command("declarative schema reconciliation", sys.executable, "tests/schema.py")
     if args.qualification:
-        command("live inbound first chunk and cancellation", sys.executable, "tests/transport_inbound_e2e.py")
-        command("request-scoped leases and statement reuse", sys.executable, "tests/leases.py")
-        command("normalized SQL unions and cardinality", sys.executable, "tests/sql_unions_e2e.py")
-        command("raw OS effects and body cursors", sys.executable, "tests/basic_effects_e2e.py")
+        command(
+            "live inbound first chunk and cancellation",
+            sys.executable,
+            "tests/transport_inbound_e2e.py",
+        )
+        command(
+            "request-scoped leases and statement reuse",
+            sys.executable,
+            "tests/leases.py",
+        )
+        command(
+            "normalized SQL unions and cardinality",
+            sys.executable,
+            "tests/sql_unions_e2e.py",
+        )
+        basic = app("basic-effects", "tests/fixtures/basic_effects/main.roc")
+        command(
+            "raw OS effects and body cursors",
+            sys.executable,
+            "tests/basic_effects_e2e.py",
+            basic,
+        )
         jobs = app("jobs", "tests/fixtures/jobs/main.roc")
-        command("request-free background publication", sys.executable, "tests/jobs.py", jobs)
+        command(
+            "request-free background publication", sys.executable, "tests/jobs.py", jobs
+        )
 
         stage = app("staging", "tests/fixtures/staging/main.roc")
         command(

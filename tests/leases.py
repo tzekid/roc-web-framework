@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1436,9 +1437,15 @@ class LeaseTests(unittest.TestCase):
                     b"Content-Length: 0\r\n"
                     b"Connection: close\r\n\r\n"
                 )
-                # Wait briefly so handler begins write transaction and enters hold sleep
-                time.sleep(0.10)
-            # Socket closed -> transport cancel hook invokes rf_storage_scope_leave immediately
+                deadline = time.monotonic() + 2
+                while not http_json(port, "GET", "/info")[1]["active_write_lease"]:
+                    if time.monotonic() >= deadline: self.fail("Handler never acquired its lease")
+                    time.sleep(.01)
+                # A reset is a full disconnect. A clean FIN is also the wire
+                # representation of SHUT_WR, for which the peer may still read.
+                sock.setsockopt(socket.SOL_SOCKET,socket.SO_LINGER,
+                                struct.pack("hh" if os.name=="nt" else "ii",1,0))
+            # The off-loop cancellation worker must release the lease immediately.
             t0 = time.monotonic()
             st, body = http_json(port, "POST", "/transfer?from=alice&to=bob&amount=10&note=after_cancel")
             elapsed_ms = (time.monotonic() - t0) * 1000.0

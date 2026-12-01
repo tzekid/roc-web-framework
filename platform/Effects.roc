@@ -25,6 +25,7 @@ Effects := [].{
 		TlsError(Str),
 		IoError(Str),
 		ProcessError(Str),
+		CommandSaturated(Str),
 		MultipartError(Str),
 		ProtocolError(Str),
 		Utf8Error(Str),
@@ -356,6 +357,7 @@ Effects := [].{
 		NetworkError(m) => "network_error: ${m}"
 		TlsError(m) => "tls_error: ${m}"
 		IoError(m) => "io_error: ${m}"
+		CommandSaturated(m) => "command_saturated: ${m}"
 		ProcessError(m) => "process_error: ${m}"
 		MultipartError(m) => "multipart_error: ${m}"
 		ProtocolError(m) => "protocol_error: ${m}"
@@ -380,6 +382,7 @@ Effects := [].{
 			"tls_error" => TlsError(after)
 			"io_error" => IoError(after)
 			"process_error" => ProcessError(after)
+			"command_saturated" => CommandSaturated(after)
 			"multipart_error" => MultipartError(after)
 			"protocol_error" => ProtocolError(after)
 			"utf8_error" => Utf8Error(after)
@@ -1337,6 +1340,72 @@ Effects := [].{
 		decode_dir_entries(Host.perform!("fs.list", payload))
 	}
 
+	## Create an empty directory inside a configured root. Its parent must exist.
+	fs_mkdir! : { root : OsPath, path : OsPath } => Try({}, Error)
+	fs_mkdir! = |args| {
+		_ = perform_json!("fs.mkdir", json_obj([json_kv("root", json_os_path(args.root)), json_kv("path", json_os_path(args.path))]))?
+		Ok({})
+	}
+
+	change_name! : Str, { root : OsPath, path : OsPath, to : OsPath } => Try({}, Error)
+	change_name! = |op, args| {
+		_ = perform_json!(op, json_obj([json_kv("root", json_os_path(args.root)), json_kv("path", json_os_path(args.path)), json_kv("to", json_os_path(args.to))]))?
+		Ok({})
+	}
+
+	fs_rename! : { root : OsPath, path : OsPath, to : OsPath } => Try({}, Error)
+	fs_rename! = |args| change_name!("fs.rename", args)
+
+	fs_hard_link! : { root : OsPath, path : OsPath, to : OsPath } => Try({}, Error)
+	fs_hard_link! = |args| change_name!("fs.hard_link", args)
+
+	host_info! : () => Try({ arch : Str, os : Str, executable : Str }, Error)
+	host_info! = || {
+		v = perform_json!("env.host", "{}")?
+		arch = j_str(v, "arch")?
+		os = j_str(v, "os")?
+		executable = j_str(v, "executable")?
+		Ok({ arch, os, executable })
+	}
+
+	## A reader keeps its original open file across reads and renames.
+	FileReader := [FileReader(U64)]
+	ReaderChunk : { bytes : List(U8), end : Bool }
+
+	file_open_reader! : { root : OsPath, path : OsPath } => Try(FileReader, Error)
+	file_open_reader! = |args| {
+		v = perform_json!("file.open_reader", json_obj([json_kv("root", json_os_path(args.root)), json_kv("path", json_os_path(args.path))]))?
+		Ok(FileReader(j_u64(v, "reader")?))
+	}
+
+	file_pull! : Str, FileReader, U64 => Try(ReaderChunk, Error)
+	file_pull! = |op, FileReader(id), max_bytes| {
+		v = perform_json!(op, Encoding.Json.to_str({ reader: id, max_bytes }))?
+		bytes = base64_decode(j_str(v, "body")?)?
+		end = j_bool(v, "end")?
+		Ok({ bytes, end })
+	}
+
+	file_read! : FileReader, U64 => Try(ReaderChunk, Error)
+	file_read! = |reader, max_bytes| file_pull!("file.read", reader, max_bytes)
+
+	## Return at most max_bytes from the current line, including its newline.
+	file_read_line! : FileReader, U64 => Try(ReaderChunk, Error)
+	file_read_line! = |reader, max_bytes| file_pull!("file.read_line", reader, max_bytes)
+
+	file_close! : FileReader => Try({}, Error)
+	file_close! = |FileReader(id)| {
+		_ = perform_json!("file.close", Encoding.Json.to_str({ reader: id }))?
+		Ok({})
+	}
+
+	## Remove a file or directory tree below the root. A limit/error can leave a partly removed tree.
+	fs_delete_all! : { root : OsPath, path : OsPath, max_entries : U64 } => Try({}, Error)
+	fs_delete_all! = |args| {
+		_ = perform_json!("fs.delete_tree", json_obj([json_kv("root", json_os_path(args.root)), json_kv("path", json_os_path(args.path)), json_kv("max_entries", args.max_entries.to_str())]))?
+		Ok({})
+	}
+
 	## Delete a regular file (or empty dir when `remove_empty_dir` is True) inside `root`.
 	fs_delete! : { root : Str, path : Str, remove_empty_dir : Bool } => Try({}, Error)
 	fs_delete! = |args| {
@@ -2195,7 +2264,11 @@ Effects := [].{
 					os_path_unix_bytes(seg_bs)
 				} else {
 					last = byte_at(bs, List.len(bs) - 1)
-					var $out = if last == '/' { bs } else { bs.append('/') }
+					var $out = if last == '/' {
+						bs
+					} else {
+						bs.append('/')
+					}
 					for b in seg_bs {
 						$out = $out.append(b)
 					}
@@ -2208,7 +2281,11 @@ Effects := [].{
 					os_path_windows_u16s(seg_ws)
 				} else {
 					last = u16_at(ws, List.len(ws) - 1)
-					var $out = if last == 47 or last == 92 { ws } else { ws.append(92) }
+					var $out = if last == 47 or last == 92 {
+						ws
+					} else {
+						ws.append(92)
+					}
 					for w in seg_ws {
 						$out = $out.append(w)
 					}
@@ -2236,7 +2313,11 @@ Effects := [].{
 					Ok(Utf8(s))
 				} else {
 					last = byte_at(bs, List.len(bs) - 1)
-					var $out = if last == '/' { bs } else { bs.append('/') }
+					var $out = if last == '/' {
+						bs
+					} else {
+						bs.append('/')
+					}
 					for b in segment {
 						$out = $out.append(b)
 					}
@@ -2250,7 +2331,11 @@ Effects := [].{
 					Ok(UnixBytes(bs))
 				} else {
 					last = byte_at(bs, List.len(bs) - 1)
-					var $out = if last == '/' { bs } else { bs.append('/') }
+					var $out = if last == '/' {
+						bs
+					} else {
+						bs.append('/')
+					}
 					for b in segment {
 						$out = $out.append(b)
 					}
@@ -2425,7 +2510,11 @@ Effects := [].{
 		atime_ms = j_i64(v, "atime_ms")?
 		has_created = j_bool(v, "has_created_time")?
 		raw_created = j_i64(v, "created_ms")?
-		created_ms = if has_created { Some(raw_created) } else { None }
+		created_ms = if has_created {
+			Some(raw_created)
+		} else {
+			None
+		}
 		readable = j_bool(v, "readable")?
 		writable = j_bool(v, "writable")?
 		executable = j_bool(v, "executable")?
@@ -2459,7 +2548,11 @@ Effects := [].{
 			atime_ms = j_i64(item, "atime_ms")?
 			has_created = j_bool(item, "has_created_time")?
 			raw_created = j_i64(item, "created_ms")?
-			created_ms = if has_created { Some(raw_created) } else { None }
+			created_ms = if has_created {
+				Some(raw_created)
+			} else {
+				None
+			}
 			readable = j_bool(item, "readable")?
 			writable = j_bool(item, "writable")?
 			executable = j_bool(item, "executable")?
@@ -2588,7 +2681,11 @@ Effects := [].{
 	## =====================================================================
 
 	ascii_upper_byte : U8 -> U8
-	ascii_upper_byte = |b| if b >= 'a' and b <= 'z' { b - 32 } else { b }
+	ascii_upper_byte = |b| if b >= 'a' and b <= 'z' {
+		b - 32
+	} else {
+		b
+	}
 
 	is_windows_reserved_stem : List(U8) -> Bool
 	is_windows_reserved_stem = |bytes| {
@@ -2629,7 +2726,11 @@ Effects := [].{
 		if max_bytes == 0 {
 			return Err(InvalidArgument("max_bytes must be >= 1"))
 		}
-		cap = if max_bytes > 255 { 255 } else { max_bytes }
+		cap = if max_bytes > 255 {
+			255
+		} else {
+			max_bytes
+		}
 		bytes = Str.to_utf8(name)
 		n = List.len(bytes)
 		if n == 0 {

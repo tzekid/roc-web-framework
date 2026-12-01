@@ -63,6 +63,13 @@ jobs:
           subprocess.run([sys.executable, 'tools/sdk.py', 'verify', str(matches[0]), '--target', target, '--json'], check=True)"
           "${{ runner.temp }}/sdk-dist" "${{ env.SDK_EXT }}" "${{ matrix.target }}"
 
+      - name: Build and exercise applications against the installed SDK
+        run: >-
+          python -c "import pathlib,subprocess,sys;
+          archive, = pathlib.Path(sys.argv[1]).glob('*.' + sys.argv[2]);
+          subprocess.run([sys.executable,'tests/sdk_apps.py',str(archive)],check=True)"
+          "${{ runner.temp }}/sdk-dist" "${{ env.SDK_EXT }}"
+
       - name: Stage SDK archive and checksum as CI artifact
         uses: actions/upload-artifact@v4
         with:
