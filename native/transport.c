@@ -1361,6 +1361,9 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
     uint64_t configured_workers = rf_env_u64("ROC_WEB_WORKERS", workers);
     if (configured_workers > 0 && configured_workers <= 64 && configured_workers <= server.sched.max_jobs)
         workers = (unsigned)configured_workers;
+    /* Keep enough producer pulls ready to fill the CPU pool across an event
+     * loop turn, leaving admission slots for requests blocked on durable I/O. */
+    if (server.sched.max_pull_jobs > 3 * workers) server.sched.max_pull_jobs = 3 * workers;
     size_t max_inb = workers > 1u ? (size_t)(workers / 2u) : 1u;
     if (max_inb > 16u) {
         max_inb = 16u;

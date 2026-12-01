@@ -40,6 +40,7 @@ jobs:
           python3 tests/writer_read_progress.py .build/approvals
           python3 tests/revision_frame.py .build/analytics
           python3 tests/feed_fast_hit.py .build/analytics
+          python3 tests/ingest_burst.py .build/analytics
           python3 bench/tails/test_sync_trace.py
       - uses: actions/upload-artifact@v4
         with:

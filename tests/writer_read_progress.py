@@ -16,6 +16,20 @@ from approvals import EDITOR, READER, Page, form, request
 from http_app import listener, stop
 
 
+def wait_depth(port, depth, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        metrics = request(port, "/metrics")[1]
+        high = re.search(rb'roc_web_writer_queue_high_water\{lane="interactive"\} (\d+)', metrics)
+        current = re.search(rb'roc_web_writer_queue_depth\{lane="interactive"\} (\d+)', metrics)
+        if high and current and int(high[1]) > 0:
+            active = int(current[1])
+            if (depth == 0 and active == 0) or (depth > 0 and active >= depth):
+                return
+        time.sleep(0.003)
+    raise AssertionError(f"Writer queue did not reach depth {depth}")
+
+
 def exercise(binary):
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "approval.sqlite"
@@ -23,6 +37,7 @@ def exercise(binary):
             binary,
             ROC_WEB_DB=str(db),
             ROC_WEB_DB_SYNCHRONOUS="FULL",
+            ROC_WEB_DB_MAX_STMT_MS="3000",
             ROC_WEB_JOBS="32",
             ROC_WEB_WORKERS="",
             ROC_WEB_METRICS="/metrics",
@@ -34,9 +49,9 @@ def exercise(binary):
             page.feed(request(port, "/", EDITOR)[1].decode())
             sent = [threading.Event() for _ in range(20)]
 
-            def submit(i):
+            def submit(i, title=None):
                 data, headers = form(
-                    {**page.fields, "title": f"queued-{i}", "key": f"{i:032x}"},
+                    {**page.fields, "title": title or f"queued-{i}", "key": f"{i:032x}"},
                     b"proof",
                 )
                 con = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
@@ -44,7 +59,8 @@ def exercise(binary):
                     con.request(
                         "POST", "/approvals", data, {**headers, "Authorization": EDITOR}
                     )
-                    sent[i].set()
+                    if i < len(sent):
+                        sent[i].set()
                     response = con.getresponse()
                     response.read()
                     return response.status
@@ -63,20 +79,10 @@ def exercise(binary):
                     # group and the expected five queued commands never exist.
                     writers.append(pool.submit(submit, 0))
                     assert sent[0].wait(1)
-                    for expected, indices in ((0, range(1, 6)), (1, ())):
-                        deadline = time.monotonic() + 2
-                        while time.monotonic() < deadline:
-                            metrics = request(port, "/metrics")[1]
-                            def metric(name):
-                                m = re.search(rb'roc_web_writer_' + name + rb'\{lane="interactive"\} (\d+)', metrics)
-                                return int(m[1]) if m else -1
-                            if metric(b"queue_high_water") >= 1 and (metric(b"queue_depth") == 0 if expected == 0 else metric(b"queue_depth") >= expected):
-                                break
-                            time.sleep(0.005)
-                        else:
-                            raise AssertionError(f"Writer queue did not reach depth {expected}")
-                        for i in indices:
-                            writers.append(pool.submit(submit, i))
+                    wait_depth(port, 0, 1)
+                    for i in range(1, 6):
+                        writers.append(pool.submit(submit, i))
+                    wait_depth(port, 1, 1)
                     for i in range(6, len(sent)):
                         writers.append(pool.submit(submit, i))
                     for event in sent:
@@ -99,6 +105,29 @@ def exercise(binary):
             metric = re.search(rb"roc_web_writer_grouped_commands_total (\d+)", request(port, "/metrics")[1])
             grouped = int(metric[1]) if metric else 0
             assert not immediate or grouped >= 2, grouped
+            # A trigger makes this backlog ineligible for a group. Its slow
+            # first member must not postpone later callers' one-second timeout.
+            with closing(sqlite3.connect(db)) as gate, ThreadPoolExecutor(max_workers=6) as pool:
+                gate.execute("""CREATE TRIGGER slow_approval AFTER INSERT ON approvals
+                    WHEN NEW.title='deadline-slow' BEGIN
+                    SELECT sum(x) FROM (WITH RECURSIVE seq(x) AS
+                    (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<100000000) SELECT x FROM seq); END""")
+                gate.execute("BEGIN IMMEDIATE")
+                try:
+                    first = pool.submit(submit, 30, "deadline-first")
+                    time.sleep(0.05)
+                    slow = pool.submit(submit, 31, "deadline-slow")
+                    wait_depth(port, 1, 0.6)
+                    followers = [pool.submit(submit, i, f"deadline-follower-{i}") for i in range(32, 35)]
+                    wait_depth(port, 4, 0.5)
+                finally:
+                    gate.rollback()
+                assert first.result(timeout=1) == 303
+                for follower in followers:
+                    assert follower.result(timeout=1.5) != 303
+                assert not slow.done(), "A waiting caller retired only after the slow transaction ended"
+                assert slow.result(timeout=7) != 303
+                assert gate.execute("SELECT count(*) FROM approvals WHERE title LIKE 'deadline-follower-%'").fetchone() == (0,)
             print(
                 json.dumps(
                     {
@@ -106,6 +135,7 @@ def exercise(binary):
                         "probe_ms": round(elapsed * 1000, 2),
                         "committed_after_unlock": len(sent),
                         "commands_in_group_commits": grouped,
+                        "queued_followers_expired_before_slow_write": len(followers),
                     }
                 ),
                 flush=True,

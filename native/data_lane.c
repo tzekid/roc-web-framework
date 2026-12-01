@@ -68,6 +68,11 @@ static queue *next_queue(void) {
     return &lane.batch;
   return &lane.urgent;
 }
+static void record_wait(queue *q, uint64_t wait) {
+  q->wait_ns += wait;
+  if (wait > q->wait_max_ns)
+    q->wait_max_ns = wait;
+}
 static void retire(write_job *job, queue *q, char *answer, uint64_t work) {
   q->completed++;
   q->work_ns += work;
@@ -89,9 +94,10 @@ static void writer(void *unused) {
     queue *owners[RF_STORAGE_COMMAND_GROUP_MAX];
     const char *payloads[RF_STORAGE_COMMAND_GROUP_MAX];
     char *answers[RF_STORAGE_COMMAND_GROUP_MAX] = {0};
-    unsigned n = 0;
+    unsigned n = 0, streak_after_first = 0;
     uint64_t begin = uv_hrtime();
-    while (n < RF_STORAGE_COMMAND_GROUP_MAX && (lane.urgent.first || lane.batch.first)) {
+    while (n < RF_STORAGE_COMMAND_GROUP_MAX &&
+           (lane.urgent.first || lane.batch.first)) {
       queue *q = next_queue();
       write_job *job = q->first;
       int command = !strcmp(job->op, "db.command");
@@ -111,9 +117,10 @@ static void writer(void *unused) {
       else if (lane.streak < 4)
         lane.streak++;
       job->started = 1;
-      q->wait_ns += wait;
-      if (wait > q->wait_max_ns)
-        q->wait_max_ns = wait;
+      if (n == 0)
+        streak_after_first = lane.streak;
+      else
+        q->count++; /* Reserve its queue slot until the group is resolved. */
       jobs[n] = job;
       owners[n] = q;
       payloads[n++] = job->json;
@@ -122,39 +129,47 @@ static void writer(void *unused) {
     }
     if (n == 0)
       continue;
-    uv_mutex_unlock(&lane.lock);
-    int outcome = n > 1 ? rf_storage_command_group(payloads, answers, n)
-                        : RF_GROUP_UNAVAILABLE;
-    if (outcome != RF_GROUP_UNAVAILABLE) {
+    int outcome = RF_GROUP_UNAVAILABLE;
+    if (n > 1) {
+      uv_mutex_unlock(&lane.lock);
+      outcome = rf_storage_command_group(payloads, answers, n);
       uv_mutex_lock(&lane.lock);
+    }
+    if (outcome != RF_GROUP_UNAVAILABLE) {
       uint64_t elapsed = uv_hrtime() - begin;
       if (outcome == RF_GROUP_COMMITTED) {
         lane.groups++;
         lane.grouped_commands += n;
       }
-      for (unsigned i = 0; i < n; i++)
+      for (unsigned i = 0; i < n; i++) {
+        if (i)
+          owners[i]->count--;
+        record_wait(owners[i], begin - jobs[i]->enqueued);
         retire(jobs[i], owners[i], answers[i], elapsed);
+      }
       continue;
     }
 
-    /* A declined group has no committed work. Release each caller immediately
-     * after its own transaction, respecting its original queue deadline. */
-    for (unsigned i = 0; i < n; i++) {
-      uint64_t started = uv_hrtime();
-      int expired = n > 1 && started - jobs[i]->enqueued >= 1000000000ULL;
-      char *answer = expired ? rejected() : rf_storage(jobs[i]->op, payloads[i]);
-      uv_mutex_lock(&lane.lock);
-      if (expired) {
-        owners[i]->rejected++;
-        jobs[i]->result = answer;
-        jobs[i]->done = 1;
-        uv_cond_signal(&jobs[i]->wake);
-      } else {
-        retire(jobs[i], owners[i], answer, uv_hrtime() - started);
-      }
-      if (i + 1 < n)
-        uv_mutex_unlock(&lane.lock);
+    /* Only the first command is starting. Restore the other callers to their
+     * original FIFO positions and wake them to enforce their own deadlines
+     * even if the first transaction blocks for seconds. */
+    lane.streak = streak_after_first;
+    for (unsigned i = n; i-- > 1;) {
+      queue *q = owners[i];
+      write_job *job = jobs[i];
+      job->started = 0;
+      job->next = q->first;
+      q->first = job;
+      if (!q->last)
+        q->last = job;
+      uv_cond_signal(&job->wake);
     }
+    record_wait(owners[0], begin - jobs[0]->enqueued);
+    uv_mutex_unlock(&lane.lock);
+    uint64_t started = uv_hrtime();
+    char *answer = rf_storage(jobs[0]->op, payloads[0]);
+    uv_mutex_lock(&lane.lock);
+    retire(jobs[0], owners[0], answer, uv_hrtime() - started);
   }
   uv_mutex_unlock(&lane.lock);
 }
@@ -185,8 +200,12 @@ char *rf_data_call(const char *op, const char *json) {
     return rejected();
   uv_mutex_lock(&lane.lock);
   queue *q = background ? &lane.batch : &lane.urgent;
+  /* An ingest burst may borrow unused slots until 32 total writes are
+   * waiting. Under interactive load the ordinary 16-slot allowance applies.
+   * Ingest alone can never fill the 64-slot writer queue. */
+  int ingest_room = q->count < 16 || lane.urgent.count + lane.batch.count < 32;
   if (lane.running && !lane.stop && lane.urgent.count + lane.batch.count < 64 &&
-      (!background || q->count < 16)) {
+      (!background || ingest_room)) {
     if (q->last)
       q->last->next = &job;
     else
