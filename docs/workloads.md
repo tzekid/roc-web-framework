@@ -133,3 +133,5 @@ The four-CPU analytics run durably wrote 9,999.8 logical events/s while serving 
 [Earlier run](../bench/results/linux-mixed-initial.json) · [Qualification results](../bench/results/linux-mixed-qualification.json) · [Hosted jobs](https://github.com/tzekid/roc-web-framework/actions/runs/46564710659)
 
 At release implementation `922a200`, a second measurement delivered all expected revisions at 9,999.6 logical events/s. The observed interactive p99 was 156.21 ms and delivery p99 was 51.97 ms. Both exceeded their stretch thresholds. The single-CPU FULL approval run again passed at 1.61 ms p99 and zero errors. [Release receipts](../bench/results/v0.1.0-linux.json)
+
+A repeat on the same release code again served 500 approval requests/s with no errors. FULL approval p99 was 70.45 ms and NORMAL p99 was 1.38 ms. Analytics achieved 9,999.3 logical events/s with all 2,000 subscribers caught up, 7.20 ms interactive p99 and 30.73 ms delivery p99. Both runs are in the raw receipt file. [Repeat workflow](https://github.com/tzekid/roc-web-framework/actions/runs/46567550710)

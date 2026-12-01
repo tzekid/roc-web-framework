@@ -1502,5 +1502,422 @@
         "qualified": true
       }
     }
+  },
+  "workload_repeat_run": "https://github.com/tzekid/roc-web-framework/actions/runs/46567550710",
+  "workload_repeat": {
+    "analytics-stretch": {
+      "coalescing": {
+        "average_revisions_per_frame": 1.278,
+        "coalesced_frame_ratio": 0.278,
+        "coalesced_frames": 392000,
+        "description": "Stream-side coalescing when a woken SSE stream pulls multiple newly committed _rf_events rows in one db.events query and emits a single SSE update frame carrying all covered revision IDs.",
+        "max_revisions_per_frame": 2,
+        "uncoalesced_frames": 1016000
+      },
+      "config": {
+        "batch_size": 250,
+        "drain_seconds": 15,
+        "offered_batch_rate": 40,
+        "offered_interactive_rps": 20,
+        "offered_logical_rate": 10000,
+        "seconds": 15,
+        "server_db_max_readers": 16,
+        "server_max_connections": 276,
+        "server_max_jobs": 64,
+        "server_max_streams": 2256,
+        "sse_mode": "h2",
+        "sse_tcp_connections": 20,
+        "streams": 2000,
+        "streams_per_conn": 100
+      },
+      "durable_events": {
+        "baseline_revision": 4,
+        "description": "Durable _rf_events rows committed atomically with ingest batches (1 durable rollup event per batch) and interactive commands (1 durable event per command).",
+        "durable_events_per_sec": 59.996,
+        "final_committed_revision": 904,
+        "logical_events_per_batch_event": 250,
+        "total_committed": 900
+      },
+      "errors_and_gaps": {
+        "ingest_errors": 0,
+        "interactive_errors": 0,
+        "sqlite_durability_verified": true,
+        "sse_connect_errors": 0,
+        "sse_duplicate_or_out_of_order": 0,
+        "sse_gap_events": 0,
+        "sse_incomplete_streams": 0,
+        "sse_parse_errors": 0,
+        "sse_reset_events": 0,
+        "sse_stream_errors": 0,
+        "sse_unexplained_revision_gaps": 0,
+        "unmatched_sse_revisions": 0
+      },
+      "fanout": {
+        "caught_up_streams": 2000,
+        "connected_streams": 2000,
+        "description": "Wire-level SSE fan-out across concurrent durable streams versus durable-event and logical-event fan-out represented by those frames.",
+        "durable_event_deliveries_per_sec": 119991.671,
+        "durable_event_deliveries_total": 1800000,
+        "incomplete_streams": 0,
+        "logical_event_fanout_per_sec": 19998611.874,
+        "logical_event_fanout_total": 300000000,
+        "sse_frames_delivered_total": 1408000,
+        "sse_frames_per_sec": 93860.152,
+        "sse_mode": "h2",
+        "sse_tcp_connections": 20,
+        "sse_wire_bytes_total": 558792000,
+        "sse_wire_mb_per_sec": 35.525,
+        "survived_streams": 2000,
+        "target_streams": 2000
+      },
+      "host": {
+        "arch": "amd64",
+        "cpu_model": "Intel(R) Xeon(R) 6975P-C",
+        "generator_cpu_pinned": false,
+        "generator_cpus_allowed_list": "0-3",
+        "kernel_release": "7.0.0-1018-aws",
+        "os": "linux",
+        "runtime_cpus": 4,
+        "server_cpu_pin": {
+          "requested": "none",
+          "applied": false,
+          "cpu": null,
+          "cpus_allowed_list": "0-3",
+          "method": "unpinned"
+        }
+      },
+      "interactive_commands": {
+        "achieved_rps": 19.999,
+        "command_latency_ms": {
+          "count": 300,
+          "max_ms": 10.715,
+          "p50_ms": 2.287,
+          "p95_ms": 5.012,
+          "p999_ms": 10.447,
+          "p99_ms": 7.196
+        },
+        "committed_total": 300,
+        "description": "Interactive console mutations committed via higher-priority Db.command! urgent writer lane alongside Db.ingest!.",
+        "errors": 0,
+        "expected_sqlite_commands": 302,
+        "http_ok": 300,
+        "offered_rps": 20,
+        "offered_total": 300,
+        "status_counts": {
+          "200": 300
+        },
+        "verified_sqlite_commands": 302
+      },
+      "logical_throughput": {
+        "achieved_ingest_batches_per_sec": 39.997,
+        "achieved_logical_events_per_sec": 9999.313,
+        "batch_size": 250,
+        "description": "Logical analytics events durably inserted as individual SQLite rows via bounded batch Db.ingest! transactions.",
+        "expected_sqlite_event_rows": 150020,
+        "ingest_batch_latency_ms": {
+          "count": 600,
+          "max_ms": 16.717,
+          "p50_ms": 3.012,
+          "p95_ms": 7.133,
+          "p999_ms": 16.256,
+          "p99_ms": 11.187
+        },
+        "ingest_batches_committed": 600,
+        "ingest_batches_offered": 600,
+        "ingest_errors": 0,
+        "ingest_http_ok": 600,
+        "ingest_status_counts": {
+          "200": 600
+        },
+        "logical_events_committed": 150000,
+        "offered_ingest_batches_per_sec": 40,
+        "offered_logical_events_per_sec": 10000,
+        "sqlite_durability_verified": true,
+        "verified_sqlite_batches": 602,
+        "verified_sqlite_event_rows": 150020
+      },
+      "loopback_only": "127.0.0.1",
+      "profile": "analytics stretch workload: bounded batch Db.ingest! + interactive Db.command! + durable SSE console fan-out (FULL SQLite durability, shared-non-personal-cached)",
+      "projection_mode": "shared-non-personal-cached",
+      "receipt_latency": {
+        "commit_to_client_all_ms": {
+          "count": 1800000,
+          "max_ms": 39.654,
+          "p50_ms": 13.08,
+          "p95_ms": 25.518,
+          "p999_ms": 35.759,
+          "p99_ms": 30.727
+        },
+        "commit_to_client_ingest_ms": {
+          "count": 1200000,
+          "max_ms": 39.654,
+          "p50_ms": 13.879,
+          "p95_ms": 26.454,
+          "p999_ms": 36.413,
+          "p99_ms": 31.491
+        },
+        "commit_to_client_interactive_ms": {
+          "count": 600000,
+          "max_ms": 36.823,
+          "p50_ms": 11.775,
+          "p95_ms": 22.54,
+          "p999_ms": 34.09,
+          "p99_ms": 27.832
+        },
+        "description": "commit_to_client_* measures exact post-commit unix_nanos to client SSE frame receipt for EVERY (stream, revision) delivery even when coalesced; durable_created_to_client_* measures directly from _rf_events.created_at embedded in each SSE frame (oldest and newest event in frame).",
+        "durable_created_to_client_newest_ms": {
+          "count": 1408000,
+          "max_ms": 40.668,
+          "p50_ms": 14.039,
+          "p95_ms": 27.465,
+          "p999_ms": 37.524,
+          "p99_ms": 32.63
+        },
+        "durable_created_to_client_oldest_ms": {
+          "count": 1408000,
+          "max_ms": 40.668,
+          "p50_ms": 14.372,
+          "p95_ms": 27.644,
+          "p999_ms": 37.654,
+          "p99_ms": 32.872
+        }
+      },
+      "server": {
+        "exit_code": 0,
+        "feed_cache": {
+          "bypasses": 0,
+          "bytes": 354050,
+          "commit_gen": 905,
+          "entries": 512,
+          "evictions": 192,
+          "hits": 1427286,
+          "inflight": 0,
+          "invalidation_gen": 1,
+          "invalidations": 0,
+          "max_bytes": 4194304,
+          "max_entries": 512,
+          "misses": 715,
+          "singleflight_hits": 3523,
+          "singleflight_waits": 3523,
+          "stale_discards": 0,
+          "stores": 715
+        },
+        "max_rss_kib": 24384,
+        "sys_cpu_seconds": 10.785,
+        "transport_metrics": {
+          "roc_web_representation_bytes_total": 199927,
+          "roc_web_transport_connections_high_water": 23,
+          "roc_web_transport_handler_jobs_admitted_total": 2907,
+          "roc_web_transport_jobs_high_water": 50,
+          "roc_web_transport_late_completions_total": 0,
+          "roc_web_transport_pull_jobs_admitted_total": 2580695,
+          "roc_web_transport_pull_queue_high_water": 2000,
+          "roc_web_transport_revision_heartbeats_total": 0,
+          "roc_web_transport_revision_immediate_rewakes_total": 547528,
+          "roc_web_transport_revision_waiters_high_water": 2000,
+          "roc_web_transport_revision_wakes_total": 621487,
+          "roc_web_transport_streams_canceled_total": 0,
+          "roc_web_transport_streams_high_water": 2000
+        },
+        "user_cpu_seconds": 20.905
+      },
+      "shared_projection_requested": true,
+      "sqlite_synchronous": "FULL",
+      "sqlite_synchronous_configurable": true,
+      "sqlite_synchronous_env": "ROC_WEB_DB_SYNCHRONOUS=FULL",
+      "sqlite_synchronous_pragma_value": 2,
+      "sqlite_synchronous_verified_by_writer": true,
+      "timing": {
+        "drain_elapsed_seconds": 0,
+        "sse_ramp_seconds": 0.074,
+        "total_stream_seconds": 15.001,
+        "write_elapsed_seconds": 15.001
+      },
+      "unrealized_targets": []
+    },
+    "approvals-1vcpu-FULL": {
+      "achieved_rps": 499.9980173578618,
+      "all": {
+        "p50_ms": 0.875261,
+        "p95_ms": 2.976865,
+        "p999_ms": 179.02286,
+        "p99_ms": 70.451785
+      },
+      "arch": "amd64",
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "elapsed_seconds": 20.000079306,
+      "errors": 0,
+      "generator_cpu_pinned": false,
+      "generator_cpus_allowed_list": "0-3",
+      "kernel_release": "7.0.0-1020-azure",
+      "loopback_only": "127.0.0.1",
+      "offered_rps": 500,
+      "os": "linux",
+      "profile": "approval queue, 90% HTML reads and 10% authenticated multipart writes, FULL SQLite durability, 100 warm rows",
+      "read_count": 9000,
+      "read_errors": 0,
+      "reads": {
+        "p50_ms": 0.820347,
+        "p95_ms": 1.329521,
+        "p999_ms": 100.415685,
+        "p99_ms": 45.008089
+      },
+      "requests": 10000,
+      "runtime_cpus": 4,
+      "seconds": 20,
+      "server": {
+        "cpu_utilization_of_one_vcpu": 0.11047831192034975,
+        "exit_code": 0,
+        "max_rss_kib": 16484,
+        "sys_cpu_seconds": 0.685966,
+        "user_cpu_seconds": 1.523609
+      },
+      "server_cpu_pin": {
+        "requested": "auto",
+        "applied": true,
+        "cpu": 0,
+        "cpus_allowed_list": "0",
+        "method": "taskset"
+      },
+      "sqlite_synchronous": "FULL",
+      "sqlite_synchronous_configurable": true,
+      "sqlite_synchronous_env": "ROC_WEB_DB_SYNCHRONOUS=FULL",
+      "sqlite_synchronous_pragma_value": 2,
+      "sqlite_synchronous_verified_by_writer": true,
+      "status_counts": {
+        "200": 9000,
+        "303": 1000
+      },
+      "worker_override": "",
+      "write_count": 1000,
+      "write_errors": 0,
+      "writer_and_admission_metrics": [
+        "roc_web_transport_jobs_active 1",
+        "roc_web_transport_jobs_high_water 64",
+        "roc_web_writer_completed_total{lane=\"interactive\"} 1100",
+        "roc_web_writer_rejected_total{lane=\"interactive\"} 0",
+        "roc_web_writer_queue_depth{lane=\"interactive\"} 0",
+        "roc_web_writer_queue_high_water{lane=\"interactive\"} 7",
+        "roc_web_writer_wait_nanoseconds_total{lane=\"interactive\"} 7643411508",
+        "roc_web_writer_wait_nanoseconds_max{lane=\"interactive\"} 232755903",
+        "roc_web_writer_work_nanoseconds_total{lane=\"interactive\"} 5256172586",
+        "roc_web_writer_work_nanoseconds_max{lane=\"interactive\"} 252498104",
+        "roc_web_writer_completed_total{lane=\"ingest\"} 0",
+        "roc_web_writer_rejected_total{lane=\"ingest\"} 0",
+        "roc_web_writer_queue_depth{lane=\"ingest\"} 0",
+        "roc_web_writer_queue_high_water{lane=\"ingest\"} 0",
+        "roc_web_writer_wait_nanoseconds_total{lane=\"ingest\"} 0",
+        "roc_web_writer_wait_nanoseconds_max{lane=\"ingest\"} 0",
+        "roc_web_writer_work_nanoseconds_total{lane=\"ingest\"} 0",
+        "roc_web_writer_work_nanoseconds_max{lane=\"ingest\"} 0"
+      ],
+      "writes": {
+        "p50_ms": 1.564719,
+        "p95_ms": 77.993622,
+        "p999_ms": 235.194875,
+        "p99_ms": 179.02286
+      }
+    },
+    "approvals-1vcpu-NORMAL": {
+      "achieved_rps": 499.9924860129217,
+      "all": {
+        "p50_ms": 0.762223,
+        "p95_ms": 1.261646,
+        "p999_ms": 1.574314,
+        "p99_ms": 1.382666
+      },
+      "arch": "amd64",
+      "cpu_model": "Intel(R) Xeon(R) 6975P-C",
+      "elapsed_seconds": 20.000300564,
+      "errors": 0,
+      "generator_cpu_pinned": false,
+      "generator_cpus_allowed_list": "0-3",
+      "kernel_release": "7.0.0-1018-aws",
+      "loopback_only": "127.0.0.1",
+      "offered_rps": 500,
+      "os": "linux",
+      "profile": "approval queue, 90% HTML reads and 10% authenticated multipart writes, NORMAL SQLite durability, 100 warm rows",
+      "read_count": 9000,
+      "read_errors": 0,
+      "reads": {
+        "p50_ms": 0.766444,
+        "p95_ms": 1.259282,
+        "p999_ms": 1.481857,
+        "p99_ms": 1.377432
+      },
+      "requests": 10000,
+      "runtime_cpus": 4,
+      "seconds": 20,
+      "server": {
+        "cpu_utilization_of_one_vcpu": 0.0887640660358628,
+        "exit_code": 0,
+        "max_rss_kib": 15332,
+        "sys_cpu_seconds": 0.303703,
+        "user_cpu_seconds": 1.471605
+      },
+      "server_cpu_pin": {
+        "requested": "auto",
+        "applied": true,
+        "cpu": 0,
+        "cpus_allowed_list": "0",
+        "method": "taskset"
+      },
+      "sqlite_synchronous": "NORMAL",
+      "sqlite_synchronous_configurable": true,
+      "sqlite_synchronous_env": "ROC_WEB_DB_SYNCHRONOUS=NORMAL",
+      "sqlite_synchronous_pragma_value": 1,
+      "sqlite_synchronous_verified_by_writer": true,
+      "status_counts": {
+        "200": 9000,
+        "303": 1000
+      },
+      "worker_override": "",
+      "write_count": 1000,
+      "write_errors": 0,
+      "writer_and_admission_metrics": [
+        "roc_web_transport_jobs_active 1",
+        "roc_web_transport_jobs_high_water 3",
+        "roc_web_writer_completed_total{lane=\"interactive\"} 1100",
+        "roc_web_writer_rejected_total{lane=\"interactive\"} 0",
+        "roc_web_writer_queue_depth{lane=\"interactive\"} 0",
+        "roc_web_writer_queue_high_water{lane=\"interactive\"} 1",
+        "roc_web_writer_wait_nanoseconds_total{lane=\"interactive\"} 18611316",
+        "roc_web_writer_wait_nanoseconds_max{lane=\"interactive\"} 12886472",
+        "roc_web_writer_work_nanoseconds_total{lane=\"interactive\"} 160403676",
+        "roc_web_writer_work_nanoseconds_max{lane=\"interactive\"} 33510120",
+        "roc_web_writer_completed_total{lane=\"ingest\"} 0",
+        "roc_web_writer_rejected_total{lane=\"ingest\"} 0",
+        "roc_web_writer_queue_depth{lane=\"ingest\"} 0",
+        "roc_web_writer_queue_high_water{lane=\"ingest\"} 0",
+        "roc_web_writer_wait_nanoseconds_total{lane=\"ingest\"} 0",
+        "roc_web_writer_wait_nanoseconds_max{lane=\"ingest\"} 0",
+        "roc_web_writer_work_nanoseconds_total{lane=\"ingest\"} 0",
+        "roc_web_writer_work_nanoseconds_max{lane=\"ingest\"} 0"
+      ],
+      "writes": {
+        "p50_ms": 0.745993,
+        "p95_ms": 1.275378,
+        "p999_ms": 14.074109,
+        "p99_ms": 1.405156
+      }
+    }
+  },
+  "p99_target_checks": {
+    "first": {
+      "approval_full_ms": 1.607268,
+      "approval_full_within_25_ms": true,
+      "interactive_ms": 156.212,
+      "interactive_under_25_ms": false,
+      "delivery_ms": 51.965,
+      "delivery_under_50_ms": false
+    },
+    "repeat": {
+      "approval_full_ms": 70.451785,
+      "approval_full_within_25_ms": false,
+      "interactive_ms": 7.196,
+      "interactive_under_25_ms": true,
+      "delivery_ms": 30.727,
+      "delivery_under_50_ms": true
+    }
   }
 }
