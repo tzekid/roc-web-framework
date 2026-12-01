@@ -1,6 +1,6 @@
 # Workload Measurements
 
-The approval benchmark measures interactive reads and writes with the server pinned to one logical CPU. The analytics benchmark measures durable ingest and delivery to 2,000 subscribers. The hosted results appear at the end of this guide.
+The approval benchmark measures interactive reads and writes with the server pinned to one logical CPU. The analytics benchmark measures durable ingest and delivery to 2,000 subscribers. The release measurements appear at the end of this guide. The follow-up compares both binaries on the same machines and records individual WAL syncs. [Durable latency study](durable-latency.md)
 
 ## Ownership & Files
 

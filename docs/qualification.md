@@ -1,5 +1,7 @@
 # Release evidence
 
+Subsequent matched trials investigate the spread in approval and analytics p99. [FULL durability and subscriber latency](durable-latency.md)
+
 ## v0.1.0 release measurements
 
 The implementation at `922a200` completed all eight capacity jobs. One million idle HTTP/1.1 connections used 1.50 GiB of server RSS at peak and 16.0 MiB after disconnect. One million parked HTTP/2 event streams, multiplexed across 10,000 TCP connections, used 1.43 GiB at peak and 8.7 MiB after disconnect. Both returned to 12 descriptors. Separate encrypted runs reached 10,000 HTTP/1.1 connections and 100,000 HTTP/2 event streams. [Capacity run](https://github.com/tzekid/roc-web-framework/actions/runs/46566446233)

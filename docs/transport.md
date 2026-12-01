@@ -35,10 +35,10 @@ The transport combines a single-threaded `libuv` reactor with sans-I/O protocol 
 
 ### Off-Loop Execution & Fairness
 
-`rf_handler` and `rf_producer.pull` never run on the `libuv` event loop thread. Both run on a dedicated bounded worker pool sized to `min(max_jobs, clamp(uv_available_parallelism(), 2, 16))`.
+`rf_handler` and `rf_producer.pull` never run on the `libuv` event loop thread. Both use a bounded worker pool. Its default size is `min(max_jobs, clamp(uv_available_parallelism(), 8, 16))`. When almost every worker is waiting on the durable writer, the pool can start additional workers, up to `min(max_jobs, 32)` total. Those workers run callbacks only while the waits leave room for more work. Setting `ROC_WEB_WORKERS` fixes the thread count.
 
 - Total in-flight worker jobs (handlers + producer pulls) never exceed `cfg->max_jobs` (default `64`).
-- Concurrent producer pull jobs are bounded to `max_pull_jobs` (`max_jobs - max(1, max_jobs / 4)` for `max_jobs > 4`, `max_jobs - 1` for `2..4`, `1` for `1`), reserving worker slots so a large SSE commit-wake wave never starves fresh HTTP requests (`POST` mutations, health checks, or probes).
+- Concurrent producer pull jobs are bounded to `max_pull_jobs` (`max_jobs - max(1, max_jobs / 4)` for `max_jobs > 4`, `max_jobs - 1` for `2..4`, `1` for `1`), with a further cap of three pulls per base worker. This reserves admission slots for incoming HTTP requests during a large SSE wake.
 - Streams ready to pull wait in a zero-allocation intrusive FIFO queue (`pull_ready_head`/`pull_ready_tail`) drained on job completion for fair round-robin progress.
 - Total simultaneously open streaming producers are bounded by `max_active_producers` (default `max_connections`, or `max_connections * 4` when `max_connections < 64`; overrideable via `RF_MAX_STREAMS`). Excess streams receive `503 Service Unavailable`.
 
@@ -93,6 +93,8 @@ void observe(unsigned status, uint64_t representation_bytes, unsigned terminal_c
 - **HTTP/2 framing**: `h2_data_read_cb` returns `NGHTTP2_ERR_DEFERRED` whenever no pulled bytes are buffered, flushing headers/frames immediately without blocking sibling streams, and calls `nghttp2_session_resume_data` when `RF_DATA` or `RF_END` arrives.
 
 ### Lost-Wake-Free Revision Waiting
+
+An SSE producer can return its last bytes and its next revision wait in one step. The event loop drains those bytes under ordinary flow control, then checks the publication epoch captured before the read. HTTP/2 streams completing together share one connection pump.
 
 Parked event streams avoid polling and avoid holding worker threads:
 
