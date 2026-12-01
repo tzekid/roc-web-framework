@@ -572,6 +572,7 @@ void rf_h1_cleanup(rf_conn *conn) {
     h1->sending_body = false;
     h1->waiting_job = false;
     h1->producer_mode = false;
+    h1->after_data_revision_ms = 0;
     h1->chunked_response = false;
     h1->response_status = 0;
     h1->response_bytes_sent = 0;
@@ -1053,6 +1054,19 @@ bool rf_h1_try_submit_pull(rf_conn *conn) {
 
     rf_server *server = conn->server;
     rf_producer *prod = h1->active_response.producer;
+    if (h1->after_data_revision_ms) {
+        rf_sched_pull_action act = rf_sched_park_after_data(&server->sched, &h1->sched_stream,
+            prod->wake_epoch, h1->after_data_revision_ms, rf_wake_epoch(), rf_server_now_ms(server));
+        h1->after_data_revision_ms = 0;
+        if (act.kind == RF_PULL_ACT_START_REV_WAIT) {
+            if (!rf_wait_timer_arm(&h1->wait_timer, conn, 0, act.timer_ms)) {
+                rf_sched_record_drop(&server->sched, RF_DROP_PRODUCER_ERROR);
+                rf_h1_observe_once(conn, RF_TERMINAL_ERROR);
+                rf_conn_close(conn);
+            }
+        }
+        return true;
+    }
     rf_job *job = rf_job_create_pull(server, conn, 0, prod, RF_PULL_CHUNK_BYTES);
     if (!job) {
         rf_sched_record_drop(&server->sched, RF_DROP_PRODUCER_ERROR);
@@ -1089,7 +1103,8 @@ void rf_h1_on_wait_timer(rf_conn *conn) {
 
 bool rf_h1_on_revision_wake(rf_conn *conn) {
     rf_h1_conn *h1 = &conn->h1;
-    rf_wait_timer_cancel(&h1->wait_timer);
+    /* This stream will commonly park again on the next frame. */
+    if (h1->wait_timer) uv_timer_stop(&h1->wait_timer->timer);
     if (conn->closing || !h1->has_active_response || !h1->producer_mode) {
         return false;
     }
@@ -1104,7 +1119,7 @@ void rf_h1_on_pull_done(rf_conn *conn, rf_job *job) {
     uint64_t cur_epoch = (job->pull_result == RF_WAIT_REVISION) ? rf_wake_epoch() : 0;
     rf_sched_pull_action act = rf_sched_stream_on_pull_result(
         &server->sched, &h1->sched_stream,
-        (uint32_t)job->pull_result, snap_epoch, job->pull_wait_ms,
+        (uint32_t)(job->pull_result == RF_DATA_THEN_REVISION ? RF_DATA : job->pull_result), snap_epoch, job->pull_wait_ms,
         cur_epoch, rf_server_now_ms(server));
 
     if (act.kind == RF_PULL_ACT_DROP_LATE || !h1->has_active_response) {
@@ -1122,6 +1137,8 @@ void rf_h1_on_pull_done(rf_conn *conn, rf_job *job) {
 
     switch ((rf_sched_pull_action_kind)act.kind) {
         case RF_PULL_ACT_EMIT_DATA: {
+            if (job->pull_result == RF_DATA_THEN_REVISION)
+                h1->after_data_revision_ms = job->pull_wait_ms ? job->pull_wait_ms : 1;
             size_t n = job->pull_written;
             if (n == 0 || n > job->pull_cap) {
                 rf_sched_record_drop(&server->sched, RF_DROP_PRODUCER_ERROR);
@@ -1161,8 +1178,7 @@ void rf_h1_on_pull_done(rf_conn *conn, rf_job *job) {
         }
         case RF_PULL_ACT_START_TIMER:
         case RF_PULL_ACT_START_REV_WAIT: {
-            h1->wait_timer = rf_wait_timer_start(conn, 0, act.timer_ms);
-            if (!h1->wait_timer) {
+            if (!rf_wait_timer_arm(&h1->wait_timer, conn, 0, act.timer_ms)) {
                 rf_sched_record_drop(&server->sched, RF_DROP_PRODUCER_ERROR);
                 rf_h1_observe_once(conn, RF_TERMINAL_ERROR);
                 rf_conn_close(conn);
@@ -1247,6 +1263,7 @@ void rf_h1_on_job_done(rf_conn *conn, rf_response *res) {
     h1->body_offset = 0;
     h1->sending_body = false;
     h1->producer_mode = false;
+    h1->after_data_revision_ms = 0;
     h1->chunked_response = false;
     h1->producer_length = -1;
 
@@ -1420,6 +1437,7 @@ static void rf_h1_finish_response(rf_conn *conn) {
     h1->sending_body = false;
     h1->body_offset = 0;
     h1->producer_mode = false;
+    h1->after_data_revision_ms = 0;
     h1->chunked_response = false;
     h1->response_status = 0;
     h1->response_bytes_sent = 0;

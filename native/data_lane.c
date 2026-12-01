@@ -8,6 +8,9 @@
 /* Callers retain the operation and JSON until the job retires. A caller can
  * withdraw queued work at its deadline. A started write resolves exactly once.
  */
+extern int rf_http_writer_wait_begin(void);
+extern void rf_http_writer_wait_end(void);
+
 typedef struct write_job {
   const char *op, *json;
   char *result;
@@ -27,6 +30,7 @@ static struct {
   uv_thread_t worker;
   queue urgent, batch;
   unsigned streak;
+  unsigned borrowed_workers;
   int running, stop;
 } lane;
 static uv_once_t once = UV_ONCE_INIT, locks = UV_ONCE_INIT;
@@ -129,7 +133,11 @@ char *rf_data_call(const char *op, const char *json) {
     if (q->count > q->peak)
       q->peak = q->count;
     uv_cond_signal(&lane.ready);
-    uint64_t deadline = uv_hrtime() + 1000000000;
+    uint64_t deadline = job.enqueued + 1000000000;
+    uv_mutex_unlock(&lane.lock);
+    int borrowed = rf_http_writer_wait_begin();
+    uv_mutex_lock(&lane.lock);
+    lane.borrowed_workers += (unsigned)borrowed;
     while (!job.done) {
       if (job.started) {
         uv_cond_wait(&job.wake, &lane.lock);
@@ -142,6 +150,7 @@ char *rf_data_call(const char *op, const char *json) {
       }
       uv_cond_timedwait(&job.wake, &lane.lock, deadline - now);
     }
+    rf_http_writer_wait_end();
   }
   if (!job.done)
     q->rejected++;
@@ -167,8 +176,11 @@ size_t rf_writer_metrics_format(char *out, size_t cap) {
   uv_mutex_lock(&lane.lock);
   snapshot[0] = lane.urgent;
   snapshot[1] = lane.batch;
+  unsigned borrowed = lane.borrowed_workers;
   uv_mutex_unlock(&lane.lock);
-  size_t used = 0;
+  int header = snprintf(out, cap, "roc_web_writer_relief_workers_total %u\n", borrowed);
+  if (header < 0 || (size_t)header >= cap) return cap;
+  size_t used = (size_t)header;
   for (unsigned i = 0; i < 2; ++i) {
     const queue *q = &snapshot[i];
     const char *label = i ? "ingest" : "interactive";

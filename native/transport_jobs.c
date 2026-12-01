@@ -445,8 +445,17 @@ char *rf_obs_dup_sanitized_path(const uint8_t *src, size_t len) {
     return copy;
 }
 
+/* Only an HTTP worker can borrow capacity while it waits on a disk writer.
+ * Background jobs and application startup have no pool on this thread. */
+static uv_key_t worker_pool_key;
+static uv_once_t worker_key_once = UV_ONCE_INIT;
+static void init_worker_key(void) {
+    if (uv_key_create(&worker_pool_key) != 0) abort();
+}
+
 static void rf_worker_main(void *arg) {
     rf_job_pool *pool = (rf_job_pool *)arg;
+    uv_key_set(&worker_pool_key, pool);
     for (;;) {
         uv_mutex_lock(&pool->lock);
         while (!pool->pending_head && !pool->stopping) {
@@ -547,7 +556,34 @@ static void rf_worker_main(void *arg) {
     }
 }
 
-bool rf_job_pool_start(rf_server *server, unsigned worker_count) {
+int rf_http_writer_wait_begin(void) {
+    uv_once(&worker_key_once, init_worker_key);
+    rf_job_pool *pool = uv_key_get(&worker_pool_key);
+    if (!pool) return 0;
+    int added = 0;
+    uv_mutex_lock(&pool->lock);
+    ++pool->waiting_writers;
+    if (!pool->stopping && pool->thread_count < pool->thread_limit &&
+        pool->thread_count - pool->waiting_writers < 2) {
+        if (uv_thread_create(&pool->threads[pool->thread_count], rf_worker_main, pool) == 0) {
+            ++pool->thread_count;
+            added = 1;
+        }
+    }
+    uv_mutex_unlock(&pool->lock);
+    return added;
+}
+
+void rf_http_writer_wait_end(void) {
+    rf_job_pool *pool = uv_key_get(&worker_pool_key);
+    if (!pool) return;
+    uv_mutex_lock(&pool->lock);
+    --pool->waiting_writers;
+    uv_mutex_unlock(&pool->lock);
+}
+
+bool rf_job_pool_start(rf_server *server, unsigned worker_count, unsigned thread_limit) {
+    uv_once(&worker_key_once, init_worker_key);
     rf_job_pool *pool = &server->pool;
     memset(pool, 0, sizeof(*pool));
     pool->server = server;
@@ -565,7 +601,8 @@ bool rf_job_pool_start(rf_server *server, unsigned worker_count) {
     if (worker_count == 0) {
         worker_count = 1;
     }
-    pool->threads = (uv_thread_t *)calloc(worker_count, sizeof(uv_thread_t));
+    pool->thread_limit = thread_limit < worker_count ? worker_count : thread_limit;
+    pool->threads = (uv_thread_t *)calloc(pool->thread_limit, sizeof(uv_thread_t));
     if (!pool->threads) {
         rf_job_pool_destroy(server);
         return false;

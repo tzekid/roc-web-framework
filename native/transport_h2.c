@@ -432,6 +432,18 @@ bool rf_h2_try_submit_pull(rf_conn *conn, int32_t stream_id) {
 
     rf_server *server = conn->server;
     rf_producer *prod = st->response.producer;
+    if (st->after_data_revision_ms) {
+        rf_sched_pull_action act = rf_sched_park_after_data(&server->sched, &st->sched_stream,
+            prod->wake_epoch, st->after_data_revision_ms, rf_wake_epoch(), rf_server_now_ms(server));
+        st->after_data_revision_ms = 0;
+        if (act.kind == RF_PULL_ACT_START_REV_WAIT) {
+            if (!rf_wait_timer_arm(&st->wait_timer, conn, st->stream_id, act.timer_ms)) {
+                rf_sched_record_drop(&server->sched, RF_DROP_PRODUCER_ERROR);
+                rf_h2_fail_stream(conn, st, RF_TERMINAL_ERROR, NGHTTP2_INTERNAL_ERROR);
+            }
+        }
+        return true;
+    }
     rf_job *job = rf_job_create_pull(server, conn, st->stream_id, prod, RF_PULL_CHUNK_BYTES);
     if (!job) {
         rf_sched_record_drop(&server->sched, RF_DROP_PRODUCER_ERROR);
@@ -483,7 +495,8 @@ bool rf_h2_on_revision_wake(rf_conn *conn, int32_t stream_id) {
     if (!st) {
         return false;
     }
-    rf_wait_timer_cancel(&st->wait_timer);
+    /* This stream will commonly park again on the next frame. */
+    if (st->wait_timer) uv_timer_stop(&st->wait_timer->timer);
     if (!st->producer_mode || st->sched_stream.state != RF_STREAM_IDLE) {
         return false;
     }
@@ -514,7 +527,7 @@ void rf_h2_on_pull_done(rf_conn *conn, rf_job *job) {
     uint64_t cur_epoch = (job->pull_result == RF_WAIT_REVISION) ? rf_wake_epoch() : 0;
     rf_sched_pull_action act = rf_sched_stream_on_pull_result(
         &server->sched, &st->sched_stream,
-        (uint32_t)job->pull_result, snap_epoch, job->pull_wait_ms,
+        (uint32_t)(job->pull_result == RF_DATA_THEN_REVISION ? RF_DATA : job->pull_result), snap_epoch, job->pull_wait_ms,
         cur_epoch, rf_server_now_ms(server));
 
     if (act.kind == RF_PULL_ACT_DROP_LATE) {
@@ -529,6 +542,8 @@ void rf_h2_on_pull_done(rf_conn *conn, rf_job *job) {
 
     switch ((rf_sched_pull_action_kind)act.kind) {
         case RF_PULL_ACT_EMIT_DATA: {
+            if (job->pull_result == RF_DATA_THEN_REVISION)
+                st->after_data_revision_ms = job->pull_wait_ms ? job->pull_wait_ms : 1;
             size_t n = job->pull_written;
             if (n == 0 || n > job->pull_cap) {
                 rf_sched_record_drop(&server->sched, RF_DROP_PRODUCER_ERROR);
@@ -552,13 +567,16 @@ void rf_h2_on_pull_done(rf_conn *conn, rf_job *job) {
                 st->data_deferred = false;
                 (void)nghttp2_session_resume_data(conn->h2.session, st->stream_id);
             }
-            rf_h2_pump_send(conn);
+            if (!conn->pump_queued) {
+                conn->pump_queued = true;
+                conn->next_pump = server->pending_pumps;
+                server->pending_pumps = conn;
+            }
             break;
         }
         case RF_PULL_ACT_START_TIMER:
         case RF_PULL_ACT_START_REV_WAIT: {
-            st->wait_timer = rf_wait_timer_start(conn, st->stream_id, act.timer_ms);
-            if (!st->wait_timer) {
+            if (!rf_wait_timer_arm(&st->wait_timer, conn, st->stream_id, act.timer_ms)) {
                 rf_sched_record_drop(&server->sched, RF_DROP_PRODUCER_ERROR);
                 rf_h2_fail_stream(conn, st, RF_TERMINAL_ERROR, NGHTTP2_INTERNAL_ERROR);
             }

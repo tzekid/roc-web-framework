@@ -24,11 +24,14 @@ typedef enum {
   RF_WAIT,
   RF_END,
   RF_ERROR,
-  RF_WAIT_REVISION
+  RF_WAIT_REVISION,
+  RF_DATA_THEN_REVISION
 } rf_pull_result;
 /* A producer has a single reader. Its context remains live until pending pulls
  * finish. RF_DATA supplies 1..cap bytes, RF_WAIT requests a delayed retry
- * without a worker. length is the representation length in bytes, or -1 if
+ * without a worker. RF_DATA_THEN_REVISION supplies bytes and a subsequent
+ * revision wait in the same pull. Park after the bytes drain, using wake_epoch
+ * and the returned heartbeat delay. length is the representation length in bytes, or -1 if
  * unknown. */
 typedef struct {
   void *context;

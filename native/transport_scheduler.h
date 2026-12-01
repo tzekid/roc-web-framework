@@ -204,6 +204,9 @@ uint8_t rf_sched_stream_admit(rf_scheduler *s, rf_sched_stream *st,
 uint8_t rf_sched_stream_request_pull(rf_scheduler *s, rf_sched_stream *st, uint64_t now_ms);
 uint8_t rf_sched_pop_ready_pull(rf_scheduler *s, uint64_t now_ms, rf_sched_stream **out_stream);
 uint8_t rf_sched_admit_pull_job(rf_scheduler *s, rf_sched_stream *st);
+rf_sched_pull_action rf_sched_park_after_data(rf_scheduler *s, rf_sched_stream *st,
+                                              uint64_t snap_epoch, uint32_t wait_ms,
+                                              uint64_t cur_epoch, uint64_t now_ms);
 rf_sched_pull_action rf_sched_stream_on_pull_result(rf_scheduler *s, rf_sched_stream *st,
                                                     uint32_t pull_result,
                                                     uint64_t snap_epoch,

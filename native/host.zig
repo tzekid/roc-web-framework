@@ -40,7 +40,7 @@ const Response = extern struct {
     producer: ?*Producer = null,
     route_class: u8 = 0,
 };
-const Pull = enum(c_int) { data, wait, end, fail, revision };
+const Pull = enum(c_int) { data, wait, end, fail, revision, data_then_revision };
 const Producer = extern struct {
     context: *anyopaque,
     length: i64,
@@ -584,6 +584,12 @@ const EventStream = struct {
                     self.event.decref(&host);
                     self.event = .empty();
                     self.offset = 0;
+                    if (self.revision_wait and self.delay != 0) {
+                        self.producer.?.wake_epoch = self.epoch;
+                        wait.* = self.delay;
+                        self.delay = 0;
+                        return .data_then_revision;
+                    }
                 }
                 return .data;
             }

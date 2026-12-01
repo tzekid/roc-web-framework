@@ -144,6 +144,7 @@ typedef struct {
   uint8_t input[16384];
   size_t offset, len;
   int flush, ending, done;
+  unsigned revision_after_flush;
 } encoder;
 static void finish_encoder(void *ctx) {
   encoder *c = ctx;
@@ -168,9 +169,20 @@ static rf_pull_result compressed_pull(void *ctx, uint8_t *out, size_t cap,
     return RF_ERROR;
   while (!c->done) {
     if (!c->ending && !c->flush && c->offset == c->len) {
+      if (c->revision_after_flush) {
+        *wait = c->revision_after_flush;
+        c->revision_after_flush = 0;
+        return RF_WAIT_REVISION;
+      }
       size_t n = 0;
       rf_pull_result result = c->inner->pull(c->inner->context, c->input,
                                              sizeof(c->input), &n, wait);
+      if (result == RF_DATA_THEN_REVISION) {
+        c->wrapper->wake_epoch = c->inner->wake_epoch;
+        c->revision_after_flush = *wait ? *wait : 1;
+        *wait = 0;
+        result = RF_DATA;
+      }
       if (result == RF_WAIT_REVISION) {
         c->wrapper->wake_epoch = c->inner->wake_epoch;
         return result;
@@ -230,6 +242,11 @@ static rf_pull_result compressed_pull(void *ctx, uint8_t *out, size_t cap,
     }
     if (made) {
       *written = made;
+      if (complete && c->revision_after_flush) {
+        *wait = c->revision_after_flush;
+        c->revision_after_flush = 0;
+        return RF_DATA_THEN_REVISION;
+      }
       return RF_DATA;
     }
     if (!used && !complete)

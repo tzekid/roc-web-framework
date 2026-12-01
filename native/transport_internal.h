@@ -167,6 +167,8 @@ typedef struct {
     uv_cond_t cond;
     uv_thread_t *threads;
     unsigned thread_count;
+    unsigned thread_limit;
+    unsigned waiting_writers;
     bool initialized;
     bool stopping;
 
@@ -263,6 +265,7 @@ typedef struct {
     bool chunked_response;
     int64_t producer_length;
     rf_wait_timer *wait_timer;
+    unsigned after_data_revision_ms;
     rf_sched_stream sched_stream;
 
     /* Observation & duration state */
@@ -328,6 +331,7 @@ struct rf_h2_stream {
     rf_buf pull_buf;
     size_t pull_offset;
     rf_wait_timer *wait_timer;
+    unsigned after_data_revision_ms;
     rf_sched_stream sched_stream;
 
     /* Per-stream timeout & flow-control stall timestamps (uv_now ms) */
@@ -382,6 +386,8 @@ struct rf_conn {
 
     /* Number of async jobs referencing this connection */
     size_t pending_jobs;
+    bool pump_queued;
+    rf_conn *next_pump;
 
     /* Plaintext protocol detection buffer (up to 24 bytes for h2c preface) */
     uint8_t preface_buf[NGHTTP2_CLIENT_MAGIC_LEN];
@@ -439,6 +445,7 @@ struct rf_server {
     SSL_CTX *tls_ctx;
 
     rf_conn *conns_head;
+    rf_conn *pending_pumps;
     unsigned open_wait_timers;
 
     /* Off-loop inbound upload staging (NULL store when ROC_WEB_STAGE_PATH is unset) */
@@ -493,7 +500,7 @@ size_t rf_obs_sanitize_path(const uint8_t *src, size_t len, char *dst, size_t ca
 char *rf_obs_dup_sanitized_path(const uint8_t *src, size_t len);
 
 /* Job pool & job helpers (transport_jobs.c) */
-bool rf_job_pool_start(rf_server *server, unsigned worker_count);
+bool rf_job_pool_start(rf_server *server, unsigned worker_count, unsigned thread_limit);
 void rf_job_pool_stop(rf_server *server);
 void rf_job_pool_destroy(rf_server *server);
 rf_job *rf_job_create(rf_server *server, rf_conn *conn, int32_t stream_id,
@@ -524,7 +531,7 @@ void rf_server_wake_inbound(void *server_ptr);
 uint64_t rf_server_now_ms(rf_server *server);
 void rf_report(rf_conn *,unsigned,uint64_t,rf_terminal_code,uint64_t,uint8_t,uint8_t,uint8_t,rf_slice);
 void rf_server_observe(rf_server *server, const rf_observation *ev);
-rf_wait_timer *rf_wait_timer_start(rf_conn *conn, int32_t stream_id, unsigned delay_ms);
+bool rf_wait_timer_arm(rf_wait_timer **slot, rf_conn *conn, int32_t stream_id, unsigned delay_ms);
 void rf_wait_timer_cancel(rf_wait_timer **slot);
 void rf_server_drain_pull_ready(rf_server *server);
 bool rf_conn_write_app(rf_conn *conn, const uint8_t *data, size_t len);

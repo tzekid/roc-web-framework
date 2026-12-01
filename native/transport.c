@@ -464,32 +464,27 @@ static void on_wait_timer_fire(uv_timer_t *timer) {
     }
 }
 
-rf_wait_timer *rf_wait_timer_start(rf_conn *conn, int32_t stream_id, unsigned delay_ms) {
-    if (!conn || conn->closing) {
-        return NULL;
-    }
-    rf_server *server = conn->server;
-    rf_wait_timer *wt = (rf_wait_timer *)calloc(1, sizeof(rf_wait_timer));
+bool rf_wait_timer_arm(rf_wait_timer **slot, rf_conn *conn, int32_t stream_id, unsigned delay_ms) {
+    if (conn->closing) return false;
+    rf_wait_timer *wt = *slot;
     if (!wt) {
-        return NULL;
+        wt = calloc(1, sizeof(*wt));
+        if (!wt) return false;
+        if (uv_timer_init(&conn->server->loop, &wt->timer) != 0) {
+            free(wt);
+            return false;
+        }
+        wt->conn = conn;
+        wt->server = conn->server;
+        wt->stream_id = stream_id;
+        wt->timer.data = wt;
+        conn->server->open_wait_timers++;
+        *slot = wt;
     }
-    wt->server = server;
-    wt->conn = conn;
-    wt->stream_id = stream_id;
-    if (uv_timer_init(&server->loop, &wt->timer) != 0) {
-        free(wt);
-        return NULL;
-    }
-    wt->timer.data = wt;
-    server->open_wait_timers++;
-
-    uint64_t ms = delay_ms > 0 ? (uint64_t)delay_ms : 1u;
-    if (uv_timer_start(&wt->timer, on_wait_timer_fire, ms, 0) != 0) {
-        wt->conn = NULL;
-        uv_close((uv_handle_t *)&wt->timer, on_wait_timer_closed);
-        return NULL;
-    }
-    return wt;
+    if (uv_timer_start(&wt->timer, on_wait_timer_fire, delay_ms ? delay_ms : 1, 0) == 0)
+        return true;
+    rf_wait_timer_cancel(slot);
+    return false;
 }
 
 void rf_wait_timer_cancel(rf_wait_timer **slot) {
@@ -504,7 +499,7 @@ void rf_wait_timer_cancel(rf_wait_timer **slot) {
 }
 
 void rf_conn_maybe_free(rf_conn *conn) {
-    if (conn->tcp_closed && conn->pending_jobs == 0) {
+    if (conn->tcp_closed && conn->pending_jobs == 0 && !conn->pump_queued) {
         free(conn);
     }
 }
@@ -1097,6 +1092,16 @@ static void on_jobs_done(uv_async_t *handle) {
         job = next;
     }
 
+    /* nghttp2 can serialize several newly ready streams into one socket write.
+     * Keep queued connections alive until their turn, even if another job closes one. */
+    while (server->pending_pumps) {
+        rf_conn *conn = server->pending_pumps;
+        server->pending_pumps = conn->next_pump;
+        conn->next_pump = NULL;
+        if (!conn->closing) rf_h2_pump_send(conn);
+        conn->pump_queued = false;
+        rf_conn_maybe_free(conn);
+    }
     rf_server_drain_stage_ready(server);
     rf_server_drain_pull_ready(server);
     rf_server_check_shutdown(server);
@@ -1362,7 +1367,10 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
     }
     server.max_inbound_streams = max_inb;
 
-    if (!rf_job_pool_start(&server, workers)) {
+    const char *worker_override = getenv("ROC_WEB_WORKERS");
+    unsigned limit = server.sched.max_jobs < 32 ? server.sched.max_jobs : 32;
+    if ((worker_override && *worker_override) || limit < workers) limit = workers;
+    if (!rf_job_pool_start(&server, workers, limit)) {
         rf_server_cleanup_partial(&server);
         return -1;
     }
