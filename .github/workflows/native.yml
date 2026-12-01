@@ -1,0 +1,24 @@
+name: Native application
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Install pinned compilers
+        run: python tools/toolchain.py "${{ runner.temp }}/roc-web-tools"
+      - name: Build application with locked sources
+        run: python web build examples/hello/main.roc -o ".build/hello${{ runner.os == 'Windows' && '.exe' || '' }}"
+      - name: Exercise the compiled application
+        run: python tests/http_app.py ".build/hello${{ runner.os == 'Windows' && '.exe' || '' }}"

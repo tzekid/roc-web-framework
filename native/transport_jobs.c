@@ -1,0 +1,489 @@
+#include "transport_internal.h"
+
+#include <ctype.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+const uint8_t rf_empty_bytes[1] = {0};
+const rf_header rf_empty_header = {{rf_empty_bytes, 0}, {rf_empty_bytes, 0}};
+
+void rf_response_free(rf_response *res) {
+    if (!res) {
+        return;
+    }
+    free((void *)res->body.ptr);
+    if (res->headers) {
+        for (size_t i = 0; i < res->header_count; i++) {
+            free((void *)res->headers[i].name.ptr);
+            free((void *)res->headers[i].value.ptr);
+        }
+        free(res->headers);
+    }
+    res->status = 0;
+    res->body.ptr = NULL;
+    res->body.len = 0;
+    res->headers = NULL;
+    res->header_count = 0;
+}
+
+void rf_buf_init(rf_buf *b) {
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+void rf_buf_free(rf_buf *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+void rf_buf_clear(rf_buf *b) {
+    b->len = 0;
+}
+
+bool rf_buf_reserve(rf_buf *b, size_t add_len) {
+    if (add_len == 0) {
+        return true;
+    }
+    if (add_len > SIZE_MAX - b->len) {
+        return false;
+    }
+    size_t needed = b->len + add_len;
+    if (needed <= b->cap) {
+        return true;
+    }
+    size_t new_cap = b->cap ? b->cap : 64u;
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2u) {
+            new_cap = needed;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    uint8_t *p = (uint8_t *)realloc(b->data, new_cap);
+    if (!p) {
+        return false;
+    }
+    b->data = p;
+    b->cap = new_cap;
+    return true;
+}
+
+bool rf_buf_append(rf_buf *b, const void *src, size_t len) {
+    if (len == 0) {
+        return true;
+    }
+    if (!rf_buf_reserve(b, len)) {
+        return false;
+    }
+    memcpy(b->data + b->len, src, len);
+    b->len += len;
+    return true;
+}
+
+bool rf_buf_append_str(rf_buf *b, const char *s) {
+    return rf_buf_append(b, s, strlen(s));
+}
+
+void rf_buf_move(rf_buf *dst, rf_buf *src) {
+    *dst = *src;
+    src->data = NULL;
+    src->len = 0;
+    src->cap = 0;
+}
+
+void rf_header_list_init(rf_header_list *list) {
+    list->items = NULL;
+    list->len = 0;
+    list->cap = 0;
+    list->total_bytes = 0;
+}
+
+void rf_header_list_free(rf_header_list *list) {
+    if (list->items) {
+        for (size_t i = 0; i < list->len; i++) {
+            rf_buf_free(&list->items[i].name);
+            rf_buf_free(&list->items[i].value);
+        }
+        free(list->items);
+    }
+    list->items = NULL;
+    list->len = 0;
+    list->cap = 0;
+    list->total_bytes = 0;
+}
+
+bool rf_header_list_push(rf_header_list *list,
+                         const uint8_t *name, size_t name_len,
+                         const uint8_t *value, size_t value_len) {
+    if (list->len >= RF_MAX_HEADERS) {
+        return false;
+    }
+    if (name_len > RF_MAX_HEADER_BYTES || value_len > RF_MAX_HEADER_BYTES) {
+        return false;
+    }
+    if (list->total_bytes + name_len + value_len > RF_MAX_HEADER_BYTES) {
+        return false;
+    }
+    if (list->len == list->cap) {
+        size_t new_cap = list->cap ? list->cap * 2u : 16u;
+        if (new_cap > RF_MAX_HEADERS) {
+            new_cap = RF_MAX_HEADERS;
+        }
+        rf_header_owned *p = (rf_header_owned *)realloc(
+            list->items, new_cap * sizeof(rf_header_owned));
+        if (!p) {
+            return false;
+        }
+        list->items = p;
+        list->cap = new_cap;
+    }
+    rf_header_owned *slot = &list->items[list->len];
+    rf_buf_init(&slot->name);
+    rf_buf_init(&slot->value);
+    if (!rf_buf_append(&slot->name, name, name_len) ||
+        !rf_buf_append(&slot->value, value, value_len)) {
+        rf_buf_free(&slot->name);
+        rf_buf_free(&slot->value);
+        return false;
+    }
+    list->len++;
+    list->total_bytes += name_len + value_len;
+    return true;
+}
+
+bool rf_slice_eq_ci(const uint8_t *a, size_t a_len, const char *lit) {
+    size_t b_len = strlen(lit);
+    if (a_len != b_len) {
+        return false;
+    }
+    for (size_t i = 0; i < a_len; i++) {
+        unsigned char ca = a[i];
+        unsigned char cb = (unsigned char)lit[i];
+        if (tolower(ca) != tolower(cb)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool rf_header_name_valid(const uint8_t *p, size_t len) {
+    if (!p || len == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        bool ok = (c >= 'a' && c <= 'z') ||
+                  (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '!' || c == '#' || c == '$' || c == '%' || c == '&' ||
+                  c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' ||
+                  c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool rf_header_value_valid(const uint8_t *p, size_t len) {
+    if (len == 0) {
+        return true;
+    }
+    if (!p) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        if (c == '\r' || c == '\n' || c == '\0' || c == 0x7fu) {
+            return false;
+        }
+        if (c < 0x20u && c != '\t') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool rf_parse_uint64_strict(const uint8_t *p, size_t len, uint64_t *out) {
+    if (!p || len == 0) {
+        return false;
+    }
+    while (len > 0 && (*p == ' ' || *p == '\t')) {
+        p++;
+        len--;
+    }
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) {
+        len--;
+    }
+    if (len == 0) {
+        return false;
+    }
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        uint64_t digit = (uint64_t)(c - '0');
+        if (v > (UINT64_MAX - digit) / 10u) {
+            return false;
+        }
+        v = v * 10u + digit;
+    }
+    *out = v;
+    return true;
+}
+
+const char *rf_status_reason(unsigned status) {
+    switch (status) {
+        case 100: return "Continue";
+        case 101: return "Switching Protocols";
+        case 200: return "OK";
+        case 201: return "Created";
+        case 202: return "Accepted";
+        case 204: return "No Content";
+        case 206: return "Partial Content";
+        case 301: return "Moved Permanently";
+        case 302: return "Found";
+        case 303: return "See Other";
+        case 304: return "Not Modified";
+        case 307: return "Temporary Redirect";
+        case 308: return "Permanent Redirect";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
+        case 409: return "Conflict";
+        case 413: return "Payload Too Large";
+        case 415: return "Unsupported Media Type";
+        case 422: return "Unprocessable Content";
+        case 429: return "Too Many Requests";
+        case 431: return "Request Header Fields Too Large";
+        case 500: return "Internal Server Error";
+        case 501: return "Not Implemented";
+        case 502: return "Bad Gateway";
+        case 503: return "Service Unavailable";
+        case 504: return "Gateway Timeout";
+        default:  return "";
+    }
+}
+
+static void rf_worker_main(void *arg) {
+    rf_job_pool *pool = (rf_job_pool *)arg;
+    for (;;) {
+        uv_mutex_lock(&pool->lock);
+        while (!pool->pending_head && !pool->stopping) {
+            uv_cond_wait(&pool->cond, &pool->lock);
+        }
+        if (!pool->pending_head && pool->stopping) {
+            uv_mutex_unlock(&pool->lock);
+            return;
+        }
+        rf_job *job = pool->pending_head;
+        pool->pending_head = job->next;
+        if (!pool->pending_head) {
+            pool->pending_tail = NULL;
+        }
+        job->next = NULL;
+        uv_mutex_unlock(&pool->lock);
+
+        /* Execute handler completely off the event loop thread. */
+        pool->server->handler(&job->request, &job->response);
+
+        /* Hand completed job back to the event loop thread. */
+        uv_mutex_lock(&pool->lock);
+        if (pool->done_tail) {
+            pool->done_tail->next = job;
+        } else {
+            pool->done_head = job;
+        }
+        pool->done_tail = job;
+        uv_mutex_unlock(&pool->lock);
+
+        uv_async_send(&pool->server->job_done_async);
+    }
+}
+
+bool rf_job_pool_start(rf_server *server, unsigned worker_count) {
+    rf_job_pool *pool = &server->pool;
+    memset(pool, 0, sizeof(*pool));
+    pool->server = server;
+
+    if (uv_mutex_init(&pool->lock) != 0) {
+        return false;
+    }
+    if (uv_cond_init(&pool->cond) != 0) {
+        uv_mutex_destroy(&pool->lock);
+        return false;
+    }
+    pool->initialized = true;
+
+    if (worker_count == 0) {
+        worker_count = 1;
+    }
+    pool->threads = (uv_thread_t *)calloc(worker_count, sizeof(uv_thread_t));
+    if (!pool->threads) {
+        rf_job_pool_destroy(server);
+        return false;
+    }
+
+    for (unsigned i = 0; i < worker_count; i++) {
+        if (uv_thread_create(&pool->threads[i], rf_worker_main, pool) != 0) {
+            rf_job_pool_stop(server);
+            rf_job_pool_destroy(server);
+            return false;
+        }
+        pool->thread_count++;
+    }
+    return true;
+}
+
+void rf_job_pool_stop(rf_server *server) {
+    rf_job_pool *pool = &server->pool;
+    if (!pool->initialized || server->pool_stopped) {
+        return;
+    }
+    uv_mutex_lock(&pool->lock);
+    pool->stopping = true;
+    uv_cond_broadcast(&pool->cond);
+    uv_mutex_unlock(&pool->lock);
+
+    for (unsigned i = 0; i < pool->thread_count; i++) {
+        uv_thread_join(&pool->threads[i]);
+    }
+    free(pool->threads);
+    pool->threads = NULL;
+    pool->thread_count = 0;
+    server->pool_stopped = true;
+}
+
+void rf_job_pool_destroy(rf_server *server) {
+    rf_job_pool *pool = &server->pool;
+    if (!pool->initialized) {
+        return;
+    }
+    if (!server->pool_stopped) {
+        rf_job_pool_stop(server);
+    }
+    /* Defensive cleanup of any leftover jobs (should be empty after drain). */
+    rf_job *j = pool->pending_head;
+    while (j) {
+        rf_job *next = j->next;
+        rf_job_destroy(j);
+        j = next;
+    }
+    j = pool->done_head;
+    while (j) {
+        rf_job *next = j->next;
+        rf_response_free(&j->response);
+        rf_job_destroy(j);
+        j = next;
+    }
+    pool->pending_head = pool->pending_tail = NULL;
+    pool->done_head = pool->done_tail = NULL;
+    uv_cond_destroy(&pool->cond);
+    uv_mutex_destroy(&pool->lock);
+    pool->initialized = false;
+}
+
+rf_job *rf_job_create(rf_server *server, rf_conn *conn, int32_t stream_id,
+                      rf_buf *method_buf, rf_buf *target_buf, rf_buf *body_buf,
+                      rf_header_list *headers) {
+    rf_job *job = (rf_job *)calloc(1, sizeof(rf_job));
+    if (!job) {
+        return NULL;
+    }
+    job->server = server;
+    job->conn = conn;
+    job->stream_id = stream_id;
+
+    rf_buf_move(&job->method_buf, method_buf);
+    rf_buf_move(&job->target_buf, target_buf);
+    rf_buf_move(&job->body_buf, body_buf);
+
+    job->headers_owned = *headers;
+    rf_header_list_init(headers);
+
+    if (job->headers_owned.len > 0) {
+        job->headers_view = (rf_header *)calloc(job->headers_owned.len, sizeof(rf_header));
+        if (!job->headers_view) {
+            rf_job_destroy(job);
+            return NULL;
+        }
+        for (size_t i = 0; i < job->headers_owned.len; i++) {
+            rf_header_owned *ho = &job->headers_owned.items[i];
+            job->headers_view[i].name.ptr = ho->name.len ? ho->name.data : rf_empty_bytes;
+            job->headers_view[i].name.len = ho->name.len;
+            job->headers_view[i].value.ptr = ho->value.len ? ho->value.data : rf_empty_bytes;
+            job->headers_view[i].value.len = ho->value.len;
+        }
+    }
+
+    job->request.method.ptr = job->method_buf.len ? job->method_buf.data : rf_empty_bytes;
+    job->request.method.len = job->method_buf.len;
+    job->request.target.ptr = job->target_buf.len ? job->target_buf.data : rf_empty_bytes;
+    job->request.target.len = job->target_buf.len;
+    job->request.body.ptr = job->body_buf.len ? job->body_buf.data : rf_empty_bytes;
+    job->request.body.len = job->body_buf.len;
+    job->request.headers = job->headers_view ? job->headers_view : &rf_empty_header;
+    job->request.header_count = job->headers_owned.len;
+
+    return job;
+}
+
+void rf_job_free_request_data(rf_job *job) {
+    if (!job) {
+        return;
+    }
+    rf_buf_free(&job->method_buf);
+    rf_buf_free(&job->target_buf);
+    rf_buf_free(&job->body_buf);
+    rf_header_list_free(&job->headers_owned);
+    free(job->headers_view);
+    job->headers_view = NULL;
+}
+
+void rf_job_destroy(rf_job *job) {
+    if (!job) {
+        return;
+    }
+    rf_job_free_request_data(job);
+    free(job);
+}
+
+bool rf_job_pool_submit(rf_server *server, rf_job *job) {
+    if (server->active_jobs >= server->max_jobs || server->shutting_down) {
+        return false;
+    }
+    server->active_jobs++;
+    job->conn->pending_jobs++;
+
+    rf_job_pool *pool = &server->pool;
+    uv_mutex_lock(&pool->lock);
+    job->next = NULL;
+    if (pool->pending_tail) {
+        pool->pending_tail->next = job;
+    } else {
+        pool->pending_head = job;
+    }
+    pool->pending_tail = job;
+    uv_cond_signal(&pool->cond);
+    uv_mutex_unlock(&pool->lock);
+    return true;
+}
+
+rf_job *rf_job_pool_drain_done(rf_server *server) {
+    rf_job_pool *pool = &server->pool;
+    uv_mutex_lock(&pool->lock);
+    rf_job *head = pool->done_head;
+    pool->done_head = NULL;
+    pool->done_tail = NULL;
+    uv_mutex_unlock(&pool->lock);
+    return head;
+}

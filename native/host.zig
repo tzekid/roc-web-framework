@@ -30,6 +30,14 @@ const Response = extern struct {
     body: Slice = .{},
     headers: ?[*]Header = null,
     header_count: usize = 0,
+    producer: ?*Producer = null,
+};
+const Pull = enum(c_int) { data, wait, end, fail };
+const Producer = extern struct {
+    context: *anyopaque,
+    length: i64,
+    pull: *const fn (*anyopaque, [*]u8, usize, *usize, *c_uint) callconv(.c) Pull,
+    close: *const fn (*anyopaque) callconv(.c) void,
 };
 const Config = extern struct {
     address: [*:0]const u8,
@@ -39,6 +47,7 @@ const Config = extern struct {
     max_body_bytes: usize,
     max_connections: c_uint,
     max_jobs: c_uint,
+    observe: ?*const fn (c_uint, u64, c_uint) callconv(.c) void = null,
 };
 
 const AppRequest = @typeInfo(@TypeOf(abi.rf_roc_respond)).@"fn".param_types[0].?;
@@ -138,15 +147,147 @@ fn copyResponse(app: AppResponse) !Response {
     return result;
 }
 
+const EventStream = struct {
+    source: abi.RocErasedCallable,
+    has_source: bool = true,
+    event: abi.RocListWith(u8, false) = .empty(),
+    offset: usize = 0,
+    delay: c_uint = 0,
+    generation: u64 = 0,
+
+    fn advance(self: *EventStream) !void {
+        self.has_source = false;
+        self.generation +%= 1;
+        const step = abi.rf_roc_advance(self.source, self.generation);
+        switch (step.tag) {
+            .EndToHost => {},
+            .ErrorToHost => {
+                const msg = step.payload_error_to_host();
+                defer msg.decref(&host);
+                std.debug.print("event stream: {s}\n", .{msg.asSlice()});
+                return error.StreamFailed;
+            },
+            .EmitToHost => {
+                const payload = step.payload_emit_to_host();
+                self.event = payload.item;
+                self.offset = 0;
+                self.source = payload.source;
+                self.has_source = true;
+                if (self.event.len() > 1024 * 1024 or payload.wait_millis > 86_400_000) return error.StreamLimit;
+                self.delay = @intCast(payload.wait_millis);
+            },
+            .WaitToHost => {
+                const payload = step.payload_wait_to_host();
+                self.source = payload.source;
+                self.has_source = true;
+                if (payload.wait_millis > 86_400_000) return error.StreamLimit;
+                self.delay = @intCast(@max(1, payload.wait_millis));
+            },
+        }
+    }
+
+    fn pull(raw: *anyopaque, out: [*]u8, cap: usize, written: *usize, wait: *c_uint) callconv(.c) Pull {
+        const self: *EventStream = @ptrCast(@alignCast(raw));
+        written.* = 0;
+        wait.* = 0;
+        while (true) {
+            const remaining = self.event.items()[self.offset..];
+            if (remaining.len != 0) {
+                const count = @min(remaining.len, cap);
+                @memcpy(out[0..count], remaining[0..count]);
+                written.* = count;
+                self.offset += count;
+                if (self.offset == self.event.len()) {
+                    self.event.decref(&host);
+                    self.event = .empty();
+                    self.offset = 0;
+                }
+                return .data;
+            }
+            if (self.delay != 0) {
+                wait.* = self.delay;
+                self.delay = 0;
+                return .wait;
+            }
+            if (!self.has_source) return .end;
+            self.advance() catch return .fail;
+        }
+    }
+
+    fn close(raw: *anyopaque) callconv(.c) void {
+        const self: *EventStream = @ptrCast(@alignCast(raw));
+        if (self.has_source) abi.rf_roc_drop_source(self.source);
+        self.event.decref(&host);
+        std.heap.c_allocator.destroy(self);
+    }
+
+    fn create(source: abi.RocErasedCallable) !*Producer {
+        const self = std.heap.c_allocator.create(EventStream) catch |err| {
+            abi.rf_roc_drop_source(source);
+            return err;
+        };
+        self.* = .{ .source = source };
+        errdefer close(self);
+        try self.advance();
+        const prod: *Producer = @ptrCast(@alignCast(malloc(@sizeOf(Producer)) orelse return error.OutOfMemory));
+        prod.* = .{ .context = self, .length = -1, .pull = pull, .close = close };
+        return prod;
+    }
+};
+
+const Plan = union(enum) { buffer, events: abi.RocErasedCallable, file: abi.RocStr };
+threadlocal var response_plan: Plan = .buffer;
+
+fn discardPlan() void {
+    switch (response_plan) {
+        .buffer => {},
+        .events => |source| abi.rf_roc_drop_source(source),
+        .file => |path| path.decref(&host),
+    }
+    response_plan = .buffer;
+}
+
+export fn rf_roc_stream(source: abi.RocErasedCallable) callconv(.c) void {
+    discardPlan();
+    response_plan = .{ .events = source };
+}
+export fn rf_roc_file(path: abi.RocStr) callconv(.c) void {
+    discardPlan();
+    response_plan = .{ .file = path };
+}
+
+extern fn rf_public_request(*const Request, *Response) c_int;
+extern fn rf_private_file(*const Request, *Response, [*]const u8, usize) void;
+extern fn rf_prepare_response(*const Request, *Response) void;
+extern fn rf_observe(c_uint, u64, c_uint) callconv(.c) void;
+
 fn dispatch(req: *const Request, res: *Response) callconv(.c) void {
     if (!validHead(req)) {
         res.* = .{ .status = 400 };
         return;
     }
+    defer rf_prepare_response(req, res);
+    if (rf_public_request(req, res) != 0) return;
+    defer discardPlan();
     abi.increfBox(context, 1);
     const reply = abi.rf_roc_respond(toApp(req), context);
     defer reply.decref(&host);
-    res.* = copyResponse(reply) catch .{};
+    res.* = copyResponse(reply) catch {
+        res.* = .{};
+        return;
+    };
+    switch (response_plan) {
+        .buffer => {},
+        .events => |source| {
+            response_plan = .buffer;
+            res.producer = EventStream.create(source) catch {
+                rf_response_free(res);
+                res.* = .{};
+                return;
+            };
+        },
+        .file => |path| rf_private_file(req, res, path.asSlice().ptr, path.asSlice().len),
+    }
 }
 
 fn number(comptime T: type, key: [*:0]const u8, default: T) !T {
@@ -156,6 +297,7 @@ fn number(comptime T: type, key: [*:0]const u8, default: T) !T {
 
 fn run() !c_int {
     const cfg: Config = .{
+        .observe = rf_observe,
         .address = getenv("ROC_WEB_ADDRESS") orelse "127.0.0.1",
         .port = try number(u16, "ROC_WEB_PORT", 8080),
         .certificate = getenv("ROC_WEB_CERT"),

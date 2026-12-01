@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Build a Roc application and link its compiled archive into the native web host."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from tools.build_lock import locked
+
+ROOT = Path(__file__).resolve().parent
+
+
+def run(argv):
+    subprocess.run([str(x) for x in argv], check=True)
+
+
+def compiler_target():
+    cpu = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}.get(platform.machine().lower())
+    os_name = {"Darwin": "mac", "Windows": "win", "Linux": "musl"}.get(platform.system())
+    if not cpu or not os_name:
+        raise SystemExit(f"Unsupported host: {platform.machine()} {platform.system()}")
+    return cpu + os_name
+
+
+def build(args):
+    app = Path(args.app).resolve(strict=True)
+    target = compiler_target()
+    output = Path(args.output).resolve() if args.output else app.with_suffix(".exe" if os.name == "nt" else "")
+    if output == app:
+        raise SystemExit("Output would overwrite the Roc application")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(os.fsencode(str(app)) + bytes([args.system_libs])).hexdigest()[:16]
+    tmp = ROOT / ".build" / "apps" / f"{target}-{key}"
+    tmp.mkdir(parents=True, exist_ok=True)
+    with locked(tmp / "build.lock"):
+        app_lib = tmp / ("app.lib" if os.name == "nt" else "app.a")
+        run(["roc", "build", "--opt=speed", f"--target={target}", f"--output={app_lib}", app])
+        if not args.system_libs:
+            run([sys.executable, ROOT / "tools/vendor.py"])
+        run(["cmake", "-S", ROOT, "-B", tmp, "-DCMAKE_BUILD_TYPE=Release",
+             f"-DRF_APP_ARCHIVE={app_lib}", f"-DRF_SYSTEM_LIBS={'ON' if args.system_libs else 'OFF'}"])
+        run(["cmake", "--build", tmp, "--config", "Release", "--target", "roc-web-app", "--parallel", min(8, os.cpu_count() or 1)])
+        filename = "roc-web-app.exe" if os.name == "nt" else "roc-web-app"
+        product = tmp / filename
+        if not product.is_file():
+            product = tmp / "Release" / filename
+        with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as staged:
+            staging = Path(staged.name)
+        try:
+            shutil.copy2(product, staging)
+            staging.replace(output)
+        finally:
+            staging.unlink(missing_ok=True)
+    print(output, flush=True)
+    return output
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest="action", required=True)
+    for command in ["build", "run"]:
+        sub = subs.add_parser(command)
+        sub.add_argument("app", nargs="?", default="main.roc")
+        sub.add_argument("-o", "--output")
+        sub.add_argument("--system-libs", action="store_true", help="use installed development libraries in place of locked sources")
+    sub = subs.add_parser("new")
+    sub.add_argument("directory")
+    opts = parser.parse_args()
+    if opts.action == "new":
+        dest = Path(opts.directory).resolve()
+        dest.mkdir(parents=True, exist_ok=True)
+        app = dest / "main.roc"
+        source = (ROOT / "examples/hello/main.roc").read_text().replace("../../platform/main.roc", os.path.relpath(ROOT / "platform/main.roc", dest).replace(os.sep, "/"))
+        with app.open("x", encoding="utf-8") as file:
+            file.write(source)
+        print(app)
+        return
+    exe = build(opts)
+    if opts.action == "run":
+        os.execv(exe, [str(exe)])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as e:
+        sys.exit(e.returncode)

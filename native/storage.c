@@ -1,0 +1,3812 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "storage.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <math.h>
+#include <pthread.h>
+#include <sqlite3.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define RF_DEFAULT_DB_PATH "roc_web.db"
+#define RF_DEFAULT_MAX_READERS 4
+#define RF_MAX_READERS_CAP 16
+#define RF_JSON_MAX_DEPTH 64
+#define RF_BUSY_TIMEOUT_MS 5000
+#define RF_DEFAULT_EVENT_LIMIT 100
+#define RF_MAX_EVENT_LIMIT 1000
+#define RF_EPOCH_HEX_LEN 32
+
+/* ============================================================================
+ * Dynamic byte buffer (JSON builder)
+ * ============================================================================ */
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+    bool oom;
+} rf_buf;
+
+static void buf_init(rf_buf *b) {
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+    b->oom = false;
+}
+
+static void buf_free(rf_buf *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static bool buf_reserve(rf_buf *b, size_t extra) {
+    if (b->oom) return false;
+    if (extra > SIZE_MAX - b->len - 1) {
+        b->oom = true;
+        return false;
+    }
+    size_t need = b->len + extra + 1;
+    if (need <= b->cap) return true;
+    size_t next = b->cap ? b->cap : 256;
+    while (next < need) {
+        if (next > SIZE_MAX / 2) {
+            next = need;
+            break;
+        }
+        next *= 2;
+    }
+    char *p = (char *)realloc(b->data, next);
+    if (!p) {
+        b->oom = true;
+        return false;
+    }
+    b->data = p;
+    b->cap = next;
+    return true;
+}
+
+static void buf_append_mem(rf_buf *b, const char *s, size_t n) {
+    if (!s && n > 0) return;
+    if (!buf_reserve(b, n)) return;
+    if (n > 0) memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+static void buf_append_cstr(rf_buf *b, const char *s) {
+    if (!s) return;
+    buf_append_mem(b, s, strlen(s));
+}
+
+static void buf_append_char(rf_buf *b, char c) {
+    if (!buf_reserve(b, 1)) return;
+    b->data[b->len++] = c;
+    b->data[b->len] = '\0';
+}
+
+static void buf_append_i64(rf_buf *b, int64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%" PRId64, v);
+    if (n > 0) buf_append_mem(b, tmp, (size_t)n);
+}
+
+static void buf_append_double(rf_buf *b, double v) {
+    if (!isfinite(v)) {
+        buf_append_cstr(b, "null");
+        return;
+    }
+    char tmp[64];
+    int n = snprintf(tmp, sizeof(tmp), "%.17g", v);
+    if (n > 0) buf_append_mem(b, tmp, (size_t)n);
+}
+
+static void buf_append_json_str(rf_buf *b, const char *s, size_t len) {
+    buf_append_char(b, '"');
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+            case '"':  buf_append_mem(b, "\\\"", 2); break;
+            case '\\': buf_append_mem(b, "\\\\", 2); break;
+            case '\b': buf_append_mem(b, "\\b", 2); break;
+            case '\f': buf_append_mem(b, "\\f", 2); break;
+            case '\n': buf_append_mem(b, "\\n", 2); break;
+            case '\r': buf_append_mem(b, "\\r", 2); break;
+            case '\t': buf_append_mem(b, "\\t", 2); break;
+            default:
+                if (c < 0x20) {
+                    char esc[7];
+                    snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+                    buf_append_mem(b, esc, 6);
+                } else {
+                    buf_append_char(b, (char)c);
+                }
+                break;
+        }
+    }
+    buf_append_char(b, '"');
+}
+
+static void buf_append_json_cstr(rf_buf *b, const char *s) {
+    if (!s) {
+        buf_append_cstr(b, "null");
+        return;
+    }
+    buf_append_json_str(b, s, strlen(s));
+}
+
+static char *buf_take_or_oom(rf_buf *b) {
+    if (b->oom || !b->data) {
+        buf_free(b);
+        const char *fallback = "{\"error\":\"out of memory\"}";
+        char *copy = (char *)malloc(strlen(fallback) + 1);
+        if (copy) strcpy(copy, fallback);
+        return copy;
+    }
+    char *out = b->data;
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+    return out;
+}
+
+static char *make_error_json(const char *fmt, ...) {
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    rf_buf b;
+    buf_init(&b);
+    buf_append_cstr(&b, "{\"error\":");
+    buf_append_json_cstr(&b, msg);
+    buf_append_char(&b, '}');
+    return buf_take_or_oom(&b);
+}
+
+static char *make_ok_wrap(const rf_buf *inner) {
+    if (inner->oom) {
+        return make_error_json("out of memory");
+    }
+    rf_buf b;
+    buf_init(&b);
+    buf_append_cstr(&b, "{\"ok\":");
+    if (inner->data && inner->len > 0) {
+        buf_append_mem(&b, inner->data, inner->len);
+    } else {
+        buf_append_cstr(&b, "null");
+    }
+    buf_append_char(&b, '}');
+    return buf_take_or_oom(&b);
+}
+
+/* ============================================================================
+ * FIPS 180-4 SHA-256 (self-contained, zero external deps)
+ * ============================================================================ */
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t data[64];
+    size_t datalen;
+} rf_sha256_ctx;
+
+static const uint32_t RF_SHA256_K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+    0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+    0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+static inline uint32_t sha_rotr(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void sha256_transform(rf_sha256_ctx *ctx, const uint8_t block[64]) {
+    uint32_t m[64];
+    for (int i = 0; i < 16; i++) {
+        m[i] = ((uint32_t)block[i * 4] << 24) |
+               ((uint32_t)block[i * 4 + 1] << 16) |
+               ((uint32_t)block[i * 4 + 2] << 8) |
+               ((uint32_t)block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = sha_rotr(m[i - 15], 7) ^ sha_rotr(m[i - 15], 18) ^ (m[i - 15] >> 3);
+        uint32_t s1 = sha_rotr(m[i - 2], 17) ^ sha_rotr(m[i - 2], 19) ^ (m[i - 2] >> 10);
+        m[i] = m[i - 16] + s0 + m[i - 7] + s1;
+    }
+
+    uint32_t a = ctx->state[0];
+    uint32_t b = ctx->state[1];
+    uint32_t c = ctx->state[2];
+    uint32_t d = ctx->state[3];
+    uint32_t e = ctx->state[4];
+    uint32_t f = ctx->state[5];
+    uint32_t g = ctx->state[6];
+    uint32_t h = ctx->state[7];
+
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + RF_SHA256_K[i] + m[i];
+        uint32_t S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+
+    ctx->state[0] += a;
+    ctx->state[1] += b;
+    ctx->state[2] += c;
+    ctx->state[3] += d;
+    ctx->state[4] += e;
+    ctx->state[5] += f;
+    ctx->state[6] += g;
+    ctx->state[7] += h;
+}
+
+static void sha256_init(rf_sha256_ctx *ctx) {
+    ctx->datalen = 0;
+    ctx->bitlen = 0;
+    ctx->state[0] = 0x6a09e667u;
+    ctx->state[1] = 0xbb67ae85u;
+    ctx->state[2] = 0x3c6ef372u;
+    ctx->state[3] = 0xa54ff53au;
+    ctx->state[4] = 0x510e527fu;
+    ctx->state[5] = 0x9b05688cu;
+    ctx->state[6] = 0x1f83d9abu;
+    ctx->state[7] = 0x5be0cd19u;
+}
+
+static void sha256_update(rf_sha256_ctx *ctx, const uint8_t *data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        ctx->data[ctx->datalen++] = data[i];
+        if (ctx->datalen == 64) {
+            sha256_transform(ctx, ctx->data);
+            ctx->bitlen += 512;
+            ctx->datalen = 0;
+        }
+    }
+}
+
+static void sha256_final(rf_sha256_ctx *ctx, uint8_t out[32]) {
+    size_t i = ctx->datalen;
+    ctx->bitlen += (uint64_t)ctx->datalen * 8u;
+    ctx->data[i++] = 0x80;
+    if (i > 56) {
+        while (i < 64) ctx->data[i++] = 0;
+        sha256_transform(ctx, ctx->data);
+        i = 0;
+    }
+    while (i < 56) ctx->data[i++] = 0;
+
+    for (int shift = 56, idx = 56; shift >= 0; shift -= 8, idx++) {
+        ctx->data[idx] = (uint8_t)((ctx->bitlen >> shift) & 0xffu);
+    }
+    sha256_transform(ctx, ctx->data);
+
+    for (int w = 0; w < 8; w++) {
+        out[w * 4]     = (uint8_t)((ctx->state[w] >> 24) & 0xffu);
+        out[w * 4 + 1] = (uint8_t)((ctx->state[w] >> 16) & 0xffu);
+        out[w * 4 + 2] = (uint8_t)((ctx->state[w] >> 8) & 0xffu);
+        out[w * 4 + 3] = (uint8_t)(ctx->state[w] & 0xffu);
+    }
+}
+
+static void bytes_to_hex(const uint8_t *in, size_t len, char *out) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        out[i * 2]     = hex[(in[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = hex[in[i] & 0x0f];
+    }
+    out[len * 2] = '\0';
+}
+
+static void sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+    rf_sha256_ctx ctx;
+    uint8_t digest[32];
+    sha256_init(&ctx);
+    sha256_update(&ctx, data, len);
+    sha256_final(&ctx, digest);
+    bytes_to_hex(digest, 32, out_hex);
+}
+
+static bool sha256_file_hex(const char *path, char out_hex[65], int64_t *out_bytes) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    rf_sha256_ctx ctx;
+    sha256_init(&ctx);
+    uint8_t chunk[8192];
+    int64_t total = 0;
+    for (;;) {
+        size_t n = fread(chunk, 1, sizeof(chunk), fp);
+        if (n > 0) {
+            sha256_update(&ctx, chunk, n);
+            total += (int64_t)n;
+        }
+        if (n < sizeof(chunk)) {
+            if (ferror(fp)) {
+                fclose(fp);
+                return false;
+            }
+            break;
+        }
+    }
+    fclose(fp);
+    uint8_t digest[32];
+    sha256_final(&ctx, digest);
+    bytes_to_hex(digest, 32, out_hex);
+    if (out_bytes) *out_bytes = total;
+    return true;
+}
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static bool hex_decode(const char *s, size_t len, uint8_t **out_bytes, size_t *out_len) {
+    if (len % 2 != 0) return false;
+    size_t n = len / 2;
+    uint8_t *buf = (uint8_t *)malloc(n ? n : 1);
+    if (!buf) return false;
+    for (size_t i = 0; i < n; i++) {
+        int hi = hex_nibble(s[i * 2]);
+        int lo = hex_nibble(s[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            free(buf);
+            return false;
+        }
+        buf[i] = (uint8_t)((hi << 4) | lo);
+    }
+    *out_bytes = buf;
+    *out_len = n;
+    return true;
+}
+
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return 26 + (c - 'a');
+    if (c >= '0' && c <= '9') return 52 + (c - '0');
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static bool base64_decode(const char *s, size_t len, uint8_t **out_bytes, size_t *out_len) {
+    if (len % 4 != 0) return false;
+    size_t cap = (len / 4) * 3;
+    uint8_t *buf = (uint8_t *)malloc(cap ? cap : 1);
+    if (!buf) return false;
+    size_t out_i = 0;
+    for (size_t i = 0; i < len; i += 4) {
+        int a = b64_val((unsigned char)s[i]);
+        int b = b64_val((unsigned char)s[i + 1]);
+        if (a < 0 || b < 0) { free(buf); return false; }
+        bool pad2 = (s[i + 2] == '=');
+        bool pad3 = (s[i + 3] == '=');
+        if (pad2 && !pad3) { free(buf); return false; }
+        if ((pad2 || pad3) && (i + 4 != len)) { free(buf); return false; }
+        int c = pad2 ? 0 : b64_val((unsigned char)s[i + 2]);
+        int d = pad3 ? 0 : b64_val((unsigned char)s[i + 3]);
+        if ((!pad2 && c < 0) || (!pad3 && d < 0)) { free(buf); return false; }
+        uint32_t triple = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
+        buf[out_i++] = (uint8_t)((triple >> 16) & 0xff);
+        if (!pad2) buf[out_i++] = (uint8_t)((triple >> 8) & 0xff);
+        if (!pad3) buf[out_i++] = (uint8_t)(triple & 0xff);
+    }
+    *out_bytes = buf;
+    *out_len = out_i;
+    return true;
+}
+
+static void generate_epoch_hex(char out[RF_EPOCH_HEX_LEN + 1]) {
+    uint8_t bytes[16];
+    bool ok = false;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        size_t got = 0;
+        while (got < sizeof(bytes)) {
+            ssize_t r = read(fd, bytes + got, sizeof(bytes) - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        close(fd);
+        if (got == sizeof(bytes)) ok = true;
+    }
+    if (!ok) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        static uint64_t seq = 0;
+        uint64_t seed[4];
+        seed[0] = (uint64_t)ts.tv_sec;
+        seed[1] = (uint64_t)ts.tv_nsec;
+        seed[2] = (uint64_t)getpid();
+        seed[3] = ++seq;
+        uint8_t digest[32];
+        rf_sha256_ctx ctx;
+        sha256_init(&ctx);
+        sha256_update(&ctx, (const uint8_t *)seed, sizeof(seed));
+        sha256_final(&ctx, digest);
+        memcpy(bytes, digest, sizeof(bytes));
+    }
+    bytes_to_hex(bytes, sizeof(bytes), out);
+}
+
+static void format_utc_now(char out[32]) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tmv;
+    gmtime_r(&ts.tv_sec, &tmv);
+    int ms = (int)(ts.tv_nsec / 1000000L);
+    snprintf(out, 32, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+             tmv.tm_hour, tmv.tm_min, tmv.tm_sec, ms);
+}
+
+static int64_t unix_now_seconds(void) {
+    return (int64_t)time(NULL);
+}
+
+/* ============================================================================
+ * Minimal RFC 8259 JSON DOM Parser & Canonical Serializer
+ * ============================================================================ */
+
+typedef enum {
+    RF_JSON_NULL = 0,
+    RF_JSON_BOOL,
+    RF_JSON_INT,
+    RF_JSON_DOUBLE,
+    RF_JSON_STRING,
+    RF_JSON_ARRAY,
+    RF_JSON_OBJECT
+} rf_json_type;
+
+typedef struct rf_json rf_json;
+
+typedef struct {
+    char *key;
+    size_t key_len;
+    rf_json *val;
+} rf_json_kv;
+
+struct rf_json {
+    rf_json_type type;
+    union {
+        bool bool_val;
+        int64_t int_val;
+        double double_val;
+        struct {
+            char *str;
+            size_t len;
+        } s;
+        struct {
+            rf_json **items;
+            size_t count;
+        } arr;
+        struct {
+            rf_json_kv *entries;
+            size_t count;
+        } obj;
+    } u;
+};
+
+static void json_free(rf_json *v) {
+    if (!v) return;
+    switch (v->type) {
+        case RF_JSON_STRING:
+            free(v->u.s.str);
+            break;
+        case RF_JSON_ARRAY:
+            for (size_t i = 0; i < v->u.arr.count; i++) json_free(v->u.arr.items[i]);
+            free(v->u.arr.items);
+            break;
+        case RF_JSON_OBJECT:
+            for (size_t i = 0; i < v->u.obj.count; i++) {
+                free(v->u.obj.entries[i].key);
+                json_free(v->u.obj.entries[i].val);
+            }
+            free(v->u.obj.entries);
+            break;
+        default:
+            break;
+    }
+    free(v);
+}
+
+typedef struct {
+    const char *src;
+    size_t pos;
+    size_t len;
+    int depth;
+    char err[256];
+} rf_json_parser;
+
+static void jp_skip_ws(rf_json_parser *p) {
+    while (p->pos < p->len) {
+        char c = p->src[p->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') p->pos++;
+        else break;
+    }
+}
+
+static bool jp_set_err(rf_json_parser *p, const char *fmt, ...) {
+    if (p->err[0] == '\0') {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(p->err, sizeof(p->err), fmt, ap);
+        va_end(ap);
+    }
+    return false;
+}
+
+static int jp_parse_hex4(rf_json_parser *p, uint32_t *out) {
+    if (p->pos + 4 > p->len) return -1;
+    uint32_t val = 0;
+    for (int i = 0; i < 4; i++) {
+        int nib = hex_nibble(p->src[p->pos + (size_t)i]);
+        if (nib < 0) return -1;
+        val = (val << 4) | (uint32_t)nib;
+    }
+    p->pos += 4;
+    *out = val;
+    return 0;
+}
+
+static void buf_append_utf8_cp(rf_buf *b, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        buf_append_char(b, (char)cp);
+    } else if (cp <= 0x7FFu) {
+        buf_append_char(b, (char)(0xC0u | (cp >> 6)));
+        buf_append_char(b, (char)(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        buf_append_char(b, (char)(0xE0u | (cp >> 12)));
+        buf_append_char(b, (char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        buf_append_char(b, (char)(0x80u | (cp & 0x3Fu)));
+    } else {
+        buf_append_char(b, (char)(0xF0u | (cp >> 18)));
+        buf_append_char(b, (char)(0x80u | ((cp >> 12) & 0x3Fu)));
+        buf_append_char(b, (char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        buf_append_char(b, (char)(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+static bool jp_parse_string_raw(rf_json_parser *p, char **out_str, size_t *out_len) {
+    if (p->pos >= p->len || p->src[p->pos] != '"') {
+        return jp_set_err(p, "expected '\"' at offset %zu", p->pos);
+    }
+    p->pos++;
+    rf_buf b;
+    buf_init(&b);
+    buf_reserve(&b, 16);
+    while (p->pos < p->len) {
+        unsigned char c = (unsigned char)p->src[p->pos++];
+        if (c == '"') {
+            if (b.oom) {
+                buf_free(&b);
+                return jp_set_err(p, "out of memory parsing string");
+            }
+            if (!b.data) {
+                b.data = (char *)calloc(1, 1);
+                if (!b.data) return jp_set_err(p, "out of memory");
+            }
+            *out_str = b.data;
+            *out_len = b.len;
+            return true;
+        }
+        if (c < 0x20) {
+            buf_free(&b);
+            return jp_set_err(p, "unescaped control character in string at offset %zu", p->pos - 1);
+        }
+        if (c == '\\') {
+            if (p->pos >= p->len) {
+                buf_free(&b);
+                return jp_set_err(p, "unterminated escape at offset %zu", p->pos);
+            }
+            char esc = p->src[p->pos++];
+            switch (esc) {
+                case '"':  buf_append_char(&b, '"'); break;
+                case '\\': buf_append_char(&b, '\\'); break;
+                case '/':  buf_append_char(&b, '/'); break;
+                case 'b':  buf_append_char(&b, '\b'); break;
+                case 'f':  buf_append_char(&b, '\f'); break;
+                case 'n':  buf_append_char(&b, '\n'); break;
+                case 'r':  buf_append_char(&b, '\r'); break;
+                case 't':  buf_append_char(&b, '\t'); break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (jp_parse_hex4(p, &cp) != 0) {
+                        buf_free(&b);
+                        return jp_set_err(p, "invalid \\u escape at offset %zu", p->pos);
+                    }
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        if (p->pos + 6 > p->len || p->src[p->pos] != '\\' || p->src[p->pos + 1] != 'u') {
+                            buf_free(&b);
+                            return jp_set_err(p, "unpaired high surrogate at offset %zu", p->pos);
+                        }
+                        p->pos += 2;
+                        uint32_t low = 0;
+                        if (jp_parse_hex4(p, &low) != 0 || low < 0xDC00u || low > 0xDFFFu) {
+                            buf_free(&b);
+                            return jp_set_err(p, "invalid low surrogate at offset %zu", p->pos);
+                        }
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        buf_free(&b);
+                        return jp_set_err(p, "unexpected low surrogate at offset %zu", p->pos);
+                    }
+                    buf_append_utf8_cp(&b, cp);
+                    break;
+                }
+                default:
+                    buf_free(&b);
+                    return jp_set_err(p, "invalid escape '\\%c' at offset %zu", esc, p->pos - 1);
+            }
+        } else {
+            buf_append_char(&b, (char)c);
+        }
+    }
+    buf_free(&b);
+    return jp_set_err(p, "unterminated string");
+}
+
+static rf_json *jp_parse_value(rf_json_parser *p);
+
+static rf_json *jp_parse_array(rf_json_parser *p) {
+    if (p->depth >= RF_JSON_MAX_DEPTH) {
+        jp_set_err(p, "json nesting depth exceeded");
+        return NULL;
+    }
+    p->depth++;
+    p->pos++; /* '[' */
+    jp_skip_ws(p);
+
+    rf_json *node = (rf_json *)calloc(1, sizeof(rf_json));
+    if (!node) { p->depth--; jp_set_err(p, "out of memory"); return NULL; }
+    node->type = RF_JSON_ARRAY;
+
+    if (p->pos < p->len && p->src[p->pos] == ']') {
+        p->pos++;
+        p->depth--;
+        return node;
+    }
+
+    size_t cap = 0;
+    for (;;) {
+        jp_skip_ws(p);
+        rf_json *item = jp_parse_value(p);
+        if (!item) { json_free(node); p->depth--; return NULL; }
+        if (node->u.arr.count == cap) {
+            size_t next = cap ? cap * 2 : 4;
+            rf_json **grown = (rf_json **)realloc(node->u.arr.items, next * sizeof(rf_json *));
+            if (!grown) { json_free(item); json_free(node); p->depth--; jp_set_err(p, "out of memory"); return NULL; }
+            node->u.arr.items = grown;
+            cap = next;
+        }
+        node->u.arr.items[node->u.arr.count++] = item;
+        jp_skip_ws(p);
+        if (p->pos < p->len && p->src[p->pos] == ',') {
+            p->pos++;
+            continue;
+        }
+        if (p->pos < p->len && p->src[p->pos] == ']') {
+            p->pos++;
+            p->depth--;
+            return node;
+        }
+        json_free(node);
+        p->depth--;
+        jp_set_err(p, "expected ',' or ']' at offset %zu", p->pos);
+        return NULL;
+    }
+}
+
+static rf_json *jp_parse_object(rf_json_parser *p) {
+    if (p->depth >= RF_JSON_MAX_DEPTH) {
+        jp_set_err(p, "json nesting depth exceeded");
+        return NULL;
+    }
+    p->depth++;
+    p->pos++; /* '{' */
+    jp_skip_ws(p);
+
+    rf_json *node = (rf_json *)calloc(1, sizeof(rf_json));
+    if (!node) { p->depth--; jp_set_err(p, "out of memory"); return NULL; }
+    node->type = RF_JSON_OBJECT;
+
+    if (p->pos < p->len && p->src[p->pos] == '}') {
+        p->pos++;
+        p->depth--;
+        return node;
+    }
+
+    size_t cap = 0;
+    for (;;) {
+        jp_skip_ws(p);
+        char *key = NULL;
+        size_t key_len = 0;
+        if (!jp_parse_string_raw(p, &key, &key_len)) {
+            json_free(node);
+            p->depth--;
+            return NULL;
+        }
+        jp_skip_ws(p);
+        if (p->pos >= p->len || p->src[p->pos] != ':') {
+            free(key);
+            json_free(node);
+            p->depth--;
+            jp_set_err(p, "expected ':' after object key at offset %zu", p->pos);
+            return NULL;
+        }
+        p->pos++;
+        jp_skip_ws(p);
+        rf_json *val = jp_parse_value(p);
+        if (!val) {
+            free(key);
+            json_free(node);
+            p->depth--;
+            return NULL;
+        }
+        if (node->u.obj.count == cap) {
+            size_t next = cap ? cap * 2 : 4;
+            rf_json_kv *grown = (rf_json_kv *)realloc(node->u.obj.entries, next * sizeof(rf_json_kv));
+            if (!grown) {
+                free(key);
+                json_free(val);
+                json_free(node);
+                p->depth--;
+                jp_set_err(p, "out of memory");
+                return NULL;
+            }
+            node->u.obj.entries = grown;
+            cap = next;
+        }
+        node->u.obj.entries[node->u.obj.count].key = key;
+        node->u.obj.entries[node->u.obj.count].key_len = key_len;
+        node->u.obj.entries[node->u.obj.count].val = val;
+        node->u.obj.count++;
+
+        jp_skip_ws(p);
+        if (p->pos < p->len && p->src[p->pos] == ',') {
+            p->pos++;
+            continue;
+        }
+        if (p->pos < p->len && p->src[p->pos] == '}') {
+            p->pos++;
+            p->depth--;
+            return node;
+        }
+        json_free(node);
+        p->depth--;
+        jp_set_err(p, "expected ',' or '}' at offset %zu", p->pos);
+        return NULL;
+    }
+}
+
+static rf_json *jp_parse_number(rf_json_parser *p) {
+    size_t start = p->pos;
+    if (p->pos < p->len && p->src[p->pos] == '-') p->pos++;
+    if (p->pos >= p->len) {
+        jp_set_err(p, "invalid number at offset %zu", start);
+        return NULL;
+    }
+    if (p->src[p->pos] == '0') {
+        p->pos++;
+    } else if (p->src[p->pos] >= '1' && p->src[p->pos] <= '9') {
+        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) p->pos++;
+    } else {
+        jp_set_err(p, "invalid number at offset %zu", start);
+        return NULL;
+    }
+
+    bool is_float = false;
+    if (p->pos < p->len && p->src[p->pos] == '.') {
+        is_float = true;
+        p->pos++;
+        if (p->pos >= p->len || !isdigit((unsigned char)p->src[p->pos])) {
+            jp_set_err(p, "invalid fractional number at offset %zu", start);
+            return NULL;
+        }
+        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) p->pos++;
+    }
+    if (p->pos < p->len && (p->src[p->pos] == 'e' || p->src[p->pos] == 'E')) {
+        is_float = true;
+        p->pos++;
+        if (p->pos < p->len && (p->src[p->pos] == '+' || p->src[p->pos] == '-')) p->pos++;
+        if (p->pos >= p->len || !isdigit((unsigned char)p->src[p->pos])) {
+            jp_set_err(p, "invalid exponent at offset %zu", start);
+            return NULL;
+        }
+        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) p->pos++;
+    }
+
+    size_t nlen = p->pos - start;
+    if (nlen >= 128) {
+        jp_set_err(p, "number literal too long at offset %zu", start);
+        return NULL;
+    }
+    char numbuf[128];
+    memcpy(numbuf, p->src + start, nlen);
+    numbuf[nlen] = '\0';
+
+    rf_json *node = (rf_json *)calloc(1, sizeof(rf_json));
+    if (!node) { jp_set_err(p, "out of memory"); return NULL; }
+
+    if (!is_float) {
+        errno = 0;
+        char *end = NULL;
+        long long iv = strtoll(numbuf, &end, 10);
+        if (errno == 0 && end == numbuf + nlen) {
+            node->type = RF_JSON_INT;
+            node->u.int_val = (int64_t)iv;
+            return node;
+        }
+    }
+
+    errno = 0;
+    char *end = NULL;
+    double dv = strtod(numbuf, &end);
+    if (errno == ERANGE || end != numbuf + nlen || !isfinite(dv)) {
+        free(node);
+        jp_set_err(p, "number out of range at offset %zu", start);
+        return NULL;
+    }
+    node->type = RF_JSON_DOUBLE;
+    node->u.double_val = dv;
+    return node;
+}
+
+static rf_json *jp_parse_value(rf_json_parser *p) {
+    jp_skip_ws(p);
+    if (p->pos >= p->len) {
+        jp_set_err(p, "unexpected end of json input");
+        return NULL;
+    }
+    char c = p->src[p->pos];
+    if (c == '{') return jp_parse_object(p);
+    if (c == '[') return jp_parse_array(p);
+    if (c == '"') {
+        rf_json *node = (rf_json *)calloc(1, sizeof(rf_json));
+        if (!node) { jp_set_err(p, "out of memory"); return NULL; }
+        node->type = RF_JSON_STRING;
+        if (!jp_parse_string_raw(p, &node->u.s.str, &node->u.s.len)) {
+            free(node);
+            return NULL;
+        }
+        return node;
+    }
+    if (c == '-' || isdigit((unsigned char)c)) return jp_parse_number(p);
+    if (p->pos + 4 <= p->len && memcmp(p->src + p->pos, "true", 4) == 0) {
+        p->pos += 4;
+        rf_json *node = (rf_json *)calloc(1, sizeof(rf_json));
+        if (!node) { jp_set_err(p, "out of memory"); return NULL; }
+        node->type = RF_JSON_BOOL;
+        node->u.bool_val = true;
+        return node;
+    }
+    if (p->pos + 5 <= p->len && memcmp(p->src + p->pos, "false", 5) == 0) {
+        p->pos += 5;
+        rf_json *node = (rf_json *)calloc(1, sizeof(rf_json));
+        if (!node) { jp_set_err(p, "out of memory"); return NULL; }
+        node->type = RF_JSON_BOOL;
+        node->u.bool_val = false;
+        return node;
+    }
+    if (p->pos + 4 <= p->len && memcmp(p->src + p->pos, "null", 4) == 0) {
+        p->pos += 4;
+        rf_json *node = (rf_json *)calloc(1, sizeof(rf_json));
+        if (!node) { jp_set_err(p, "out of memory"); return NULL; }
+        node->type = RF_JSON_NULL;
+        return node;
+    }
+    jp_set_err(p, "unexpected character '%c' at offset %zu", c, p->pos);
+    return NULL;
+}
+
+static rf_json *json_parse(const char *src, char *err_out, size_t err_cap) {
+    rf_json_parser p;
+    memset(&p, 0, sizeof(p));
+    p.src = src ? src : "";
+    p.len = strlen(p.src);
+
+    rf_json *root = jp_parse_value(&p);
+    if (!root) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "%s", p.err[0] ? p.err : "invalid json");
+        return NULL;
+    }
+    jp_skip_ws(&p);
+    if (p.pos != p.len) {
+        json_free(root);
+        if (err_out && err_cap) snprintf(err_out, err_cap, "unexpected trailing content at offset %zu", p.pos);
+        return NULL;
+    }
+    return root;
+}
+
+static const rf_json *json_obj_get(const rf_json *obj, const char *key) {
+    if (!obj || obj->type != RF_JSON_OBJECT || !key) return NULL;
+    size_t klen = strlen(key);
+    /* Return last occurrence if duplicate keys exist (standard JSON behavior). */
+    const rf_json *found = NULL;
+    for (size_t i = 0; i < obj->u.obj.count; i++) {
+        if (obj->u.obj.entries[i].key_len == klen &&
+            memcmp(obj->u.obj.entries[i].key, key, klen) == 0) {
+            found = obj->u.obj.entries[i].val;
+        }
+    }
+    return found;
+}
+
+static const char *json_as_cstr(const rf_json *v) {
+    if (!v || v->type != RF_JSON_STRING) return NULL;
+    return v->u.s.str;
+}
+
+static bool json_as_i64(const rf_json *v, int64_t *out) {
+    if (!v || v->type != RF_JSON_INT) return false;
+    *out = v->u.int_val;
+    return true;
+}
+
+static bool json_as_bool(const rf_json *v, bool *out) {
+    if (!v || v->type != RF_JSON_BOOL) return false;
+    *out = v->u.bool_val;
+    return true;
+}
+
+typedef struct {
+    const rf_json_kv *kv;
+} rf_kv_ref;
+
+static int cmp_kv_ref(const void *a, const void *b) {
+    const rf_json_kv *ka = ((const rf_kv_ref *)a)->kv;
+    const rf_json_kv *kb = ((const rf_kv_ref *)b)->kv;
+    size_t minlen = ka->key_len < kb->key_len ? ka->key_len : kb->key_len;
+    int r = memcmp(ka->key, kb->key, minlen);
+    if (r != 0) return r;
+    if (ka->key_len < kb->key_len) return -1;
+    if (ka->key_len > kb->key_len) return 1;
+    return 0;
+}
+
+static void json_serialize(const rf_json *v, rf_buf *b, bool canonical) {
+    if (!v) {
+        buf_append_cstr(b, "null");
+        return;
+    }
+    switch (v->type) {
+        case RF_JSON_NULL:
+            buf_append_cstr(b, "null");
+            break;
+        case RF_JSON_BOOL:
+            buf_append_cstr(b, v->u.bool_val ? "true" : "false");
+            break;
+        case RF_JSON_INT:
+            buf_append_i64(b, v->u.int_val);
+            break;
+        case RF_JSON_DOUBLE:
+            buf_append_double(b, v->u.double_val);
+            break;
+        case RF_JSON_STRING:
+            buf_append_json_str(b, v->u.s.str, v->u.s.len);
+            break;
+        case RF_JSON_ARRAY:
+            buf_append_char(b, '[');
+            for (size_t i = 0; i < v->u.arr.count; i++) {
+                if (i > 0) buf_append_char(b, ',');
+                json_serialize(v->u.arr.items[i], b, canonical);
+            }
+            buf_append_char(b, ']');
+            break;
+        case RF_JSON_OBJECT:
+            buf_append_char(b, '{');
+            if (canonical && v->u.obj.count > 1) {
+                rf_kv_ref *refs = (rf_kv_ref *)malloc(v->u.obj.count * sizeof(rf_kv_ref));
+                if (!refs) {
+                    b->oom = true;
+                    return;
+                }
+                for (size_t i = 0; i < v->u.obj.count; i++) refs[i].kv = &v->u.obj.entries[i];
+                qsort(refs, v->u.obj.count, sizeof(rf_kv_ref), cmp_kv_ref);
+                for (size_t i = 0; i < v->u.obj.count; i++) {
+                    if (i > 0) buf_append_char(b, ',');
+                    buf_append_json_str(b, refs[i].kv->key, refs[i].kv->key_len);
+                    buf_append_char(b, ':');
+                    json_serialize(refs[i].kv->val, b, canonical);
+                }
+                free(refs);
+            } else {
+                for (size_t i = 0; i < v->u.obj.count; i++) {
+                    if (i > 0) buf_append_char(b, ',');
+                    buf_append_json_str(b, v->u.obj.entries[i].key, v->u.obj.entries[i].key_len);
+                    buf_append_char(b, ':');
+                    json_serialize(v->u.obj.entries[i].val, b, canonical);
+                }
+            }
+            buf_append_char(b, '}');
+            break;
+    }
+}
+
+/* ============================================================================
+ * Global Storage Engine State (Lazy Init, Single Writer, Bounded Reader Pool)
+ * Lock order: g_init_mu -> g_writer_mu -> g_readers_mu
+ * ============================================================================ */
+
+typedef struct {
+    sqlite3 *db;
+    bool in_use;
+} rf_reader_slot;
+
+static pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_writer_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_readers_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_readers_cond = PTHREAD_COND_INITIALIZER;
+
+static bool g_initialized = false;
+static bool g_is_memory_db = false;
+static char g_db_path[PATH_MAX];
+static char g_epoch[RF_EPOCH_HEX_LEN + 1];
+static sqlite3 *g_writer = NULL;
+
+static rf_reader_slot g_readers[RF_MAX_READERS_CAP];
+static int g_max_readers = RF_DEFAULT_MAX_READERS;
+static int g_open_readers = 0;
+static int g_active_readers = 0;
+static bool g_draining = false;
+
+static bool is_memory_path(const char *path) {
+    if (!path || path[0] == '\0') return false;
+    if (strcmp(path, ":memory:") == 0) return true;
+    if (strncmp(path, "file::memory:", 13) == 0) return true;
+    if (strstr(path, "mode=memory") != NULL) return true;
+    return false;
+}
+
+static bool exec_simple_sql(sqlite3 *db, const char *sql, char *err_out, size_t err_cap) {
+    char *errmsg = NULL;
+    int rc = sqlite3_exec(db, sql, NULL, NULL, &errmsg);
+    if (rc != SQLITE_OK) {
+        if (err_out && err_cap) {
+            snprintf(err_out, err_cap, "%s", errmsg ? errmsg : sqlite3_errmsg(db));
+        }
+        sqlite3_free(errmsg);
+        return false;
+    }
+    return true;
+}
+
+static bool configure_writer_pragmas(sqlite3 *db, bool is_mem, char *err_out, size_t err_cap) {
+    sqlite3_busy_timeout(db, RF_BUSY_TIMEOUT_MS);
+    if (!exec_simple_sql(db, "PRAGMA foreign_keys = ON;", err_out, err_cap)) return false;
+    if (!exec_simple_sql(db, "PRAGMA temp_store = MEMORY;", err_out, err_cap)) return false;
+    if (!is_mem) {
+        if (!exec_simple_sql(db, "PRAGMA journal_mode = WAL;", err_out, err_cap)) return false;
+        if (!exec_simple_sql(db, "PRAGMA synchronous = FULL;", err_out, err_cap)) return false;
+        if (!exec_simple_sql(db, "PRAGMA wal_autocheckpoint = 1000;", err_out, err_cap)) return false;
+    }
+    return true;
+}
+
+static bool configure_reader_pragmas(sqlite3 *db, char *err_out, size_t err_cap) {
+    sqlite3_busy_timeout(db, RF_BUSY_TIMEOUT_MS);
+    if (!exec_simple_sql(db, "PRAGMA query_only = ON;", err_out, err_cap)) return false;
+    if (!exec_simple_sql(db, "PRAGMA foreign_keys = ON;", err_out, err_cap)) return false;
+    if (!exec_simple_sql(db, "PRAGMA temp_store = MEMORY;", err_out, err_cap)) return false;
+    return true;
+}
+
+static bool meta_get_str(sqlite3 *db, const char *key, char *out, size_t cap) {
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, "SELECT value FROM _rf_meta WHERE key = ?1;", -1, &stmt, NULL);
+    if (rc != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_STATIC);
+    bool found = false;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char *txt = sqlite3_column_text(stmt, 0);
+        if (txt) {
+            snprintf(out, cap, "%s", (const char *)txt);
+            found = true;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+static int64_t meta_get_i64(sqlite3 *db, const char *key, int64_t fallback) {
+    char tmp[64];
+    if (!meta_get_str(db, key, tmp, sizeof(tmp))) return fallback;
+    char *end = NULL;
+    long long v = strtoll(tmp, &end, 10);
+    if (!end || *end != '\0') return fallback;
+    return (int64_t)v;
+}
+
+static bool meta_set_str(sqlite3 *db, const char *key, const char *val, char *err_out, size_t err_cap) {
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(
+        db,
+        "INSERT INTO _rf_meta (key, value) VALUES (?1, ?2) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "%s", sqlite3_errmsg(db));
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, val, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "%s", sqlite3_errmsg(db));
+        return false;
+    }
+    return true;
+}
+
+static bool meta_set_i64(sqlite3 *db, const char *key, int64_t val, char *err_out, size_t err_cap) {
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%" PRId64, val);
+    return meta_set_str(db, key, tmp, err_out, err_cap);
+}
+
+static bool ensure_internal_schema(sqlite3 *db, char *err_out, size_t err_cap) {
+    static const char *DDL =
+        "CREATE TABLE IF NOT EXISTS _rf_meta ("
+        "  key TEXT PRIMARY KEY,"
+        "  value TEXT NOT NULL"
+        ");"
+        "CREATE TABLE IF NOT EXISTS _rf_migrations ("
+        "  version INTEGER PRIMARY KEY,"
+        "  name TEXT NOT NULL,"
+        "  checksum TEXT NOT NULL,"
+        "  applied_at TEXT NOT NULL"
+        ");"
+        "CREATE TABLE IF NOT EXISTS _rf_idempotency ("
+        "  scope TEXT NOT NULL,"
+        "  idem_key TEXT NOT NULL,"
+        "  request_digest TEXT NOT NULL,"
+        "  response_json TEXT NOT NULL,"
+        "  revision INTEGER NOT NULL,"
+        "  created_at TEXT NOT NULL,"
+        "  expires_at INTEGER,"
+        "  PRIMARY KEY (scope, idem_key)"
+        ");"
+        "CREATE INDEX IF NOT EXISTS idx_rf_idempotency_expires "
+        "  ON _rf_idempotency (expires_at) WHERE expires_at IS NOT NULL;"
+        "CREATE TABLE IF NOT EXISTS _rf_events ("
+        "  revision INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  epoch TEXT NOT NULL,"
+        "  stream TEXT NOT NULL,"
+        "  event_type TEXT NOT NULL,"
+        "  entity_id TEXT,"
+        "  payload_json TEXT NOT NULL,"
+        "  idempotency_scope TEXT,"
+        "  idempotency_key TEXT,"
+        "  created_at TEXT NOT NULL"
+        ");"
+        "CREATE INDEX IF NOT EXISTS idx_rf_events_stream_rev "
+        "  ON _rf_events (stream, revision);"
+        "CREATE INDEX IF NOT EXISTS idx_rf_events_type_rev "
+        "  ON _rf_events (event_type, revision);";
+
+    if (!exec_simple_sql(db, "BEGIN IMMEDIATE;", err_out, err_cap)) return false;
+    if (!exec_simple_sql(db, DDL, err_out, err_cap)) {
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return false;
+    }
+
+    char existing_epoch[64];
+    if (!meta_get_str(db, "db_epoch", existing_epoch, sizeof(existing_epoch)) || existing_epoch[0] == '\0') {
+        char fresh[RF_EPOCH_HEX_LEN + 1];
+        generate_epoch_hex(fresh);
+        if (!meta_set_str(db, "db_epoch", fresh, err_out, err_cap)) {
+            sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return false;
+        }
+        snprintf(g_epoch, sizeof(g_epoch), "%s", fresh);
+    } else {
+        snprintf(g_epoch, sizeof(g_epoch), "%s", existing_epoch);
+    }
+
+    char tmp[64];
+    if (!meta_get_str(db, "head_revision", tmp, sizeof(tmp))) {
+        /* Sync head_revision with any existing _rf_events rows */
+        int64_t max_rev = 0;
+        sqlite3_stmt *s = NULL;
+        if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(revision), 0) FROM _rf_events;", -1, &s, NULL) == SQLITE_OK) {
+            if (sqlite3_step(s) == SQLITE_ROW) max_rev = sqlite3_column_int64(s, 0);
+            sqlite3_finalize(s);
+        }
+        if (!meta_set_i64(db, "head_revision", max_rev, err_out, err_cap)) {
+            sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return false;
+        }
+    }
+    if (!meta_get_str(db, "min_retained_revision", tmp, sizeof(tmp))) {
+        if (!meta_set_i64(db, "min_retained_revision", 1, err_out, err_cap)) {
+            sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return false;
+        }
+    }
+    if (!meta_get_str(db, "schema_version", tmp, sizeof(tmp))) {
+        int64_t max_ver = 0;
+        sqlite3_stmt *s = NULL;
+        if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(version), 0) FROM _rf_migrations;", -1, &s, NULL) == SQLITE_OK) {
+            if (sqlite3_step(s) == SQLITE_ROW) max_ver = sqlite3_column_int64(s, 0);
+            sqlite3_finalize(s);
+        }
+        if (!meta_set_i64(db, "schema_version", max_ver, err_out, err_cap)) {
+            sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return false;
+        }
+    }
+
+    if (!exec_simple_sql(db, "COMMIT;", err_out, err_cap)) {
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return false;
+    }
+    return true;
+}
+
+static bool ensure_initialized(char *err_out, size_t err_cap) {
+    pthread_mutex_lock(&g_init_mu);
+    if (g_initialized) {
+        pthread_mutex_unlock(&g_init_mu);
+        return true;
+    }
+
+    const char *env_path = getenv("ROC_WEB_DB");
+    if (!env_path || env_path[0] == '\0') env_path = RF_DEFAULT_DB_PATH;
+    if (strlen(env_path) >= sizeof(g_db_path)) {
+        pthread_mutex_unlock(&g_init_mu);
+        snprintf(err_out, err_cap, "ROC_WEB_DB path exceeds PATH_MAX");
+        return false;
+    }
+    snprintf(g_db_path, sizeof(g_db_path), "%s", env_path);
+    g_is_memory_db = is_memory_path(g_db_path);
+
+    int max_r = RF_DEFAULT_MAX_READERS;
+    const char *env_readers = getenv("ROC_WEB_DB_MAX_READERS");
+    if (env_readers && env_readers[0] != '\0') {
+        long parsed = strtol(env_readers, NULL, 10);
+        if (parsed >= 1 && parsed <= RF_MAX_READERS_CAP) max_r = (int)parsed;
+        else if (parsed > RF_MAX_READERS_CAP) max_r = RF_MAX_READERS_CAP;
+        else if (parsed < 1) max_r = 1;
+    }
+    g_max_readers = max_r;
+
+    sqlite3 *db = NULL;
+    int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_URI;
+    int rc = sqlite3_open_v2(g_db_path, &db, flags, NULL);
+    if (rc != SQLITE_OK) {
+        snprintf(err_out, err_cap, "failed to open sqlite database '%s': %s",
+                 g_db_path, db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
+        if (db) sqlite3_close(db);
+        pthread_mutex_unlock(&g_init_mu);
+        return false;
+    }
+
+    if (!configure_writer_pragmas(db, g_is_memory_db, err_out, err_cap) ||
+        !ensure_internal_schema(db, err_out, err_cap)) {
+        sqlite3_close(db);
+        pthread_mutex_unlock(&g_init_mu);
+        return false;
+    }
+
+    g_writer = db;
+    memset(g_readers, 0, sizeof(g_readers));
+    g_open_readers = 0;
+    g_active_readers = 0;
+    g_draining = false;
+    g_initialized = true;
+
+    pthread_mutex_unlock(&g_init_mu);
+    return true;
+}
+
+typedef struct {
+    sqlite3 *db;
+    int slot;          /* >= 0 for pooled reader, -1 when borrowing writer (:memory:) */
+    bool holds_writer; /* true when borrowing writer_mu */
+} rf_read_lease;
+
+static bool acquire_reader(rf_read_lease *lease, char *err_out, size_t err_cap) {
+    memset(lease, 0, sizeof(*lease));
+    lease->slot = -1;
+
+    if (g_is_memory_db) {
+        pthread_mutex_lock(&g_writer_mu);
+        if (!g_initialized || !g_writer) {
+            pthread_mutex_unlock(&g_writer_mu);
+            snprintf(err_out, err_cap, "storage is not initialized");
+            return false;
+        }
+        lease->db = g_writer;
+        lease->holds_writer = true;
+        return true;
+    }
+
+    pthread_mutex_lock(&g_readers_mu);
+    for (;;) {
+        while (g_draining) {
+            pthread_cond_wait(&g_readers_cond, &g_readers_mu);
+        }
+        if (!g_initialized) {
+            pthread_mutex_unlock(&g_readers_mu);
+            snprintf(err_out, err_cap, "storage was shut down");
+            return false;
+        }
+        /* Prefer an already-open idle reader connection. */
+        int found = -1;
+        int empty_slot = -1;
+        for (int i = 0; i < g_max_readers; i++) {
+            if (g_readers[i].db && !g_readers[i].in_use) {
+                found = i;
+                break;
+            }
+            if (!g_readers[i].db && !g_readers[i].in_use && empty_slot < 0) {
+                empty_slot = i;
+            }
+        }
+        if (found >= 0) {
+            g_readers[found].in_use = true;
+            g_active_readers++;
+            lease->db = g_readers[found].db;
+            lease->slot = found;
+            pthread_mutex_unlock(&g_readers_mu);
+            return true;
+        }
+        if (empty_slot >= 0 && g_open_readers < g_max_readers) {
+            /* Reserve this slot while opening outside the lock. */
+            g_readers[empty_slot].in_use = true;
+            g_open_readers++;
+            g_active_readers++;
+            char path_copy[PATH_MAX];
+            snprintf(path_copy, sizeof(path_copy), "%s", g_db_path);
+            pthread_mutex_unlock(&g_readers_mu);
+
+            sqlite3 *rdb = NULL;
+            int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_URI;
+            int rc = sqlite3_open_v2(path_copy, &rdb, flags, NULL);
+            if (rc != SQLITE_OK || !configure_reader_pragmas(rdb, err_out, err_cap)) {
+                if (rc != SQLITE_OK) {
+                    snprintf(err_out, err_cap, "failed to open read connection: %s",
+                             rdb ? sqlite3_errmsg(rdb) : sqlite3_errstr(rc));
+                }
+                if (rdb) sqlite3_close(rdb);
+                pthread_mutex_lock(&g_readers_mu);
+                g_readers[empty_slot].db = NULL;
+                g_readers[empty_slot].in_use = false;
+                g_open_readers--;
+                g_active_readers--;
+                pthread_cond_broadcast(&g_readers_cond);
+                pthread_mutex_unlock(&g_readers_mu);
+                return false;
+            }
+
+            pthread_mutex_lock(&g_readers_mu);
+            g_readers[empty_slot].db = rdb;
+            pthread_mutex_unlock(&g_readers_mu);
+
+            lease->db = rdb;
+            lease->slot = empty_slot;
+            return true;
+        }
+        /* All bounded reader slots are currently busy; wait for one to return. */
+        pthread_cond_wait(&g_readers_cond, &g_readers_mu);
+    }
+}
+
+static void release_reader(rf_read_lease *lease) {
+    if (!lease || !lease->db) return;
+    if (lease->holds_writer) {
+        pthread_mutex_unlock(&g_writer_mu);
+    } else if (lease->slot >= 0) {
+        pthread_mutex_lock(&g_readers_mu);
+        g_readers[lease->slot].in_use = false;
+        g_active_readers--;
+        pthread_cond_broadcast(&g_readers_cond);
+        pthread_mutex_unlock(&g_readers_mu);
+    }
+    lease->db = NULL;
+    lease->slot = -1;
+    lease->holds_writer = false;
+}
+
+/* Caller must hold g_writer_mu. Drains and closes all pooled readers, leaving g_draining = true. */
+static void drain_and_close_readers_locked(void) {
+    pthread_mutex_lock(&g_readers_mu);
+    g_draining = true;
+    while (g_active_readers > 0) {
+        pthread_cond_wait(&g_readers_cond, &g_readers_mu);
+    }
+    for (int i = 0; i < RF_MAX_READERS_CAP; i++) {
+        if (g_readers[i].db) {
+            sqlite3_close(g_readers[i].db);
+            g_readers[i].db = NULL;
+        }
+        g_readers[i].in_use = false;
+    }
+    g_open_readers = 0;
+    pthread_mutex_unlock(&g_readers_mu);
+}
+
+static void resume_readers_after_drain(void) {
+    pthread_mutex_lock(&g_readers_mu);
+    g_draining = false;
+    pthread_cond_broadcast(&g_readers_cond);
+    pthread_mutex_unlock(&g_readers_mu);
+}
+
+void rf_storage_shutdown(void) {
+    pthread_mutex_lock(&g_init_mu);
+    if (!g_initialized) {
+        pthread_mutex_unlock(&g_init_mu);
+        return;
+    }
+    pthread_mutex_lock(&g_writer_mu);
+    drain_and_close_readers_locked();
+    if (g_writer) {
+        sqlite3_close(g_writer);
+        g_writer = NULL;
+    }
+    g_initialized = false;
+    g_is_memory_db = false;
+    g_db_path[0] = '\0';
+    g_epoch[0] = '\0';
+    resume_readers_after_drain();
+    pthread_mutex_unlock(&g_writer_mu);
+    pthread_mutex_unlock(&g_init_mu);
+}
+
+void rf_storage_free(char *ptr) {
+    free(ptr);
+}
+
+/* ============================================================================
+ * SQL Single-Statement Guard, Real Parameter Binding & Row Serialization
+ * ============================================================================ */
+
+/* Returns true if tail contains only whitespace, comments, and at most trailing ';' */
+static bool sql_tail_is_empty(const char *tail) {
+    if (!tail) return true;
+    const char *p = tail;
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '\0') return true;
+        if (*p == ';') {
+            p++;
+            continue;
+        }
+        if (p[0] == '-' && p[1] == '-') {
+            p += 2;
+            while (*p && *p != '\n') p++;
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+            if (*p == '*') p += 2;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool prepare_single_stmt(sqlite3 *db, const char *sql, sqlite3_stmt **out_stmt,
+                                bool require_readonly, char *err_out, size_t err_cap) {
+    if (!sql || sql[0] == '\0') {
+        snprintf(err_out, err_cap, "sql must be a non-empty string");
+        return false;
+    }
+    const char *tail = NULL;
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, &tail);
+    if (rc != SQLITE_OK) {
+        snprintf(err_out, err_cap, "sql prepare failed: %s", sqlite3_errmsg(db));
+        return false;
+    }
+    if (!stmt) {
+        snprintf(err_out, err_cap, "sql contains no executable statement");
+        return false;
+    }
+    if (!sql_tail_is_empty(tail)) {
+        sqlite3_finalize(stmt);
+        snprintf(err_out, err_cap, "multi-statement sql is not allowed in this operation; use db.command or db.migrate");
+        return false;
+    }
+    if (require_readonly && !sqlite3_stmt_readonly(stmt)) {
+        sqlite3_finalize(stmt);
+        snprintf(err_out, err_cap, "write statement rejected on read-only operation");
+        return false;
+    }
+    *out_stmt = stmt;
+    return true;
+}
+
+static bool bind_json_value(sqlite3_stmt *stmt, int idx, const rf_json *v, char *err_out, size_t err_cap) {
+    int rc = SQLITE_OK;
+    if (!v || v->type == RF_JSON_NULL) {
+        rc = sqlite3_bind_null(stmt, idx);
+    } else if (v->type == RF_JSON_BOOL) {
+        rc = sqlite3_bind_int64(stmt, idx, v->u.bool_val ? 1 : 0);
+    } else if (v->type == RF_JSON_INT) {
+        rc = sqlite3_bind_int64(stmt, idx, v->u.int_val);
+    } else if (v->type == RF_JSON_DOUBLE) {
+        rc = sqlite3_bind_double(stmt, idx, v->u.double_val);
+    } else if (v->type == RF_JSON_STRING) {
+        rc = sqlite3_bind_text(stmt, idx, v->u.s.str, (int)v->u.s.len, SQLITE_TRANSIENT);
+    } else if (v->type == RF_JSON_OBJECT) {
+        const rf_json *tag = json_obj_get(v, "$type");
+        const rf_json *roc_blob_hex = json_obj_get(v, "blob_hex");
+        if (tag && tag->type == RF_JSON_STRING) {
+            const char *t = tag->u.s.str;
+            if (strcmp(t, "null") == 0) {
+                rc = sqlite3_bind_null(stmt, idx);
+            } else if (strcmp(t, "int") == 0) {
+                const rf_json *iv = json_obj_get(v, "value");
+                if (!iv || iv->type != RF_JSON_INT) {
+                    snprintf(err_out, err_cap, "param %d: $type=int requires integer 'value'", idx);
+                    return false;
+                }
+                rc = sqlite3_bind_int64(stmt, idx, iv->u.int_val);
+            } else if (strcmp(t, "real") == 0) {
+                const rf_json *dv = json_obj_get(v, "value");
+                if (!dv || (dv->type != RF_JSON_DOUBLE && dv->type != RF_JSON_INT)) {
+                    snprintf(err_out, err_cap, "param %d: $type=real requires numeric 'value'", idx);
+                    return false;
+                }
+                double d = (dv->type == RF_JSON_INT) ? (double)dv->u.int_val : dv->u.double_val;
+                rc = sqlite3_bind_double(stmt, idx, d);
+            } else if (strcmp(t, "text") == 0) {
+                const rf_json *sv = json_obj_get(v, "value");
+                if (!sv || sv->type != RF_JSON_STRING) {
+                    snprintf(err_out, err_cap, "param %d: $type=text requires string 'value'", idx);
+                    return false;
+                }
+                rc = sqlite3_bind_text(stmt, idx, sv->u.s.str, (int)sv->u.s.len, SQLITE_TRANSIENT);
+            } else if (strcmp(t, "blob") == 0) {
+                const rf_json *hx = json_obj_get(v, "hex");
+                const rf_json *b64 = json_obj_get(v, "base64");
+                uint8_t *raw = NULL;
+                size_t raw_len = 0;
+                if (hx && hx->type == RF_JSON_STRING) {
+                    if (!hex_decode(hx->u.s.str, hx->u.s.len, &raw, &raw_len)) {
+                        snprintf(err_out, err_cap, "param %d: invalid hex in blob parameter", idx);
+                        return false;
+                    }
+                } else if (b64 && b64->type == RF_JSON_STRING) {
+                    if (!base64_decode(b64->u.s.str, b64->u.s.len, &raw, &raw_len)) {
+                        snprintf(err_out, err_cap, "param %d: invalid base64 in blob parameter", idx);
+                        return false;
+                    }
+                } else {
+                    snprintf(err_out, err_cap, "param %d: $type=blob requires 'hex' or 'base64' string", idx);
+                    return false;
+                }
+                rc = sqlite3_bind_blob(stmt, idx, raw, (int)raw_len, SQLITE_TRANSIENT);
+                free(raw);
+            } else if (strcmp(t, "json") == 0) {
+                const rf_json *jv = json_obj_get(v, "value");
+                if (!jv) {
+                    snprintf(err_out, err_cap, "param %d: $type=json requires 'value'", idx);
+                    return false;
+                }
+                if (jv->type == RF_JSON_STRING) {
+                    /* Verify valid JSON string before binding */
+                    char perr[128];
+                    rf_json *chk = json_parse(jv->u.s.str, perr, sizeof(perr));
+                    if (!chk) {
+                        snprintf(err_out, err_cap, "param %d: invalid json string: %s", idx, perr);
+                        return false;
+                    }
+                    json_free(chk);
+                    rc = sqlite3_bind_text(stmt, idx, jv->u.s.str, (int)jv->u.s.len, SQLITE_TRANSIENT);
+                } else {
+                    rf_buf jb;
+                    buf_init(&jb);
+                    json_serialize(jv, &jb, false);
+                    if (jb.oom) {
+                        buf_free(&jb);
+                        snprintf(err_out, err_cap, "out of memory binding json parameter");
+                        return false;
+                    }
+                    rc = sqlite3_bind_text(stmt, idx, jb.data, (int)jb.len, SQLITE_TRANSIENT);
+                    buf_free(&jb);
+                }
+            } else {
+                snprintf(err_out, err_cap, "param %d: unknown $type '%s'", idx, t);
+                return false;
+            }
+        } else if (roc_blob_hex && roc_blob_hex->type == RF_JSON_STRING && v->u.obj.count == 1) {
+            uint8_t *raw = NULL;
+            size_t raw_len = 0;
+            if (!hex_decode(roc_blob_hex->u.s.str, roc_blob_hex->u.s.len, &raw, &raw_len)) {
+                snprintf(err_out, err_cap, "param %d: invalid hex in blob_hex parameter", idx);
+                return false;
+            }
+            rc = sqlite3_bind_blob(stmt, idx, raw, (int)raw_len, SQLITE_TRANSIENT);
+            free(raw);
+        } else {
+            /* Plain JSON object -> bind as compact JSON text for native SQLite JSON functions */
+            rf_buf jb;
+            buf_init(&jb);
+            json_serialize(v, &jb, false);
+            if (jb.oom) {
+                buf_free(&jb);
+                snprintf(err_out, err_cap, "out of memory binding json object");
+                return false;
+            }
+            rc = sqlite3_bind_text(stmt, idx, jb.data, (int)jb.len, SQLITE_TRANSIENT);
+            buf_free(&jb);
+        }
+    } else if (v->type == RF_JSON_ARRAY) {
+        /* Plain JSON array -> bind as compact JSON text for native SQLite JSON functions */
+        rf_buf jb;
+        buf_init(&jb);
+        json_serialize(v, &jb, false);
+        if (jb.oom) {
+            buf_free(&jb);
+            snprintf(err_out, err_cap, "out of memory binding json array");
+            return false;
+        }
+        rc = sqlite3_bind_text(stmt, idx, jb.data, (int)jb.len, SQLITE_TRANSIENT);
+        buf_free(&jb);
+    }
+
+    if (rc != SQLITE_OK) {
+        snprintf(err_out, err_cap, "failed to bind parameter %d: %s", idx, sqlite3_errstr(rc));
+        return false;
+    }
+    return true;
+}
+
+static int find_named_param_index(sqlite3_stmt *stmt, const char *key, size_t key_len) {
+    if (key_len == 0 || key_len > 250) return 0;
+    /* Try exact match first (if caller already included :, @, or $) */
+    int idx = sqlite3_bind_parameter_index(stmt, key);
+    if (idx > 0) return idx;
+    char prefixed[256];
+    const char prefixes[3] = { ':', '@', '$' };
+    for (int i = 0; i < 3; i++) {
+        prefixed[0] = prefixes[i];
+        memcpy(prefixed + 1, key, key_len);
+        prefixed[1 + key_len] = '\0';
+        idx = sqlite3_bind_parameter_index(stmt, prefixed);
+        if (idx > 0) return idx;
+    }
+    return 0;
+}
+
+static bool bind_params(sqlite3_stmt *stmt, const rf_json *params, char *err_out, size_t err_cap) {
+    int expected = sqlite3_bind_parameter_count(stmt);
+    if (!params || params->type == RF_JSON_NULL) {
+        if (expected > 0) {
+            snprintf(err_out, err_cap, "statement requires %d parameter(s), but none were provided", expected);
+            return false;
+        }
+        return true;
+    }
+
+    if (params->type == RF_JSON_ARRAY) {
+        if ((int)params->u.arr.count != expected) {
+            snprintf(err_out, err_cap, "positional parameter count mismatch: expected %d, got %zu",
+                     expected, params->u.arr.count);
+            return false;
+        }
+        for (int i = 0; i < expected; i++) {
+            if (!bind_json_value(stmt, i + 1, params->u.arr.items[i], err_out, err_cap)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (params->type == RF_JSON_OBJECT) {
+        bool *bound = NULL;
+        if (expected > 0) {
+            bound = (bool *)calloc((size_t)expected + 1, sizeof(bool));
+            if (!bound) {
+                snprintf(err_out, err_cap, "out of memory");
+                return false;
+            }
+        }
+        for (size_t i = 0; i < params->u.obj.count; i++) {
+            const rf_json_kv *kv = &params->u.obj.entries[i];
+            int idx = find_named_param_index(stmt, kv->key, kv->key_len);
+            if (idx <= 0) {
+                free(bound);
+                snprintf(err_out, err_cap, "unknown named parameter '%s'", kv->key);
+                return false;
+            }
+            if (!bind_json_value(stmt, idx, kv->val, err_out, err_cap)) {
+                free(bound);
+                return false;
+            }
+            if (bound && idx <= expected) bound[idx] = true;
+        }
+        for (int i = 1; i <= expected; i++) {
+            const char *pname = sqlite3_bind_parameter_name(stmt, i);
+            if (!bound || !bound[i]) {
+                free(bound);
+                snprintf(err_out, err_cap, "missing required parameter %d (%s)",
+                         i, pname ? pname : "positional");
+                return false;
+            }
+        }
+        free(bound);
+        return true;
+    }
+
+    snprintf(err_out, err_cap, "params must be a JSON array, object, or null");
+    return false;
+}
+
+static void append_column_value(rf_buf *b, sqlite3_stmt *stmt, int col) {
+    int type = sqlite3_column_type(stmt, col);
+    switch (type) {
+        case SQLITE_NULL:
+            buf_append_cstr(b, "null");
+            break;
+        case SQLITE_INTEGER:
+            buf_append_i64(b, sqlite3_column_int64(stmt, col));
+            break;
+        case SQLITE_FLOAT:
+            buf_append_double(b, sqlite3_column_double(stmt, col));
+            break;
+        case SQLITE_TEXT: {
+            const char *txt = (const char *)sqlite3_column_text(stmt, col);
+            int nbytes = sqlite3_column_bytes(stmt, col);
+            buf_append_json_str(b, txt ? txt : "", nbytes > 0 ? (size_t)nbytes : 0);
+            break;
+        }
+        case SQLITE_BLOB: {
+            const uint8_t *raw = (const uint8_t *)sqlite3_column_blob(stmt, col);
+            int nbytes = sqlite3_column_bytes(stmt, col);
+            size_t len = nbytes > 0 ? (size_t)nbytes : 0;
+            char *hex = (char *)malloc(len * 2 + 1);
+            if (!hex) {
+                b->oom = true;
+                return;
+            }
+            if (len > 0 && raw) bytes_to_hex(raw, len, hex);
+            else hex[0] = '\0';
+            buf_append_cstr(b, "{\"$type\":\"blob\",\"hex\":");
+            buf_append_json_str(b, hex, len * 2);
+            buf_append_cstr(b, ",\"blob_hex\":");
+            buf_append_json_str(b, hex, len * 2);
+            buf_append_char(b, '}');
+            free(hex);
+            break;
+        }
+        default:
+            buf_append_cstr(b, "null");
+            break;
+    }
+}
+
+static void append_columns_array(rf_buf *b, sqlite3_stmt *stmt) {
+    int ncols = sqlite3_column_count(stmt);
+    buf_append_char(b, '[');
+    for (int i = 0; i < ncols; i++) {
+        if (i > 0) buf_append_char(b, ',');
+        const char *name = sqlite3_column_name(stmt, i);
+        buf_append_json_cstr(b, name ? name : "");
+    }
+    buf_append_char(b, ']');
+}
+
+static void append_row(rf_buf *b, sqlite3_stmt *stmt, bool array_format) {
+    int ncols = sqlite3_column_count(stmt);
+    if (array_format) {
+        buf_append_char(b, '[');
+        for (int i = 0; i < ncols; i++) {
+            if (i > 0) buf_append_char(b, ',');
+            append_column_value(b, stmt, i);
+        }
+        buf_append_char(b, ']');
+    } else {
+        buf_append_char(b, '{');
+        for (int i = 0; i < ncols; i++) {
+            if (i > 0) buf_append_char(b, ',');
+            const char *name = sqlite3_column_name(stmt, i);
+            buf_append_json_cstr(b, name ? name : "");
+            buf_append_char(b, ':');
+            append_column_value(b, stmt, i);
+        }
+        buf_append_char(b, '}');
+    }
+}
+
+/* ============================================================================
+ * Event Helper: Insert into _rf_events & Format Event JSON
+ * ============================================================================ */
+
+static void append_stored_event_json(rf_buf *b, int64_t revision, const char *epoch,
+                                     const char *stream, const char *event_type,
+                                     const char *entity_id, const char *payload_json,
+                                     const char *created_at) {
+    buf_append_cstr(b, "{\"revision\":");
+    buf_append_i64(b, revision);
+    buf_append_cstr(b, ",\"epoch\":");
+    buf_append_json_cstr(b, epoch);
+    buf_append_cstr(b, ",\"stream\":");
+    buf_append_json_cstr(b, stream);
+    buf_append_cstr(b, ",\"type\":");
+    buf_append_json_cstr(b, event_type);
+    buf_append_cstr(b, ",\"entity_id\":");
+    if (entity_id) buf_append_json_cstr(b, entity_id);
+    else buf_append_cstr(b, "null");
+    buf_append_cstr(b, ",\"payload\":");
+    buf_append_cstr(b, (payload_json && payload_json[0]) ? payload_json : "null");
+    buf_append_cstr(b, ",\"payload_json\":");
+    buf_append_json_cstr(b, (payload_json && payload_json[0]) ? payload_json : "null");
+    buf_append_cstr(b, ",\"created_at\":");
+    buf_append_json_cstr(b, created_at);
+    buf_append_char(b, '}');
+}
+
+static bool insert_event_in_tx(sqlite3 *db, const rf_json *ev,
+                               const char *idem_scope, const char *idem_key,
+                               rf_buf *events_json_out, bool *first_event,
+                               int64_t *out_rev, char *err_out, size_t err_cap) {
+    if (!ev || ev->type != RF_JSON_OBJECT) {
+        snprintf(err_out, err_cap, "each event must be a JSON object");
+        return false;
+    }
+    const char *stream = json_as_cstr(json_obj_get(ev, "stream"));
+    const char *etype = json_as_cstr(json_obj_get(ev, "type"));
+    if (!stream || stream[0] == '\0') {
+        snprintf(err_out, err_cap, "event requires non-empty string 'stream'");
+        return false;
+    }
+    if (!etype || etype[0] == '\0') {
+        snprintf(err_out, err_cap, "event requires non-empty string 'type'");
+        return false;
+    }
+
+    const rf_json *eid_node = json_obj_get(ev, "entity_id");
+    const char *entity_id = NULL;
+    if (eid_node && eid_node->type != RF_JSON_NULL) {
+        if (eid_node->type != RF_JSON_STRING) {
+            snprintf(err_out, err_cap, "event 'entity_id' must be a string or null");
+            return false;
+        }
+        entity_id = eid_node->u.s.str;
+    }
+
+    rf_buf payload_buf;
+    buf_init(&payload_buf);
+    const rf_json *payload_node = json_obj_get(ev, "payload");
+    const rf_json *payload_str_node = json_obj_get(ev, "payload_json");
+    if (payload_node) {
+        json_serialize(payload_node, &payload_buf, false);
+    } else if (payload_str_node) {
+        if (payload_str_node->type != RF_JSON_STRING) {
+            buf_free(&payload_buf);
+            snprintf(err_out, err_cap, "event 'payload_json' must be a JSON-encoded string");
+            return false;
+        }
+        char perr[128];
+        rf_json *parsed = json_parse(payload_str_node->u.s.str, perr, sizeof(perr));
+        if (!parsed) {
+            buf_free(&payload_buf);
+            snprintf(err_out, err_cap, "event 'payload_json' is not valid JSON: %s", perr);
+            return false;
+        }
+        json_serialize(parsed, &payload_buf, false);
+        json_free(parsed);
+    } else {
+        buf_append_cstr(&payload_buf, "{}");
+    }
+
+    if (payload_buf.oom) {
+        buf_free(&payload_buf);
+        snprintf(err_out, err_cap, "out of memory serializing event payload");
+        return false;
+    }
+
+    char now[32];
+    format_utc_now(now);
+
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(
+        db,
+        "INSERT INTO _rf_events "
+        "(epoch, stream, event_type, entity_id, payload_json, idempotency_scope, idempotency_key, created_at) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        buf_free(&payload_buf);
+        snprintf(err_out, err_cap, "failed to prepare event insert: %s", sqlite3_errmsg(db));
+        return false;
+    }
+
+    sqlite3_bind_text(stmt, 1, g_epoch, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, stream, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, etype, -1, SQLITE_TRANSIENT);
+    if (entity_id) sqlite3_bind_text(stmt, 4, entity_id, -1, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(stmt, 4);
+    sqlite3_bind_text(stmt, 5, payload_buf.data, (int)payload_buf.len, SQLITE_TRANSIENT);
+    if (idem_scope) sqlite3_bind_text(stmt, 6, idem_scope, -1, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(stmt, 6);
+    if (idem_key) sqlite3_bind_text(stmt, 7, idem_key, -1, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(stmt, 7);
+    sqlite3_bind_text(stmt, 8, now, -1, SQLITE_TRANSIENT);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) {
+        buf_free(&payload_buf);
+        snprintf(err_out, err_cap, "failed to insert event: %s", sqlite3_errmsg(db));
+        return false;
+    }
+
+    int64_t rev = sqlite3_last_insert_rowid(db);
+    if (out_rev) *out_rev = rev;
+
+    if (events_json_out) {
+        if (!*first_event) buf_append_char(events_json_out, ',');
+        *first_event = false;
+        append_stored_event_json(events_json_out, rev, g_epoch, stream, etype,
+                                 entity_id, payload_buf.data, now);
+    }
+
+    buf_free(&payload_buf);
+    return true;
+}
+
+/* ============================================================================
+ * Operation Handlers
+ * ============================================================================ */
+
+static char *op_info(void) {
+    char err[512];
+    rf_read_lease lease;
+    if (!acquire_reader(&lease, err, sizeof(err))) {
+        return make_error_json("%s", err);
+    }
+
+    char epoch[64] = "";
+    char jmode[32] = "unknown";
+    int64_t head_rev = 0;
+    int64_t min_rev = 1;
+    int64_t schema_ver = 0;
+
+    if (exec_simple_sql(lease.db, "BEGIN;", err, sizeof(err))) {
+        if (!meta_get_str(lease.db, "db_epoch", epoch, sizeof(epoch))) {
+            snprintf(epoch, sizeof(epoch), "%s", g_epoch);
+        }
+        head_rev = meta_get_i64(lease.db, "head_revision", 0);
+        min_rev = meta_get_i64(lease.db, "min_retained_revision", 1);
+        schema_ver = meta_get_i64(lease.db, "schema_version", 0);
+        sqlite3_stmt *s = NULL;
+        if (sqlite3_prepare_v2(lease.db, "PRAGMA journal_mode;", -1, &s, NULL) == SQLITE_OK) {
+            if (sqlite3_step(s) == SQLITE_ROW) {
+                const unsigned char *jm = sqlite3_column_text(s, 0);
+                if (jm) snprintf(jmode, sizeof(jmode), "%s", (const char *)jm);
+            }
+            sqlite3_finalize(s);
+        }
+        sqlite3_exec(lease.db, "COMMIT;", NULL, NULL, NULL);
+    }
+
+    char path_copy[PATH_MAX];
+    snprintf(path_copy, sizeof(path_copy), "%s", g_db_path);
+
+    release_reader(&lease);
+
+    pthread_mutex_lock(&g_readers_mu);
+    int max_r = g_max_readers;
+    int open_r = g_open_readers;
+    int active_r = g_active_readers;
+    pthread_mutex_unlock(&g_readers_mu);
+
+    rf_buf b;
+    buf_init(&b);
+    buf_append_cstr(&b, "{\"path\":");
+    buf_append_json_cstr(&b, path_copy);
+    buf_append_cstr(&b, ",\"sqlite_version\":");
+    buf_append_json_cstr(&b, sqlite3_libversion());
+    buf_append_cstr(&b, ",\"journal_mode\":");
+    buf_append_json_cstr(&b, jmode);
+    buf_append_cstr(&b, ",\"epoch\":");
+    buf_append_json_cstr(&b, epoch);
+    buf_append_cstr(&b, ",\"head_revision\":");
+    buf_append_i64(&b, head_rev);
+    buf_append_cstr(&b, ",\"min_available_revision\":");
+    buf_append_i64(&b, min_rev);
+    buf_append_cstr(&b, ",\"schema_version\":");
+    buf_append_i64(&b, schema_ver);
+    buf_append_cstr(&b, ",\"max_readers\":");
+    buf_append_i64(&b, max_r);
+    buf_append_cstr(&b, ",\"open_readers\":");
+    buf_append_i64(&b, open_r);
+    buf_append_cstr(&b, ",\"active_readers\":");
+    buf_append_i64(&b, active_r);
+    buf_append_char(&b, '}');
+
+    char *res = make_ok_wrap(&b);
+    buf_free(&b);
+    return res;
+}
+
+static char *op_cursor(void) {
+    char err[512];
+    rf_read_lease lease;
+    if (!acquire_reader(&lease, err, sizeof(err))) {
+        return make_error_json("%s", err);
+    }
+
+    if (!exec_simple_sql(lease.db, "BEGIN;", err, sizeof(err))) {
+        release_reader(&lease);
+        return make_error_json("failed to start read snapshot: %s", err);
+    }
+
+    char epoch[64] = "";
+    if (!meta_get_str(lease.db, "db_epoch", epoch, sizeof(epoch))) {
+        snprintf(epoch, sizeof(epoch), "%s", g_epoch);
+    }
+    int64_t head_rev = meta_get_i64(lease.db, "head_revision", 0);
+    int64_t min_rev = meta_get_i64(lease.db, "min_retained_revision", 1);
+
+    sqlite3_exec(lease.db, "COMMIT;", NULL, NULL, NULL);
+    release_reader(&lease);
+
+    rf_buf b;
+    buf_init(&b);
+    buf_append_cstr(&b, "{\"epoch\":");
+    buf_append_json_cstr(&b, epoch);
+    buf_append_cstr(&b, ",\"revision\":");
+    buf_append_i64(&b, head_rev);
+    buf_append_cstr(&b, ",\"min_available_revision\":");
+    buf_append_i64(&b, min_rev);
+    buf_append_char(&b, '}');
+
+    char *res = make_ok_wrap(&b);
+    buf_free(&b);
+    return res;
+}
+
+static char *op_query(const rf_json *req, bool single_row) {
+    const char *sql = json_as_cstr(json_obj_get(req, "sql"));
+    if (!sql) {
+        return make_error_json("query requires string field 'sql'");
+    }
+    const rf_json *params = json_obj_get(req, "params");
+    bool array_format = false;
+    const char *rfmt = json_as_cstr(json_obj_get(req, "row_format"));
+    if (rfmt) {
+        if (strcmp(rfmt, "array") == 0) array_format = true;
+        else if (strcmp(rfmt, "object") != 0) {
+            return make_error_json("invalid row_format '%s': expected 'object' or 'array'", rfmt);
+        }
+    }
+
+    char err[512];
+    rf_read_lease lease;
+    if (!acquire_reader(&lease, err, sizeof(err))) {
+        return make_error_json("%s", err);
+    }
+
+    /* Consistent read snapshot so rows + cursor belong to the exact same WAL state */
+    if (!exec_simple_sql(lease.db, "BEGIN;", err, sizeof(err))) {
+        release_reader(&lease);
+        return make_error_json("failed to begin read snapshot: %s", err);
+    }
+
+    sqlite3_stmt *stmt = NULL;
+    if (!prepare_single_stmt(lease.db, sql, &stmt, true, err, sizeof(err))) {
+        sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
+        release_reader(&lease);
+        return make_error_json("%s", err);
+    }
+    if (!bind_params(stmt, params, err, sizeof(err))) {
+        sqlite3_finalize(stmt);
+        sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
+        release_reader(&lease);
+        return make_error_json("%s", err);
+    }
+
+    rf_buf cols_buf;
+    buf_init(&cols_buf);
+    append_columns_array(&cols_buf, stmt);
+
+    rf_buf rows_buf;
+    buf_init(&rows_buf);
+    int64_t row_count = 0;
+
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (single_row) {
+            if (row_count == 1) {
+                sqlite3_finalize(stmt);
+                sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
+                release_reader(&lease);
+                buf_free(&cols_buf);
+                buf_free(&rows_buf);
+                return make_error_json("query_one returned more than one row");
+            }
+            append_row(&rows_buf, stmt, array_format);
+            row_count++;
+        } else {
+            if (row_count > 0) buf_append_char(&rows_buf, ',');
+            append_row(&rows_buf, stmt, array_format);
+            row_count++;
+        }
+        if (rows_buf.oom) break;
+    }
+
+    if (rc != SQLITE_DONE && !rows_buf.oom) {
+        snprintf(err, sizeof(err), "query execution failed: %s", sqlite3_errmsg(lease.db));
+        sqlite3_finalize(stmt);
+        sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
+        release_reader(&lease);
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        return make_error_json("%s", err);
+    }
+    sqlite3_finalize(stmt);
+
+    char epoch[64] = "";
+    if (!meta_get_str(lease.db, "db_epoch", epoch, sizeof(epoch))) {
+        snprintf(epoch, sizeof(epoch), "%s", g_epoch);
+    }
+    int64_t head_rev = meta_get_i64(lease.db, "head_revision", 0);
+
+    sqlite3_exec(lease.db, "COMMIT;", NULL, NULL, NULL);
+    release_reader(&lease);
+
+    rf_buf out;
+    buf_init(&out);
+    if (single_row) {
+        buf_append_cstr(&out, "{\"columns\":");
+        buf_append_mem(&out, cols_buf.data, cols_buf.len);
+        buf_append_cstr(&out, ",\"found\":");
+        buf_append_cstr(&out, row_count == 1 ? "true" : "false");
+        buf_append_cstr(&out, ",\"row\":");
+        if (row_count == 1) buf_append_mem(&out, rows_buf.data, rows_buf.len);
+        else buf_append_cstr(&out, "null");
+        buf_append_cstr(&out, ",\"cursor\":{\"epoch\":");
+        buf_append_json_cstr(&out, epoch);
+        buf_append_cstr(&out, ",\"revision\":");
+        buf_append_i64(&out, head_rev);
+        buf_append_cstr(&out, "}}");
+    } else {
+        buf_append_cstr(&out, "{\"columns\":");
+        buf_append_mem(&out, cols_buf.data, cols_buf.len);
+        buf_append_cstr(&out, ",\"rows\":[");
+        if (rows_buf.data && rows_buf.len > 0) buf_append_mem(&out, rows_buf.data, rows_buf.len);
+        buf_append_cstr(&out, "],\"row_count\":");
+        buf_append_i64(&out, row_count);
+        buf_append_cstr(&out, ",\"cursor\":{\"epoch\":");
+        buf_append_json_cstr(&out, epoch);
+        buf_append_cstr(&out, ",\"revision\":");
+        buf_append_i64(&out, head_rev);
+        buf_append_cstr(&out, "}}");
+    }
+
+    if (cols_buf.oom || rows_buf.oom) out.oom = true;
+    buf_free(&cols_buf);
+    buf_free(&rows_buf);
+
+    char *res = make_ok_wrap(&out);
+    buf_free(&out);
+    return res;
+}
+
+static char *op_exec(const rf_json *req) {
+    const char *sql = json_as_cstr(json_obj_get(req, "sql"));
+    if (!sql) {
+        return make_error_json("exec requires string field 'sql'");
+    }
+    const rf_json *params = json_obj_get(req, "params");
+    const rf_json *ev = json_obj_get(req, "event");
+
+    char err[512];
+    pthread_mutex_lock(&g_writer_mu);
+    if (!g_initialized || !g_writer) {
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("storage is not initialized");
+    }
+
+    if (!exec_simple_sql(g_writer, "BEGIN IMMEDIATE;", err, sizeof(err))) {
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("failed to begin transaction: %s", err);
+    }
+
+    sqlite3_stmt *stmt = NULL;
+    if (!prepare_single_stmt(g_writer, sql, &stmt, false, err, sizeof(err))) {
+        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("%s", err);
+    }
+    if (!bind_params(stmt, params, err, sizeof(err))) {
+        sqlite3_finalize(stmt);
+        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("%s", err);
+    }
+
+    rf_buf cols_buf, rows_buf;
+    buf_init(&cols_buf);
+    buf_init(&rows_buf);
+    append_columns_array(&cols_buf, stmt);
+
+    int64_t row_count = 0;
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (row_count > 0) buf_append_char(&rows_buf, ',');
+        append_row(&rows_buf, stmt, false);
+        row_count++;
+        if (rows_buf.oom) break;
+    }
+
+    if (rc != SQLITE_DONE && !rows_buf.oom) {
+        snprintf(err, sizeof(err), "exec failed: %s", sqlite3_errmsg(g_writer));
+        sqlite3_finalize(stmt);
+        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_writer_mu);
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        return make_error_json("%s", err);
+    }
+    sqlite3_finalize(stmt);
+
+    int64_t changes = (int64_t)sqlite3_changes(g_writer);
+    int64_t last_rowid = sqlite3_last_insert_rowid(g_writer);
+    int64_t head_rev = meta_get_i64(g_writer, "head_revision", 0);
+
+    rf_buf ev_buf;
+    buf_init(&ev_buf);
+    bool first_ev = true;
+    if (ev && ev->type != RF_JSON_NULL) {
+        int64_t ev_rev = 0;
+        if (!insert_event_in_tx(g_writer, ev, NULL, NULL, &ev_buf, &first_ev, &ev_rev, err, sizeof(err))) {
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            pthread_mutex_unlock(&g_writer_mu);
+            buf_free(&cols_buf);
+            buf_free(&rows_buf);
+            buf_free(&ev_buf);
+            return make_error_json("%s", err);
+        }
+        if (ev_rev > head_rev) {
+            head_rev = ev_rev;
+            if (!meta_set_i64(g_writer, "head_revision", head_rev, err, sizeof(err))) {
+                sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+                pthread_mutex_unlock(&g_writer_mu);
+                buf_free(&cols_buf);
+                buf_free(&rows_buf);
+                buf_free(&ev_buf);
+                return make_error_json("%s", err);
+            }
+        }
+    }
+
+    if (!exec_simple_sql(g_writer, "COMMIT;", err, sizeof(err))) {
+        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_writer_mu);
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        buf_free(&ev_buf);
+        return make_error_json("commit failed: %s", err);
+    }
+
+    char epoch_copy[RF_EPOCH_HEX_LEN + 1];
+    snprintf(epoch_copy, sizeof(epoch_copy), "%s", g_epoch);
+    pthread_mutex_unlock(&g_writer_mu);
+
+    rf_buf out;
+    buf_init(&out);
+    buf_append_cstr(&out, "{\"changes\":");
+    buf_append_i64(&out, changes);
+    buf_append_cstr(&out, ",\"last_insert_rowid\":");
+    buf_append_i64(&out, last_rowid);
+    buf_append_cstr(&out, ",\"columns\":");
+    buf_append_mem(&out, cols_buf.data, cols_buf.len);
+    buf_append_cstr(&out, ",\"rows\":[");
+    if (rows_buf.data && rows_buf.len > 0) buf_append_mem(&out, rows_buf.data, rows_buf.len);
+    buf_append_cstr(&out, "],\"revision\":");
+    buf_append_i64(&out, head_rev);
+    buf_append_cstr(&out, ",\"epoch\":");
+    buf_append_json_cstr(&out, epoch_copy);
+    buf_append_cstr(&out, ",\"events\":[");
+    if (ev_buf.data && ev_buf.len > 0) buf_append_mem(&out, ev_buf.data, ev_buf.len);
+    buf_append_cstr(&out, "]}");
+
+    if (cols_buf.oom || rows_buf.oom || ev_buf.oom) out.oom = true;
+    buf_free(&cols_buf);
+    buf_free(&rows_buf);
+    buf_free(&ev_buf);
+
+    char *res = make_ok_wrap(&out);
+    buf_free(&out);
+    return res;
+}
+
+/* Compute canonical SHA-256 request digest over semantic command content */
+static bool compute_command_digest(const rf_json *statements, const rf_json *events,
+                                   bool has_exp_rev, int64_t exp_rev,
+                                   char out_hex[65]) {
+    rf_buf canon;
+    buf_init(&canon);
+    buf_append_cstr(&canon, "{\"events\":");
+    if (events && events->type == RF_JSON_ARRAY) json_serialize(events, &canon, true);
+    else buf_append_cstr(&canon, "[]");
+    buf_append_cstr(&canon, ",\"expected_revision\":");
+    if (has_exp_rev) buf_append_i64(&canon, exp_rev);
+    else buf_append_cstr(&canon, "null");
+    buf_append_cstr(&canon, ",\"statements\":");
+    if (statements) json_serialize(statements, &canon, true);
+    else buf_append_cstr(&canon, "[]");
+    buf_append_char(&canon, '}');
+
+    if (canon.oom) {
+        buf_free(&canon);
+        return false;
+    }
+    sha256_hex((const uint8_t *)canon.data, canon.len, out_hex);
+    buf_free(&canon);
+    return true;
+}
+
+static char *op_command(const rf_json *req) {
+    const rf_json *statements = json_obj_get(req, "statements");
+    if (!statements || statements->type != RF_JSON_ARRAY || statements->u.arr.count == 0) {
+        return make_error_json("command requires non-empty array 'statements'");
+    }
+
+    const rf_json *events = json_obj_get(req, "events");
+    if (events && events->type != RF_JSON_NULL && events->type != RF_JSON_ARRAY) {
+        return make_error_json("command 'events' must be an array or null");
+    }
+
+    bool has_exp_rev = false;
+    int64_t exp_rev = 0;
+    const rf_json *exp_rev_node = json_obj_get(req, "expected_revision");
+    if (exp_rev_node && exp_rev_node->type != RF_JSON_NULL) {
+        if (!json_as_i64(exp_rev_node, &exp_rev)) {
+            return make_error_json("command 'expected_revision' must be an integer or null");
+        }
+        has_exp_rev = true;
+    }
+
+    /* Idempotency options: nested "idempotency": {scope, key, digest?, ttl_seconds?} or flat fields */
+    bool use_idem = false;
+    const char *idem_scope = NULL;
+    const char *idem_key = NULL;
+    const char *explicit_digest = NULL;
+    bool has_ttl = false;
+    int64_t ttl_seconds = 0;
+
+    const rf_json *idem = json_obj_get(req, "idempotency");
+    if (idem && idem->type != RF_JSON_NULL) {
+        if (idem->type != RF_JSON_OBJECT) {
+            return make_error_json("command 'idempotency' must be an object or null");
+        }
+        idem_scope = json_as_cstr(json_obj_get(idem, "scope"));
+        idem_key = json_as_cstr(json_obj_get(idem, "key"));
+        const rf_json *dg = json_obj_get(idem, "digest");
+        if (dg && dg->type != RF_JSON_NULL) {
+            explicit_digest = json_as_cstr(dg);
+            if (!explicit_digest || explicit_digest[0] == '\0') {
+                return make_error_json("idempotency 'digest' must be a non-empty string or null");
+            }
+        }
+        const rf_json *ttl = json_obj_get(idem, "ttl_seconds");
+        if (ttl && ttl->type != RF_JSON_NULL) {
+            if (!json_as_i64(ttl, &ttl_seconds) || ttl_seconds <= 0) {
+                return make_error_json("idempotency 'ttl_seconds' must be a positive integer or null");
+            }
+            has_ttl = true;
+        }
+        if (!idem_scope || idem_scope[0] == '\0' || !idem_key || idem_key[0] == '\0') {
+            return make_error_json("idempotency requires non-empty 'scope' and 'key'");
+        }
+        use_idem = true;
+    } else {
+        const char *flat_scope = json_as_cstr(json_obj_get(req, "idempotency_scope"));
+        const char *flat_key = json_as_cstr(json_obj_get(req, "idempotency_key"));
+        if (flat_scope || flat_key) {
+            if (!flat_scope || !flat_scope[0] || !flat_key || !flat_key[0]) {
+                return make_error_json("both 'idempotency_scope' and 'idempotency_key' must be non-empty");
+            }
+            idem_scope = flat_scope;
+            idem_key = flat_key;
+            const rf_json *dg = json_obj_get(req, "request_digest");
+            if (dg && dg->type == RF_JSON_STRING && dg->u.s.len > 0) {
+                explicit_digest = dg->u.s.str;
+            }
+            use_idem = true;
+        }
+    }
+
+    char computed_digest[65];
+    const char *final_digest = explicit_digest;
+    if (!final_digest) {
+        if (!compute_command_digest(statements, events, has_exp_rev, exp_rev, computed_digest)) {
+            return make_error_json("out of memory computing request digest");
+        }
+        final_digest = computed_digest;
+    }
+
+    char err[512];
+    pthread_mutex_lock(&g_writer_mu);
+    if (!g_initialized || !g_writer) {
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("storage is not initialized");
+    }
+
+    if (!exec_simple_sql(g_writer, "BEGIN IMMEDIATE;", err, sizeof(err))) {
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("failed to begin command transaction: %s", err);
+    }
+
+    /* 1. Scoped idempotency lookup & digest check */
+    if (use_idem) {
+        sqlite3_stmt *chk = NULL;
+        int rc = sqlite3_prepare_v2(
+            g_writer,
+            "SELECT request_digest, response_json, expires_at "
+            "FROM _rf_idempotency WHERE scope = ?1 AND idem_key = ?2;",
+            -1, &chk, NULL);
+        if (rc != SQLITE_OK) {
+            snprintf(err, sizeof(err), "idempotency lookup failed: %s", sqlite3_errmsg(g_writer));
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            pthread_mutex_unlock(&g_writer_mu);
+            return make_error_json("%s", err);
+        }
+        sqlite3_bind_text(chk, 1, idem_scope, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(chk, 2, idem_key, -1, SQLITE_TRANSIENT);
+
+        if (sqlite3_step(chk) == SQLITE_ROW) {
+            bool expired = false;
+            if (sqlite3_column_type(chk, 2) != SQLITE_NULL) {
+                int64_t exp_at = sqlite3_column_int64(chk, 2);
+                if (exp_at <= unix_now_seconds()) expired = true;
+            }
+            if (!expired) {
+                const char *stored_digest = (const char *)sqlite3_column_text(chk, 0);
+                const char *stored_resp = (const char *)sqlite3_column_text(chk, 1);
+                int stored_resp_len = sqlite3_column_bytes(chk, 1);
+                bool match = (stored_digest && strcmp(stored_digest, final_digest) == 0);
+                if (!match) {
+                    sqlite3_finalize(chk);
+                    sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+                    pthread_mutex_unlock(&g_writer_mu);
+                    return make_error_json(
+                        "idempotency_conflict: scope '%s' key '%s' already committed with different request digest",
+                        idem_scope, idem_key);
+                }
+
+                /* Exact idempotent replay! Emit stored response with "replayed":true */
+                rf_buf replay;
+                buf_init(&replay);
+                const char *prefix = "{\"replayed\":false,";
+                size_t plen = strlen(prefix);
+                if (stored_resp && (size_t)stored_resp_len >= plen &&
+                    memcmp(stored_resp, prefix, plen) == 0) {
+                    buf_append_cstr(&replay, "{\"replayed\":true,");
+                    buf_append_mem(&replay, stored_resp + plen, (size_t)stored_resp_len - plen);
+                } else if (stored_resp) {
+                    buf_append_mem(&replay, stored_resp, (size_t)stored_resp_len);
+                } else {
+                    buf_append_cstr(&replay, "{\"replayed\":true}");
+                }
+                sqlite3_finalize(chk);
+                sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+                pthread_mutex_unlock(&g_writer_mu);
+
+                char *res = make_ok_wrap(&replay);
+                buf_free(&replay);
+                return res;
+            }
+            sqlite3_finalize(chk);
+
+            /* Expired idempotency key: purge before re-executing */
+            sqlite3_stmt *del = NULL;
+            if (sqlite3_prepare_v2(g_writer, "DELETE FROM _rf_idempotency WHERE scope = ?1 AND idem_key = ?2;", -1, &del, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(del, 1, idem_scope, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(del, 2, idem_key, -1, SQLITE_TRANSIENT);
+                sqlite3_step(del);
+                sqlite3_finalize(del);
+            }
+        } else {
+            sqlite3_finalize(chk);
+        }
+    }
+
+    /* 2. Optimistic concurrency check on expected_revision */
+    int64_t head_rev = meta_get_i64(g_writer, "head_revision", 0);
+    if (has_exp_rev && head_rev != exp_rev) {
+        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("revision_conflict: expected revision %" PRId64 ", actual %" PRId64,
+                               exp_rev, head_rev);
+    }
+
+    /* 3. Execute all statements atomically */
+    rf_buf results_buf;
+    buf_init(&results_buf);
+
+    for (size_t i = 0; i < statements->u.arr.count; i++) {
+        const rf_json *item = statements->u.arr.items[i];
+        if (!item || item->type != RF_JSON_OBJECT) {
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            pthread_mutex_unlock(&g_writer_mu);
+            buf_free(&results_buf);
+            return make_error_json("statement %zu must be a JSON object", i);
+        }
+        const char *sql = json_as_cstr(json_obj_get(item, "sql"));
+        if (!sql) {
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            pthread_mutex_unlock(&g_writer_mu);
+            buf_free(&results_buf);
+            return make_error_json("statement %zu requires string field 'sql'", i);
+        }
+        const rf_json *params = json_obj_get(item, "params");
+
+        sqlite3_stmt *stmt = NULL;
+        if (!prepare_single_stmt(g_writer, sql, &stmt, false, err, sizeof(err))) {
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            pthread_mutex_unlock(&g_writer_mu);
+            buf_free(&results_buf);
+            return make_error_json("statement %zu: %s", i, err);
+        }
+        if (!bind_params(stmt, params, err, sizeof(err))) {
+            sqlite3_finalize(stmt);
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            pthread_mutex_unlock(&g_writer_mu);
+            buf_free(&results_buf);
+            return make_error_json("statement %zu: %s", i, err);
+        }
+
+        rf_buf cols_buf, rows_buf;
+        buf_init(&cols_buf);
+        buf_init(&rows_buf);
+        append_columns_array(&cols_buf, stmt);
+
+        int64_t rcount = 0;
+        int rc;
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            if (rcount > 0) buf_append_char(&rows_buf, ',');
+            append_row(&rows_buf, stmt, false);
+            rcount++;
+            if (rows_buf.oom) break;
+        }
+        if (rc != SQLITE_DONE && !rows_buf.oom) {
+            snprintf(err, sizeof(err), "statement %zu execution failed: %s", i, sqlite3_errmsg(g_writer));
+            sqlite3_finalize(stmt);
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            pthread_mutex_unlock(&g_writer_mu);
+            buf_free(&cols_buf);
+            buf_free(&rows_buf);
+            buf_free(&results_buf);
+            return make_error_json("%s", err);
+        }
+        sqlite3_finalize(stmt);
+
+        int64_t changes = (int64_t)sqlite3_changes(g_writer);
+        int64_t last_rowid = sqlite3_last_insert_rowid(g_writer);
+
+        if (i > 0) buf_append_char(&results_buf, ',');
+        buf_append_cstr(&results_buf, "{\"changes\":");
+        buf_append_i64(&results_buf, changes);
+        buf_append_cstr(&results_buf, ",\"last_insert_rowid\":");
+        buf_append_i64(&results_buf, last_rowid);
+        buf_append_cstr(&results_buf, ",\"columns\":");
+        buf_append_mem(&results_buf, cols_buf.data, cols_buf.len);
+        buf_append_cstr(&results_buf, ",\"rows\":[");
+        if (rows_buf.data && rows_buf.len > 0) buf_append_mem(&results_buf, rows_buf.data, rows_buf.len);
+        buf_append_cstr(&results_buf, "]}");
+
+        if (cols_buf.oom || rows_buf.oom) results_buf.oom = true;
+        buf_free(&cols_buf);
+        buf_free(&rows_buf);
+        if (results_buf.oom) break;
+    }
+
+    if (results_buf.oom) {
+        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_writer_mu);
+        buf_free(&results_buf);
+        return make_error_json("out of memory building command results");
+    }
+
+    /* 4. Insert same-transaction events & advance monotonic revision */
+    rf_buf ev_buf;
+    buf_init(&ev_buf);
+    bool first_ev = true;
+    int64_t new_rev = head_rev;
+
+    if (events && events->type == RF_JSON_ARRAY) {
+        for (size_t i = 0; i < events->u.arr.count; i++) {
+            int64_t ev_rev = 0;
+            if (!insert_event_in_tx(g_writer, events->u.arr.items[i],
+                                    idem_scope, idem_key, &ev_buf, &first_ev,
+                                    &ev_rev, err, sizeof(err))) {
+                sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+                pthread_mutex_unlock(&g_writer_mu);
+                buf_free(&results_buf);
+                buf_free(&ev_buf);
+                return make_error_json("event %zu: %s", i, err);
+            }
+            if (ev_rev > new_rev) new_rev = ev_rev;
+        }
+        if (new_rev > head_rev) {
+            if (!meta_set_i64(g_writer, "head_revision", new_rev, err, sizeof(err))) {
+                sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+                pthread_mutex_unlock(&g_writer_mu);
+                buf_free(&results_buf);
+                buf_free(&ev_buf);
+                return make_error_json("failed to update head_revision: %s", err);
+            }
+        }
+    }
+
+    /* 5. Build canonical response payload (always starts with {"replayed":false,) */
+    rf_buf resp_inner;
+    buf_init(&resp_inner);
+    buf_append_cstr(&resp_inner, "{\"replayed\":false,\"epoch\":");
+    buf_append_json_cstr(&resp_inner, g_epoch);
+    buf_append_cstr(&resp_inner, ",\"revision\":");
+    buf_append_i64(&resp_inner, new_rev);
+    buf_append_cstr(&resp_inner, ",\"digest\":");
+    buf_append_json_cstr(&resp_inner, final_digest);
+    buf_append_cstr(&resp_inner, ",\"results\":[");
+    if (results_buf.data && results_buf.len > 0) buf_append_mem(&resp_inner, results_buf.data, results_buf.len);
+    buf_append_cstr(&resp_inner, "],\"events\":[");
+    if (ev_buf.data && ev_buf.len > 0) buf_append_mem(&resp_inner, ev_buf.data, ev_buf.len);
+    buf_append_cstr(&resp_inner, "]}");
+
+    buf_free(&results_buf);
+    buf_free(&ev_buf);
+
+    if (resp_inner.oom) {
+        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_writer_mu);
+        buf_free(&resp_inner);
+        return make_error_json("out of memory building command response");
+    }
+
+    /* 6. Record scoped idempotency entry in the EXACT SAME transaction */
+    if (use_idem) {
+        char now[32];
+        format_utc_now(now);
+        sqlite3_stmt *ins = NULL;
+        int rc = sqlite3_prepare_v2(
+            g_writer,
+            "INSERT INTO _rf_idempotency "
+            "(scope, idem_key, request_digest, response_json, revision, created_at, expires_at) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+            -1, &ins, NULL);
+        if (rc != SQLITE_OK) {
+            snprintf(err, sizeof(err), "failed to prepare idempotency insert: %s", sqlite3_errmsg(g_writer));
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            pthread_mutex_unlock(&g_writer_mu);
+            buf_free(&resp_inner);
+            return make_error_json("%s", err);
+        }
+        sqlite3_bind_text(ins, 1, idem_scope, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 2, idem_key, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 3, final_digest, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 4, resp_inner.data, (int)resp_inner.len, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(ins, 5, new_rev);
+        sqlite3_bind_text(ins, 6, now, -1, SQLITE_TRANSIENT);
+        if (has_ttl) sqlite3_bind_int64(ins, 7, unix_now_seconds() + ttl_seconds);
+        else sqlite3_bind_null(ins, 7);
+
+        rc = sqlite3_step(ins);
+        sqlite3_finalize(ins);
+        if (rc != SQLITE_DONE) {
+            snprintf(err, sizeof(err), "failed to persist idempotency record: %s", sqlite3_errmsg(g_writer));
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            pthread_mutex_unlock(&g_writer_mu);
+            buf_free(&resp_inner);
+            return make_error_json("%s", err);
+        }
+    }
+
+    if (!exec_simple_sql(g_writer, "COMMIT;", err, sizeof(err))) {
+        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_writer_mu);
+        buf_free(&resp_inner);
+        return make_error_json("command commit failed: %s", err);
+    }
+
+    pthread_mutex_unlock(&g_writer_mu);
+
+    char *res = make_ok_wrap(&resp_inner);
+    buf_free(&resp_inner);
+    return res;
+}
+
+static char *op_events(const rf_json *req) {
+    const char *req_epoch = NULL;
+    int64_t after_rev = 0;
+
+    const rf_json *cursor = json_obj_get(req, "cursor");
+    if (cursor && cursor->type != RF_JSON_NULL) {
+        if (cursor->type != RF_JSON_OBJECT) {
+            return make_error_json("events 'cursor' must be an object or null");
+        }
+        const rf_json *ep = json_obj_get(cursor, "epoch");
+        if (ep && ep->type != RF_JSON_NULL) {
+            req_epoch = json_as_cstr(ep);
+            if (!req_epoch) return make_error_json("cursor 'epoch' must be a string");
+        }
+        const rf_json *rv = json_obj_get(cursor, "revision");
+        if (rv && rv->type != RF_JSON_NULL) {
+            if (!json_as_i64(rv, &after_rev) || after_rev < 0) {
+                return make_error_json("cursor 'revision' must be a non-negative integer");
+            }
+        }
+    } else {
+        const rf_json *ep = json_obj_get(req, "epoch");
+        if (ep && ep->type == RF_JSON_STRING && ep->u.s.len > 0) req_epoch = ep->u.s.str;
+        const rf_json *rv = json_obj_get(req, "after_revision");
+        if (rv && rv->type != RF_JSON_NULL) {
+            if (!json_as_i64(rv, &after_rev) || after_rev < 0) {
+                return make_error_json("'after_revision' must be a non-negative integer");
+            }
+        }
+    }
+
+    const char *stream_filter = NULL;
+    const rf_json *sf = json_obj_get(req, "stream");
+    if (sf && sf->type != RF_JSON_NULL) {
+        stream_filter = json_as_cstr(sf);
+        if (!stream_filter) return make_error_json("'stream' must be a string or null");
+        if (stream_filter[0] == '\0') stream_filter = NULL;
+    }
+
+    const char *type_filter = NULL;
+    const rf_json *tf = json_obj_get(req, "event_type");
+    if (tf && tf->type != RF_JSON_NULL) {
+        type_filter = json_as_cstr(tf);
+        if (!type_filter) return make_error_json("'event_type' must be a string or null");
+        if (type_filter[0] == '\0') type_filter = NULL;
+    }
+
+    int64_t limit = RF_DEFAULT_EVENT_LIMIT;
+    const rf_json *lim_node = json_obj_get(req, "limit");
+    if (lim_node && lim_node->type != RF_JSON_NULL) {
+        if (!json_as_i64(lim_node, &limit) || limit < 1) {
+            return make_error_json("'limit' must be a positive integer");
+        }
+        if (limit > RF_MAX_EVENT_LIMIT) limit = RF_MAX_EVENT_LIMIT;
+    }
+
+    char err[512];
+    rf_read_lease lease;
+    if (!acquire_reader(&lease, err, sizeof(err))) {
+        return make_error_json("%s", err);
+    }
+
+    if (!exec_simple_sql(lease.db, "BEGIN;", err, sizeof(err))) {
+        release_reader(&lease);
+        return make_error_json("failed to start read snapshot: %s", err);
+    }
+
+    char cur_epoch[64] = "";
+    if (!meta_get_str(lease.db, "db_epoch", cur_epoch, sizeof(cur_epoch))) {
+        snprintf(cur_epoch, sizeof(cur_epoch), "%s", g_epoch);
+    }
+    int64_t head_rev = meta_get_i64(lease.db, "head_revision", 0);
+    int64_t min_rev = meta_get_i64(lease.db, "min_retained_revision", 1);
+
+    /* Case 1: Reset on epoch mismatch (e.g., after db.restore or DB recreation) */
+    if (req_epoch && req_epoch[0] != '\0' && strcmp(req_epoch, cur_epoch) != 0) {
+        sqlite3_exec(lease.db, "COMMIT;", NULL, NULL, NULL);
+        release_reader(&lease);
+
+        rf_buf out;
+        buf_init(&out);
+        buf_append_cstr(&out, "{\"status\":\"reset\",\"reason\":\"epoch_mismatch\",\"epoch\":");
+        buf_append_json_cstr(&out, cur_epoch);
+        buf_append_cstr(&out, ",\"head_revision\":");
+        buf_append_i64(&out, head_rev);
+        buf_append_cstr(&out, ",\"min_available_revision\":");
+        buf_append_i64(&out, min_rev);
+        buf_append_cstr(&out, ",\"has_more\":false,\"next_cursor\":{\"epoch\":");
+        buf_append_json_cstr(&out, cur_epoch);
+        buf_append_cstr(&out, ",\"revision\":");
+        buf_append_i64(&out, head_rev);
+        buf_append_cstr(&out, "},\"events\":[]}");
+        char *res = make_ok_wrap(&out);
+        buf_free(&out);
+        return res;
+    }
+
+    /* Case 2: Reset when client cursor is ahead of current DB head */
+    if (after_rev > head_rev) {
+        sqlite3_exec(lease.db, "COMMIT;", NULL, NULL, NULL);
+        release_reader(&lease);
+
+        rf_buf out;
+        buf_init(&out);
+        buf_append_cstr(&out, "{\"status\":\"reset\",\"reason\":\"cursor_ahead_of_head\",\"epoch\":");
+        buf_append_json_cstr(&out, cur_epoch);
+        buf_append_cstr(&out, ",\"head_revision\":");
+        buf_append_i64(&out, head_rev);
+        buf_append_cstr(&out, ",\"min_available_revision\":");
+        buf_append_i64(&out, min_rev);
+        buf_append_cstr(&out, ",\"has_more\":false,\"next_cursor\":{\"epoch\":");
+        buf_append_json_cstr(&out, cur_epoch);
+        buf_append_cstr(&out, ",\"revision\":");
+        buf_append_i64(&out, head_rev);
+        buf_append_cstr(&out, "},\"events\":[]}");
+        char *res = make_ok_wrap(&out);
+        buf_free(&out);
+        return res;
+    }
+
+    /* Case 3: Gap when requested cursor falls before retained event history */
+    if (after_rev + 1 < min_rev) {
+        sqlite3_exec(lease.db, "COMMIT;", NULL, NULL, NULL);
+        release_reader(&lease);
+
+        int64_t gap_from = after_rev + 1;
+        int64_t gap_to = min_rev - 1;
+
+        rf_buf out;
+        buf_init(&out);
+        buf_append_cstr(&out, "{\"status\":\"gap\",\"reason\":\"history_pruned\",\"epoch\":");
+        buf_append_json_cstr(&out, cur_epoch);
+        buf_append_cstr(&out, ",\"head_revision\":");
+        buf_append_i64(&out, head_rev);
+        buf_append_cstr(&out, ",\"min_available_revision\":");
+        buf_append_i64(&out, min_rev);
+        buf_append_cstr(&out, ",\"gap_from\":");
+        buf_append_i64(&out, gap_from);
+        buf_append_cstr(&out, ",\"gap_to\":");
+        buf_append_i64(&out, gap_to);
+        buf_append_cstr(&out, ",\"has_more\":false,\"next_cursor\":{\"epoch\":");
+        buf_append_json_cstr(&out, cur_epoch);
+        buf_append_cstr(&out, ",\"revision\":");
+        buf_append_i64(&out, head_rev);
+        buf_append_cstr(&out, "},\"events\":[]}");
+        char *res = make_ok_wrap(&out);
+        buf_free(&out);
+        return res;
+    }
+
+    /* Case 4: Contiguous catch-up read */
+    sqlite3_stmt *stmt = NULL;
+    const char *sql =
+        "SELECT revision, epoch, stream, event_type, entity_id, payload_json, created_at "
+        "FROM _rf_events "
+        "WHERE revision > ?1 "
+        "  AND (?2 IS NULL OR stream = ?2) "
+        "  AND (?3 IS NULL OR event_type = ?3) "
+        "ORDER BY revision ASC "
+        "LIMIT ?4;";
+    int rc = sqlite3_prepare_v2(lease.db, sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        snprintf(err, sizeof(err), "events query failed: %s", sqlite3_errmsg(lease.db));
+        sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
+        release_reader(&lease);
+        return make_error_json("%s", err);
+    }
+
+    sqlite3_bind_int64(stmt, 1, after_rev);
+    if (stream_filter) sqlite3_bind_text(stmt, 2, stream_filter, -1, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(stmt, 2);
+    if (type_filter) sqlite3_bind_text(stmt, 3, type_filter, -1, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(stmt, 3);
+    /* Fetch limit + 1 to accurately determine has_more */
+    sqlite3_bind_int64(stmt, 4, limit + 1);
+
+    rf_buf ev_buf;
+    buf_init(&ev_buf);
+    int64_t count = 0;
+    int64_t last_rev = after_rev;
+    bool has_more = false;
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (count == limit) {
+            has_more = true;
+            break;
+        }
+        int64_t rev = sqlite3_column_int64(stmt, 0);
+        const char *ep = (const char *)sqlite3_column_text(stmt, 1);
+        const char *st = (const char *)sqlite3_column_text(stmt, 2);
+        const char *et = (const char *)sqlite3_column_text(stmt, 3);
+        const char *eid = sqlite3_column_type(stmt, 4) == SQLITE_NULL
+                              ? NULL
+                              : (const char *)sqlite3_column_text(stmt, 4);
+        const char *pj = (const char *)sqlite3_column_text(stmt, 5);
+        const char *ca = (const char *)sqlite3_column_text(stmt, 6);
+
+        if (count > 0) buf_append_char(&ev_buf, ',');
+        append_stored_event_json(&ev_buf, rev, ep ? ep : cur_epoch, st ? st : "",
+                                 et ? et : "", eid, pj ? pj : "{}", ca ? ca : "");
+        last_rev = rev;
+        count++;
+        if (ev_buf.oom) break;
+    }
+
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW && !ev_buf.oom) {
+        snprintf(err, sizeof(err), "events step failed: %s", sqlite3_errmsg(lease.db));
+        sqlite3_finalize(stmt);
+        sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
+        release_reader(&lease);
+        buf_free(&ev_buf);
+        return make_error_json("%s", err);
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_exec(lease.db, "COMMIT;", NULL, NULL, NULL);
+    release_reader(&lease);
+
+    int64_t next_rev = has_more ? last_rev : head_rev;
+
+    rf_buf out;
+    buf_init(&out);
+    buf_append_cstr(&out, "{\"status\":\"ok\",\"epoch\":");
+    buf_append_json_cstr(&out, cur_epoch);
+    buf_append_cstr(&out, ",\"head_revision\":");
+    buf_append_i64(&out, head_rev);
+    buf_append_cstr(&out, ",\"min_available_revision\":");
+    buf_append_i64(&out, min_rev);
+    buf_append_cstr(&out, ",\"has_more\":");
+    buf_append_cstr(&out, has_more ? "true" : "false");
+    buf_append_cstr(&out, ",\"next_cursor\":{\"epoch\":");
+    buf_append_json_cstr(&out, cur_epoch);
+    buf_append_cstr(&out, ",\"revision\":");
+    buf_append_i64(&out, next_rev);
+    buf_append_cstr(&out, "},\"events\":[");
+    if (ev_buf.data && ev_buf.len > 0) buf_append_mem(&out, ev_buf.data, ev_buf.len);
+    buf_append_cstr(&out, "]}");
+
+    if (ev_buf.oom) out.oom = true;
+    buf_free(&ev_buf);
+
+    char *res = make_ok_wrap(&out);
+    buf_free(&out);
+    return res;
+}
+
+static char *op_prune_events(const rf_json *req) {
+    bool has_before = false;
+    bool has_keep = false;
+    int64_t before_rev = 0;
+    int64_t keep_last = 0;
+
+    const rf_json *bn = json_obj_get(req, "before_revision");
+    const rf_json *kn = json_obj_get(req, "keep_last");
+    if (bn && bn->type != RF_JSON_NULL) {
+        if (!json_as_i64(bn, &before_rev) || before_rev < 1) {
+            return make_error_json("prune_events 'before_revision' must be >= 1");
+        }
+        has_before = true;
+    }
+    if (kn && kn->type != RF_JSON_NULL) {
+        if (!json_as_i64(kn, &keep_last) || keep_last < 0) {
+            return make_error_json("prune_events 'keep_last' must be >= 0");
+        }
+        has_keep = true;
+    }
+    if (has_before == has_keep) {
+        return make_error_json("prune_events requires exactly one of 'before_revision' or 'keep_last'");
+    }
+
+    char err[512];
+    pthread_mutex_lock(&g_writer_mu);
+    if (!g_initialized || !g_writer) {
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("storage is not initialized");
+    }
+    if (!exec_simple_sql(g_writer, "BEGIN IMMEDIATE;", err, sizeof(err))) {
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("failed to begin prune transaction: %s", err);
+    }
+
+    int64_t head_rev = meta_get_i64(g_writer, "head_revision", 0);
+    int64_t cur_min = meta_get_i64(g_writer, "min_retained_revision", 1);
+
+    int64_t target_min = has_before ? before_rev : (head_rev - keep_last + 1);
+    if (target_min < 1) target_min = 1;
+    if (target_min > head_rev + 1) target_min = head_rev + 1;
+    if (target_min < cur_min) target_min = cur_min;
+
+    sqlite3_stmt *del = NULL;
+    int rc = sqlite3_prepare_v2(g_writer, "DELETE FROM _rf_events WHERE revision < ?1;", -1, &del, NULL);
+    if (rc != SQLITE_OK) {
+        snprintf(err, sizeof(err), "prune prepare failed: %s", sqlite3_errmsg(g_writer));
+        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("%s", err);
+    }
+    sqlite3_bind_int64(del, 1, target_min);
+    rc = sqlite3_step(del);
+    sqlite3_finalize(del);
+    if (rc != SQLITE_DONE) {
+        snprintf(err, sizeof(err), "prune delete failed: %s", sqlite3_errmsg(g_writer));
+        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("%s", err);
+    }
+    int64_t deleted = (int64_t)sqlite3_changes(g_writer);
+
+    if (!meta_set_i64(g_writer, "min_retained_revision", target_min, err, sizeof(err)) ||
+        !exec_simple_sql(g_writer, "COMMIT;", err, sizeof(err))) {
+        sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("prune commit failed: %s", err);
+    }
+
+    char epoch_copy[RF_EPOCH_HEX_LEN + 1];
+    snprintf(epoch_copy, sizeof(epoch_copy), "%s", g_epoch);
+    pthread_mutex_unlock(&g_writer_mu);
+
+    rf_buf out;
+    buf_init(&out);
+    buf_append_cstr(&out, "{\"deleted\":");
+    buf_append_i64(&out, deleted);
+    buf_append_cstr(&out, ",\"min_available_revision\":");
+    buf_append_i64(&out, target_min);
+    buf_append_cstr(&out, ",\"head_revision\":");
+    buf_append_i64(&out, head_rev);
+    buf_append_cstr(&out, ",\"epoch\":");
+    buf_append_json_cstr(&out, epoch_copy);
+    buf_append_char(&out, '}');
+
+    char *res = make_ok_wrap(&out);
+    buf_free(&out);
+    return res;
+}
+
+static bool exec_migration_sql_script(sqlite3 *db, const char *sql, char *err_out, size_t err_cap) {
+    const char *p = sql;
+    while (p && *p) {
+        sqlite3_stmt *stmt = NULL;
+        const char *tail = NULL;
+        int rc = sqlite3_prepare_v2(db, p, -1, &stmt, &tail);
+        if (rc != SQLITE_OK) {
+            snprintf(err_out, err_cap, "migration sql error: %s", sqlite3_errmsg(db));
+            return false;
+        }
+        if (stmt) {
+            do {
+                rc = sqlite3_step(stmt);
+            } while (rc == SQLITE_ROW);
+            sqlite3_finalize(stmt);
+            if (rc != SQLITE_DONE) {
+                snprintf(err_out, err_cap, "migration execution error: %s", sqlite3_errmsg(db));
+                return false;
+            }
+        }
+        if (!tail || tail == p) break;
+        p = tail;
+    }
+    return true;
+}
+
+static char *op_migrate(const rf_json *req) {
+    const rf_json *migs = json_obj_get(req, "migrations");
+    if (!migs || migs->type != RF_JSON_ARRAY) {
+        return make_error_json("migrate requires array field 'migrations'");
+    }
+
+    /* Validate ordering and required fields before touching DB */
+    int64_t prev_ver = 0;
+    for (size_t i = 0; i < migs->u.arr.count; i++) {
+        const rf_json *m = migs->u.arr.items[i];
+        if (!m || m->type != RF_JSON_OBJECT) {
+            return make_error_json("migration entry %zu must be an object", i);
+        }
+        int64_t ver = 0;
+        if (!json_as_i64(json_obj_get(m, "version"), &ver) || ver <= 0) {
+            return make_error_json("migration entry %zu requires positive integer 'version'", i);
+        }
+        if (ver <= prev_ver) {
+            return make_error_json("migrations must have strictly increasing versions (got %" PRId64 " after %" PRId64 ")",
+                                   ver, prev_ver);
+        }
+        prev_ver = ver;
+        const char *name = json_as_cstr(json_obj_get(m, "name"));
+        if (!name || name[0] == '\0') {
+            return make_error_json("migration %" PRId64 " requires non-empty string 'name'", ver);
+        }
+        const rf_json *stmts = json_obj_get(m, "statements");
+        const rf_json *sql = json_obj_get(m, "sql");
+        bool has_stmts = (stmts && stmts->type == RF_JSON_ARRAY);
+        bool has_sql = (sql && sql->type == RF_JSON_STRING);
+        if (!has_stmts && !has_sql) {
+            return make_error_json("migration %" PRId64 " requires 'statements' array or 'sql' string", ver);
+        }
+    }
+
+    char err[512];
+    pthread_mutex_lock(&g_writer_mu);
+    if (!g_initialized || !g_writer) {
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("storage is not initialized");
+    }
+
+    rf_buf applied_buf, already_buf;
+    buf_init(&applied_buf);
+    buf_init(&already_buf);
+    bool first_applied = true;
+    bool first_already = true;
+
+    for (size_t i = 0; i < migs->u.arr.count; i++) {
+        const rf_json *m = migs->u.arr.items[i];
+        int64_t ver = 0;
+        json_as_i64(json_obj_get(m, "version"), &ver);
+        const char *name = json_as_cstr(json_obj_get(m, "name"));
+        const rf_json *stmts = json_obj_get(m, "statements");
+        const rf_json *sql_node = json_obj_get(m, "sql");
+        const char *explicit_chk = json_as_cstr(json_obj_get(m, "checksum"));
+
+        char computed_chk[65];
+        const char *checksum = explicit_chk;
+        if (!checksum || checksum[0] == '\0') {
+            rf_buf joined;
+            buf_init(&joined);
+            if (sql_node && sql_node->type == RF_JSON_STRING) {
+                buf_append_mem(&joined, sql_node->u.s.str, sql_node->u.s.len);
+            } else if (stmts && stmts->type == RF_JSON_ARRAY) {
+                for (size_t j = 0; j < stmts->u.arr.count; j++) {
+                    const char *s = json_as_cstr(stmts->u.arr.items[j]);
+                    if (s) {
+                        if (j > 0) buf_append_char(&joined, '\n');
+                        buf_append_cstr(&joined, s);
+                    }
+                }
+            }
+            sha256_hex((const uint8_t *)(joined.data ? joined.data : ""), joined.len, computed_chk);
+            buf_free(&joined);
+            checksum = computed_chk;
+        }
+
+        if (!exec_simple_sql(g_writer, "BEGIN IMMEDIATE;", err, sizeof(err))) {
+            pthread_mutex_unlock(&g_writer_mu);
+            buf_free(&applied_buf);
+            buf_free(&already_buf);
+            return make_error_json("migration %" PRId64 " begin failed: %s", ver, err);
+        }
+
+        /* Check if already applied */
+        sqlite3_stmt *chk = NULL;
+        int rc = sqlite3_prepare_v2(
+            g_writer,
+            "SELECT name, checksum FROM _rf_migrations WHERE version = ?1;",
+            -1, &chk, NULL);
+        if (rc != SQLITE_OK) {
+            snprintf(err, sizeof(err), "%s", sqlite3_errmsg(g_writer));
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            pthread_mutex_unlock(&g_writer_mu);
+            buf_free(&applied_buf);
+            buf_free(&already_buf);
+            return make_error_json("migration lookup failed: %s", err);
+        }
+        sqlite3_bind_int64(chk, 1, ver);
+        if (sqlite3_step(chk) == SQLITE_ROW) {
+            const char *old_name = (const char *)sqlite3_column_text(chk, 0);
+            const char *old_chk = (const char *)sqlite3_column_text(chk, 1);
+            bool same = (old_chk && strcmp(old_chk, checksum) == 0);
+            if (!same) {
+                char old_name_copy[128];
+                char old_chk_copy[128];
+                snprintf(old_name_copy, sizeof(old_name_copy), "%s", old_name ? old_name : "");
+                snprintf(old_chk_copy, sizeof(old_chk_copy), "%s", old_chk ? old_chk : "");
+                sqlite3_finalize(chk);
+                sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+                pthread_mutex_unlock(&g_writer_mu);
+                buf_free(&applied_buf);
+                buf_free(&already_buf);
+                return make_error_json(
+                    "migration_checksum_mismatch: version %" PRId64 " (%s) recorded checksum %s != provided %s",
+                    ver, old_name_copy, old_chk_copy, checksum);
+            }
+            sqlite3_finalize(chk);
+            sqlite3_exec(g_writer, "COMMIT;", NULL, NULL, NULL);
+            if (!first_already) buf_append_char(&already_buf, ',');
+            first_already = false;
+            buf_append_i64(&already_buf, ver);
+            continue;
+        }
+        sqlite3_finalize(chk);
+
+        /* Apply migration statements inside the transaction */
+        bool ok = true;
+        if (stmts && stmts->type == RF_JSON_ARRAY) {
+            for (size_t j = 0; j < stmts->u.arr.count; j++) {
+                const char *s = json_as_cstr(stmts->u.arr.items[j]);
+                if (!s) {
+                    snprintf(err, sizeof(err), "migration %" PRId64 " statement %zu must be string", ver, j);
+                    ok = false;
+                    break;
+                }
+                if (!exec_migration_sql_script(g_writer, s, err, sizeof(err))) {
+                    ok = false;
+                    break;
+                }
+            }
+        } else if (sql_node && sql_node->type == RF_JSON_STRING) {
+            ok = exec_migration_sql_script(g_writer, sql_node->u.s.str, err, sizeof(err));
+        }
+
+        if (!ok) {
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            pthread_mutex_unlock(&g_writer_mu);
+            buf_free(&applied_buf);
+            buf_free(&already_buf);
+            return make_error_json("migration %" PRId64 " (%s) failed: %s", ver, name, err);
+        }
+
+        /* Ensure migration left zero foreign key violations before committing */
+        sqlite3_stmt *fkchk = NULL;
+        if (sqlite3_prepare_v2(g_writer, "PRAGMA foreign_key_check;", -1, &fkchk, NULL) == SQLITE_OK) {
+            if (sqlite3_step(fkchk) == SQLITE_ROW) {
+                const char *tbl = (const char *)sqlite3_column_text(fkchk, 0);
+                int64_t rowid = sqlite3_column_int64(fkchk, 1);
+                const char *parent = (const char *)sqlite3_column_text(fkchk, 2);
+                snprintf(err, sizeof(err), "foreign key violation in %s(rowid=%" PRId64 ") -> %s",
+                         tbl ? tbl : "?", rowid, parent ? parent : "?");
+                sqlite3_finalize(fkchk);
+                sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+                pthread_mutex_unlock(&g_writer_mu);
+                buf_free(&applied_buf);
+                buf_free(&already_buf);
+                return make_error_json("migration %" PRId64 " (%s) failed: %s", ver, name, err);
+            }
+            sqlite3_finalize(fkchk);
+        }
+
+        char now[32];
+        format_utc_now(now);
+        sqlite3_stmt *ins = NULL;
+        rc = sqlite3_prepare_v2(
+            g_writer,
+            "INSERT INTO _rf_migrations (version, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4);",
+            -1, &ins, NULL);
+        if (rc != SQLITE_OK) {
+            snprintf(err, sizeof(err), "%s", sqlite3_errmsg(g_writer));
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            pthread_mutex_unlock(&g_writer_mu);
+            buf_free(&applied_buf);
+            buf_free(&already_buf);
+            return make_error_json("failed to record migration %" PRId64 ": %s", ver, err);
+        }
+        sqlite3_bind_int64(ins, 1, ver);
+        sqlite3_bind_text(ins, 2, name, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 3, checksum, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 4, now, -1, SQLITE_TRANSIENT);
+        rc = sqlite3_step(ins);
+        sqlite3_finalize(ins);
+
+        if (rc != SQLITE_DONE ||
+            !meta_set_i64(g_writer, "schema_version", ver, err, sizeof(err)) ||
+            !exec_simple_sql(g_writer, "COMMIT;", err, sizeof(err))) {
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            pthread_mutex_unlock(&g_writer_mu);
+            buf_free(&applied_buf);
+            buf_free(&already_buf);
+            return make_error_json("failed to commit migration %" PRId64 ": %s", ver, err);
+        }
+
+        if (!first_applied) buf_append_char(&applied_buf, ',');
+        first_applied = false;
+        buf_append_i64(&applied_buf, ver);
+    }
+
+    int64_t final_ver = meta_get_i64(g_writer, "schema_version", 0);
+    char epoch_copy[RF_EPOCH_HEX_LEN + 1];
+    snprintf(epoch_copy, sizeof(epoch_copy), "%s", g_epoch);
+    pthread_mutex_unlock(&g_writer_mu);
+
+    rf_buf out;
+    buf_init(&out);
+    buf_append_cstr(&out, "{\"applied\":[");
+    if (applied_buf.data && applied_buf.len > 0) buf_append_mem(&out, applied_buf.data, applied_buf.len);
+    buf_append_cstr(&out, "],\"already_applied\":[");
+    if (already_buf.data && already_buf.len > 0) buf_append_mem(&out, already_buf.data, already_buf.len);
+    buf_append_cstr(&out, "],\"schema_version\":");
+    buf_append_i64(&out, final_ver);
+    buf_append_cstr(&out, ",\"epoch\":");
+    buf_append_json_cstr(&out, epoch_copy);
+    buf_append_char(&out, '}');
+
+    buf_free(&applied_buf);
+    buf_free(&already_buf);
+
+    char *res = make_ok_wrap(&out);
+    buf_free(&out);
+    return res;
+}
+
+static char *op_migrations(void) {
+    char err[512];
+    rf_read_lease lease;
+    if (!acquire_reader(&lease, err, sizeof(err))) {
+        return make_error_json("%s", err);
+    }
+    if (!exec_simple_sql(lease.db, "BEGIN;", err, sizeof(err))) {
+        release_reader(&lease);
+        return make_error_json("failed to start read snapshot: %s", err);
+    }
+
+    int64_t schema_ver = meta_get_i64(lease.db, "schema_version", 0);
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(
+        lease.db,
+        "SELECT version, name, checksum, applied_at FROM _rf_migrations ORDER BY version ASC;",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        snprintf(err, sizeof(err), "%s", sqlite3_errmsg(lease.db));
+        sqlite3_exec(lease.db, "ROLLBACK;", NULL, NULL, NULL);
+        release_reader(&lease);
+        return make_error_json("failed to query migrations: %s", err);
+    }
+
+    rf_buf list;
+    buf_init(&list);
+    bool first = true;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (!first) buf_append_char(&list, ',');
+        first = false;
+        buf_append_cstr(&list, "{\"version\":");
+        buf_append_i64(&list, sqlite3_column_int64(stmt, 0));
+        buf_append_cstr(&list, ",\"name\":");
+        buf_append_json_cstr(&list, (const char *)sqlite3_column_text(stmt, 1));
+        buf_append_cstr(&list, ",\"checksum\":");
+        buf_append_json_cstr(&list, (const char *)sqlite3_column_text(stmt, 2));
+        buf_append_cstr(&list, ",\"applied_at\":");
+        buf_append_json_cstr(&list, (const char *)sqlite3_column_text(stmt, 3));
+        buf_append_char(&list, '}');
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_exec(lease.db, "COMMIT;", NULL, NULL, NULL);
+    release_reader(&lease);
+
+    rf_buf out;
+    buf_init(&out);
+    buf_append_cstr(&out, "{\"schema_version\":");
+    buf_append_i64(&out, schema_ver);
+    buf_append_cstr(&out, ",\"migrations\":[");
+    if (list.data && list.len > 0) buf_append_mem(&out, list.data, list.len);
+    buf_append_cstr(&out, "]}");
+    if (list.oom) out.oom = true;
+    buf_free(&list);
+
+    char *res = make_ok_wrap(&out);
+    buf_free(&out);
+    return res;
+}
+
+static bool run_sqlite_backup(sqlite3 *dst, sqlite3 *src, char *err_out, size_t err_cap) {
+    sqlite3_backup *bk = sqlite3_backup_init(dst, "main", src, "main");
+    if (!bk) {
+        snprintf(err_out, err_cap, "sqlite3_backup_init failed: %s", sqlite3_errmsg(dst));
+        return false;
+    }
+    int rc;
+    do {
+        rc = sqlite3_backup_step(bk, 128);
+        if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) {
+            sqlite3_sleep(5);
+        }
+    } while (rc == SQLITE_OK || rc == SQLITE_BUSY || rc == SQLITE_LOCKED);
+
+    int finish_rc = sqlite3_backup_finish(bk);
+    if (rc != SQLITE_DONE || finish_rc != SQLITE_OK) {
+        snprintf(err_out, err_cap, "sqlite3_backup failed: %s", sqlite3_errmsg(dst));
+        return false;
+    }
+    return true;
+}
+
+static bool verify_sqlite_file_integrity(const char *path, char *err_out, size_t err_cap) {
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, NULL);
+    if (rc != SQLITE_OK) {
+        snprintf(err_out, err_cap, "cannot open sqlite file '%s': %s",
+                 path, db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
+        if (db) sqlite3_close(db);
+        return false;
+    }
+    sqlite3_stmt *stmt = NULL;
+    rc = sqlite3_prepare_v2(db, "PRAGMA integrity_check;", -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        snprintf(err_out, err_cap, "integrity_check failed on '%s': %s", path, sqlite3_errmsg(db));
+        sqlite3_close(db);
+        return false;
+    }
+    bool ok = false;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *txt = (const char *)sqlite3_column_text(stmt, 0);
+        if (txt && strcmp(txt, "ok") == 0) {
+            ok = (sqlite3_step(stmt) == SQLITE_DONE);
+        } else {
+            snprintf(err_out, err_cap, "integrity_check failed: %s", txt ? txt : "corrupt");
+        }
+    } else {
+        snprintf(err_out, err_cap, "integrity_check returned no rows");
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return ok;
+}
+
+static char *op_backup(const rf_json *req) {
+    const char *dest_path = json_as_cstr(json_obj_get(req, "path"));
+    if (!dest_path || dest_path[0] == '\0') {
+        return make_error_json("backup requires non-empty string field 'path'");
+    }
+    bool verify = true;
+    const rf_json *vnode = json_obj_get(req, "verify");
+    if (vnode && vnode->type != RF_JSON_NULL) {
+        if (!json_as_bool(vnode, &verify)) {
+            return make_error_json("backup 'verify' must be a boolean");
+        }
+    }
+    if (strlen(dest_path) + 32 >= PATH_MAX) {
+        return make_error_json("backup path too long");
+    }
+
+    char err[512];
+    pthread_mutex_lock(&g_writer_mu);
+    if (!g_initialized || !g_writer) {
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("storage is not initialized");
+    }
+    if (!g_is_memory_db && strcmp(dest_path, g_db_path) == 0) {
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("backup path must differ from live database path");
+    }
+
+    char tmp_path[PATH_MAX];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", dest_path, (long)getpid());
+    unlink(tmp_path);
+
+    sqlite3 *dst = NULL;
+    int rc = sqlite3_open_v2(
+        tmp_path, &dst,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+        NULL);
+    if (rc != SQLITE_OK) {
+        snprintf(err, sizeof(err), "failed to open backup destination '%s': %s",
+                 dest_path, dst ? sqlite3_errmsg(dst) : sqlite3_errstr(rc));
+        if (dst) sqlite3_close(dst);
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("%s", err);
+    }
+
+    bool ok = run_sqlite_backup(dst, g_writer, err, sizeof(err));
+    int64_t head_rev = meta_get_i64(g_writer, "head_revision", 0);
+    int64_t schema_ver = meta_get_i64(g_writer, "schema_version", 0);
+    char epoch_copy[RF_EPOCH_HEX_LEN + 1];
+    snprintf(epoch_copy, sizeof(epoch_copy), "%s", g_epoch);
+
+    if (ok) {
+        /* Switch backup file to DELETE journal mode so it is a single self-contained file */
+        sqlite3_exec(dst, "PRAGMA journal_mode = DELETE;", NULL, NULL, NULL);
+    }
+    sqlite3_close(dst);
+    pthread_mutex_unlock(&g_writer_mu);
+
+    if (!ok) {
+        unlink(tmp_path);
+        return make_error_json("%s", err);
+    }
+
+    if (verify && !verify_sqlite_file_integrity(tmp_path, err, sizeof(err))) {
+        unlink(tmp_path);
+        return make_error_json("backup verification failed: %s", err);
+    }
+
+    if (rename(tmp_path, dest_path) != 0) {
+        int e = errno;
+        unlink(tmp_path);
+        return make_error_json("failed to finalize backup '%s': %s", dest_path, strerror(e));
+    }
+
+    char sha[65];
+    int64_t nbytes = 0;
+    if (!sha256_file_hex(dest_path, sha, &nbytes)) {
+        return make_error_json("failed to hash backup file '%s'", dest_path);
+    }
+
+    rf_buf out;
+    buf_init(&out);
+    buf_append_cstr(&out, "{\"path\":");
+    buf_append_json_cstr(&out, dest_path);
+    buf_append_cstr(&out, ",\"bytes\":");
+    buf_append_i64(&out, nbytes);
+    buf_append_cstr(&out, ",\"sha256\":");
+    buf_append_json_cstr(&out, sha);
+    buf_append_cstr(&out, ",\"epoch\":");
+    buf_append_json_cstr(&out, epoch_copy);
+    buf_append_cstr(&out, ",\"head_revision\":");
+    buf_append_i64(&out, head_rev);
+    buf_append_cstr(&out, ",\"schema_version\":");
+    buf_append_i64(&out, schema_ver);
+    buf_append_cstr(&out, ",\"verified\":");
+    buf_append_cstr(&out, verify ? "true" : "false");
+    buf_append_char(&out, '}');
+
+    char *res = make_ok_wrap(&out);
+    buf_free(&out);
+    return res;
+}
+
+static char *op_restore(const rf_json *req) {
+    const char *src_path = json_as_cstr(json_obj_get(req, "path"));
+    if (!src_path || src_path[0] == '\0') {
+        return make_error_json("restore requires non-empty string field 'path'");
+    }
+    bool verify = true;
+    const rf_json *vnode = json_obj_get(req, "verify");
+    if (vnode && vnode->type != RF_JSON_NULL) {
+        if (!json_as_bool(vnode, &verify)) {
+            return make_error_json("restore 'verify' must be a boolean");
+        }
+    }
+    bool rotate_epoch = true;
+    const rf_json *rnode = json_obj_get(req, "rotate_epoch");
+    if (rnode && rnode->type != RF_JSON_NULL) {
+        if (!json_as_bool(rnode, &rotate_epoch)) {
+            return make_error_json("restore 'rotate_epoch' must be a boolean");
+        }
+    }
+
+    struct stat st;
+    if (stat(src_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return make_error_json("restore source '%s' does not exist or is not a regular file", src_path);
+    }
+
+    char err[512];
+    if (verify && !verify_sqlite_file_integrity(src_path, err, sizeof(err))) {
+        return make_error_json("restore source integrity check failed: %s", err);
+    }
+
+    sqlite3 *src = NULL;
+    int rc = sqlite3_open_v2(src_path, &src, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, NULL);
+    if (rc != SQLITE_OK) {
+        snprintf(err, sizeof(err), "failed to open restore source '%s': %s",
+                 src_path, src ? sqlite3_errmsg(src) : sqlite3_errstr(rc));
+        if (src) sqlite3_close(src);
+        return make_error_json("%s", err);
+    }
+
+    pthread_mutex_lock(&g_writer_mu);
+    if (!g_initialized || !g_writer) {
+        pthread_mutex_unlock(&g_writer_mu);
+        sqlite3_close(src);
+        return make_error_json("storage is not initialized");
+    }
+    if (!g_is_memory_db && strcmp(src_path, g_db_path) == 0) {
+        pthread_mutex_unlock(&g_writer_mu);
+        sqlite3_close(src);
+        return make_error_json("restore path must differ from live database path");
+    }
+
+    char prev_epoch[RF_EPOCH_HEX_LEN + 1];
+    snprintf(prev_epoch, sizeof(prev_epoch), "%s", g_epoch);
+
+    /* Drain and close all pooled readers so no stale file/WAL handles remain */
+    drain_and_close_readers_locked();
+
+    bool ok = run_sqlite_backup(g_writer, src, err, sizeof(err));
+    sqlite3_close(src);
+
+    if (!ok) {
+        resume_readers_after_drain();
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("restore failed: %s", err);
+    }
+
+    if (!g_is_memory_db) {
+        sqlite3_wal_checkpoint_v2(g_writer, "main", SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+    }
+
+    if (!configure_writer_pragmas(g_writer, g_is_memory_db, err, sizeof(err)) ||
+        !ensure_internal_schema(g_writer, err, sizeof(err))) {
+        resume_readers_after_drain();
+        pthread_mutex_unlock(&g_writer_mu);
+        return make_error_json("post-restore initialization failed: %s", err);
+    }
+
+    if (rotate_epoch) {
+        char fresh[RF_EPOCH_HEX_LEN + 1];
+        generate_epoch_hex(fresh);
+        if (!exec_simple_sql(g_writer, "BEGIN IMMEDIATE;", err, sizeof(err)) ||
+            !meta_set_str(g_writer, "db_epoch", fresh, err, sizeof(err)) ||
+            !exec_simple_sql(g_writer, "COMMIT;", err, sizeof(err))) {
+            sqlite3_exec(g_writer, "ROLLBACK;", NULL, NULL, NULL);
+            resume_readers_after_drain();
+            pthread_mutex_unlock(&g_writer_mu);
+            return make_error_json("failed to rotate epoch on restore: %s", err);
+        }
+        snprintf(g_epoch, sizeof(g_epoch), "%s", fresh);
+    }
+
+    int64_t head_rev = meta_get_i64(g_writer, "head_revision", 0);
+    int64_t schema_ver = meta_get_i64(g_writer, "schema_version", 0);
+    char cur_epoch[RF_EPOCH_HEX_LEN + 1];
+    snprintf(cur_epoch, sizeof(cur_epoch), "%s", g_epoch);
+
+    resume_readers_after_drain();
+    pthread_mutex_unlock(&g_writer_mu);
+
+    rf_buf out;
+    buf_init(&out);
+    buf_append_cstr(&out, "{\"restored_from\":");
+    buf_append_json_cstr(&out, src_path);
+    buf_append_cstr(&out, ",\"previous_epoch\":");
+    buf_append_json_cstr(&out, prev_epoch);
+    buf_append_cstr(&out, ",\"epoch\":");
+    buf_append_json_cstr(&out, cur_epoch);
+    buf_append_cstr(&out, ",\"head_revision\":");
+    buf_append_i64(&out, head_rev);
+    buf_append_cstr(&out, ",\"schema_version\":");
+    buf_append_i64(&out, schema_ver);
+    buf_append_cstr(&out, ",\"verified\":");
+    buf_append_cstr(&out, verify ? "true" : "false");
+    buf_append_char(&out, '}');
+
+    char *res = make_ok_wrap(&out);
+    buf_free(&out);
+    return res;
+}
+
+static char *op_verify(void) {
+    char err[512];
+    rf_read_lease lease;
+    if (!acquire_reader(&lease, err, sizeof(err))) {
+        return make_error_json("%s", err);
+    }
+
+    char integrity[256] = "unknown";
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(lease.db, "PRAGMA integrity_check;", -1, &s, NULL) == SQLITE_OK) {
+        if (sqlite3_step(s) == SQLITE_ROW) {
+            const char *txt = (const char *)sqlite3_column_text(s, 0);
+            if (txt) snprintf(integrity, sizeof(integrity), "%s", txt);
+        }
+        sqlite3_finalize(s);
+    }
+
+    rf_buf fk_buf;
+    buf_init(&fk_buf);
+    bool first = true;
+    if (sqlite3_prepare_v2(lease.db, "PRAGMA foreign_key_check;", -1, &s, NULL) == SQLITE_OK) {
+        while (sqlite3_step(s) == SQLITE_ROW) {
+            const char *tbl = (const char *)sqlite3_column_text(s, 0);
+            int64_t rowid = sqlite3_column_int64(s, 1);
+            const char *parent = (const char *)sqlite3_column_text(s, 2);
+            char desc[256];
+            snprintf(desc, sizeof(desc), "%s(rowid=%" PRId64 ") -> %s",
+                     tbl ? tbl : "?", rowid, parent ? parent : "?");
+            if (!first) buf_append_char(&fk_buf, ',');
+            first = false;
+            buf_append_json_cstr(&fk_buf, desc);
+        }
+        sqlite3_finalize(s);
+    }
+
+    release_reader(&lease);
+
+    rf_buf out;
+    buf_init(&out);
+    buf_append_cstr(&out, "{\"integrity\":");
+    buf_append_json_cstr(&out, integrity);
+    buf_append_cstr(&out, ",\"foreign_key_violations\":[");
+    if (fk_buf.data && fk_buf.len > 0) buf_append_mem(&out, fk_buf.data, fk_buf.len);
+    buf_append_cstr(&out, "]}");
+    if (fk_buf.oom) out.oom = true;
+    buf_free(&fk_buf);
+
+    char *res = make_ok_wrap(&out);
+    buf_free(&out);
+    return res;
+}
+
+/* ============================================================================
+ * Public Entrypoint: rf_storage
+ * ============================================================================ */
+
+char *rf_storage(const char *operation, const char *json) {
+    if (!operation || strncmp(operation, "db.", 3) != 0) {
+        return make_error_json("invalid operation: expected prefix \"db.\"");
+    }
+
+    const char *payload = json;
+    if (!payload) payload = "{}";
+    /* Skip leading whitespace; empty string treated as empty object */
+    while (*payload && isspace((unsigned char)*payload)) payload++;
+    if (*payload == '\0') payload = "{}";
+
+    char perr[256];
+    rf_json *req = json_parse(payload, perr, sizeof(perr));
+    if (!req) {
+        return make_error_json("invalid json payload: %s", perr);
+    }
+    if (req->type != RF_JSON_OBJECT) {
+        json_free(req);
+        return make_error_json("invalid json payload: root value must be an object");
+    }
+
+    char init_err[512];
+    if (!ensure_initialized(init_err, sizeof(init_err))) {
+        json_free(req);
+        return make_error_json("%s", init_err);
+    }
+
+    const char *op = operation + 3;
+    char *result = NULL;
+
+    if (strcmp(op, "ping") == 0 || strcmp(op, "info") == 0) {
+        result = op_info();
+    } else if (strcmp(op, "cursor") == 0) {
+        result = op_cursor();
+    } else if (strcmp(op, "query") == 0) {
+        result = op_query(req, false);
+    } else if (strcmp(op, "query_one") == 0) {
+        result = op_query(req, true);
+    } else if (strcmp(op, "exec") == 0) {
+        result = op_exec(req);
+    } else if (strcmp(op, "command") == 0) {
+        result = op_command(req);
+    } else if (strcmp(op, "events") == 0) {
+        result = op_events(req);
+    } else if (strcmp(op, "prune_events") == 0) {
+        result = op_prune_events(req);
+    } else if (strcmp(op, "migrate") == 0) {
+        result = op_migrate(req);
+    } else if (strcmp(op, "migrations") == 0) {
+        result = op_migrations();
+    } else if (strcmp(op, "backup") == 0) {
+        result = op_backup(req);
+    } else if (strcmp(op, "restore") == 0) {
+        result = op_restore(req);
+    } else if (strcmp(op, "verify") == 0) {
+        result = op_verify();
+    } else {
+        result = make_error_json("unknown storage operation: %s", operation);
+    }
+
+    json_free(req);
+    return result;
+}

@@ -5,11 +5,12 @@ import json
 import os
 from pathlib import Path
 import platform
-import shutil
 import subprocess
 import tarfile
 import tempfile
 import zipfile
+
+from build_lock import locked
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".build"
@@ -84,6 +85,7 @@ if __name__ == "__main__":
     ap.add_argument("--sources-only", action="store_true")
     ap.add_argument("-j", type=int, default=min(8, os.cpu_count() or 1))
     opts = ap.parse_args()
-    root = sources()
-    if not opts.sources_only:
-        print(build_tls(root, opts.j))
+    with locked(CACHE / "vendor.lock"):
+        root = sources()
+        if not opts.sources_only:
+            print(build_tls(root, opts.j))

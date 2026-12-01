@@ -1,0 +1,1040 @@
+#!/usr/bin/env python3
+"""End-to-end test runner for the native C HTTP/1.1 + HTTP/2 + TLS transport."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import http.client
+import os
+import shlex
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BUILD_DIR = ROOT / ".build" / "transport-e2e"
+NATIVE_SOURCES = [
+    ROOT / "native" / "transport.c",
+    ROOT / "native" / "transport_jobs.c",
+    ROOT / "native" / "transport_h1.c",
+    ROOT / "native" / "transport_h2.c",
+    ROOT / "native" / "transport_tls.c",
+]
+SERVER_SOURCE = ROOT / "tests" / "transport_test_server.c"
+BIN_ASAN = BUILD_DIR / "test_server_asan"
+BIN_TSAN = BUILD_DIR / "test_server_tsan"
+BIN_OPT = BUILD_DIR / "test_server_opt"
+CERT_FILE = BUILD_DIR / "server.crt"
+KEY_FILE = BUILD_DIR / "server.key"
+
+H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+
+def log(msg: str) -> None:
+    print(f"[e2e] {msg}", flush=True)
+
+
+def pkg_config_flags() -> list[str]:
+    out = subprocess.check_output(
+        ["pkg-config", "--cflags", "--libs", "libuv", "libllhttp", "libnghttp2", "openssl"],
+        text=True,
+    )
+    return shlex.split(out)
+
+
+def build_binaries() -> None:
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    flags = pkg_config_flags()
+    srcs = [str(p) for p in NATIVE_SOURCES] + [str(SERVER_SOURCE)]
+
+    common = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'native'}"]
+
+    log("Building ASan/UBSan test server...")
+    subprocess.check_call(
+        common + ["-g", "-O1", "-fsanitize=address,undefined"] + srcs + flags + ["-o", str(BIN_ASAN)]
+    )
+
+    log("Building TSan test server...")
+    subprocess.check_call(
+        common + ["-g", "-O1", "-fsanitize=thread"] + srcs + flags + ["-o", str(BIN_TSAN)]
+    )
+
+    log("Building optimized (-O2) test server...")
+    subprocess.check_call(
+        common + ["-O2"] + srcs + flags + ["-o", str(BIN_OPT)]
+    )
+
+
+def generate_tls_cert() -> None:
+    log("Generating self-signed TLS certificate...")
+    subprocess.check_call(
+        [
+            "openssl", "req", "-x509", "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-keyout", str(KEY_FILE),
+            "-out", str(CERT_FILE),
+            "-days", "1", "-nodes",
+            "-subj", "/CN=localhost",
+            "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+class RunningServer:
+    def __init__(self, binary: Path, *args: str, env_extra: dict[str, str] | None = None):
+        self.binary = binary
+        self.args = list(args)
+        env = os.environ.copy()
+        # Ensure ASan fails fast and reports cleanly without interactive prompts.
+        env.setdefault("ASAN_OPTIONS", "abort_on_error=0:detect_stack_use_after_return=1")
+        if env_extra:
+            env.update(env_extra)
+        self.proc = subprocess.Popen(
+            [str(binary), *self.args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        self.port = self._read_listen_port()
+
+    def _read_listen_port(self) -> int:
+        assert self.proc.stdout is not None
+        line = self.proc.stdout.readline()
+        if not line:
+            rc = self.proc.wait(timeout=5)
+            err = self.proc.stderr.read().decode("utf-8", "replace") if self.proc.stderr else ""
+            raise RuntimeError(f"Server exited early (rc={rc}): {err}")
+        text = line.decode("ascii").strip()
+        if not text.startswith("LISTEN "):
+            raise RuntimeError(f"Expected 'LISTEN <port>', got {text!r}")
+        return int(text.split()[1])
+
+    def stop(self, sig: int = signal.SIGTERM, timeout: float = 5.0) -> tuple[int, str]:
+        if self.proc.poll() is None:
+            self.proc.send_signal(sig)
+        try:
+            rc = self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.kill()
+            raise
+        stderr = self.proc.stderr.read().decode("utf-8", "replace") if self.proc.stderr else ""
+        if self.proc.stdout:
+            self.proc.stdout.close()
+        if self.proc.stderr:
+            self.proc.stderr.close()
+        assert rc == 0, f"Expected exit 0 on signal {sig}, got {rc}\nstderr:\n{stderr}"
+        assert "ERROR: AddressSanitizer" not in stderr, f"ASan error:\n{stderr}"
+        assert "WARNING: ThreadSanitizer" not in stderr, f"TSan error:\n{stderr}"
+        assert "runtime error:" not in stderr, f"UBSan error:\n{stderr}"
+        assert "LeakSanitizer" not in stderr, f"LSan error:\n{stderr}"
+        return rc, stderr
+
+    def kill(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+
+
+def set_rst_linger(sock: socket.socket) -> None:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+
+def deterministic_large(n: int) -> bytes:
+    return bytes(((i * 131 + 17) & 0xFF) for i in range(n))
+
+
+def curl_request(
+    url: str,
+    *,
+    method: str = "GET",
+    body: bytes | None = None,
+    headers: list[str] | None = None,
+    extra_args: list[str] | None = None,
+    timeout: float = 10.0,
+) -> tuple[int, str, dict[str, list[str]], bytes]:
+    with tempfile.NamedTemporaryFile(delete=False) as hdr_f, \
+         tempfile.NamedTemporaryFile(delete=False) as out_f:
+        hdr_path = hdr_f.name
+        out_path = out_f.name
+    body_path = None
+    try:
+        cmd = [
+            "curl", "-sS", "-D", hdr_path, "-o", out_path,
+            "-w", "%{http_code} %{http_version}",
+            "-X", method,
+        ]
+        if extra_args:
+            cmd.extend(extra_args)
+        if headers:
+            for h in headers:
+                cmd.extend(["-H", h])
+        if body is not None:
+            with tempfile.NamedTemporaryFile(delete=False) as bf:
+                bf.write(body)
+                body_path = bf.name
+            cmd.extend(["--data-binary", f"@{body_path}"])
+        cmd.append(url)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        assert res.returncode == 0, f"curl failed ({res.returncode}): {res.stderr}"
+        parts = res.stdout.strip().split()
+        code = int(parts[0])
+        http_ver = parts[1] if len(parts) > 1 else ""
+        raw_hdrs = Path(hdr_path).read_bytes().decode("latin-1")
+        parsed_hdrs: dict[str, list[str]] = {}
+        # Take the final response header block (skips 100 Continue block if any).
+        blocks = [b for b in raw_hdrs.split("\r\n\r\n") if b.strip()]
+        if blocks:
+            for line in blocks[-1].split("\r\n")[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    parsed_hdrs.setdefault(k.strip().lower(), []).append(v.strip())
+        out_bytes = Path(out_path).read_bytes()
+        return code, http_ver, parsed_hdrs, out_bytes
+    finally:
+        for p in (hdr_path, out_path, body_path):
+            if p and os.path.exists(p):
+                os.unlink(p)
+
+
+# Minimal raw HTTP/2 frame helpers for protocol edge-case tests (fragmented preface, RST_STREAM).
+def h2_frame(ftype: int, flags: int, stream_id: int, payload: bytes) -> bytes:
+    ln = len(payload)
+    hdr = bytes([(ln >> 16) & 0xFF, (ln >> 8) & 0xFF, ln & 0xFF, ftype, flags])
+    hdr += struct.pack("!I", stream_id & 0x7FFFFFFF)
+    return hdr + payload
+
+
+def hpack_lit_never(name: bytes, value: bytes) -> bytes:
+    """HPACK literal header field without indexing (new name), raw ASCII lengths < 127."""
+    assert len(name) < 127 and len(value) < 127
+    return b"\x00" + bytes([len(name)]) + name + bytes([len(value)]) + value
+
+
+def h2_recv_frame(sock: socket.socket) -> tuple[int, int, int, bytes]:
+    hdr = b""
+    while len(hdr) < 9:
+        chunk = sock.recv(9 - len(hdr))
+        if not chunk:
+            raise EOFError("EOF reading H2 frame header")
+        hdr += chunk
+    ln = (hdr[0] << 16) | (hdr[1] << 8) | hdr[2]
+    ftype = hdr[3]
+    flags = hdr[4]
+    sid = struct.unpack("!I", hdr[5:9])[0] & 0x7FFFFFFF
+    payload = b""
+    while len(payload) < ln:
+        chunk = sock.recv(ln - len(payload))
+        if not chunk:
+            raise EOFError("EOF reading H2 frame payload")
+        payload += chunk
+    return ftype, flags, sid, payload
+
+
+def test_config_validation() -> None:
+    log("Suite 1: C API self-test, config validation & IPv4/IPv6 port 0 LISTEN")
+    subprocess.check_call([str(BIN_ASAN), "--self-test"])
+    # Cert without key must fail cleanly.
+    r = subprocess.run([str(BIN_ASAN), "--cert", str(CERT_FILE)], capture_output=True)
+    assert r.returncode != 0
+    # Nonexistent cert/key must fail cleanly.
+    r = subprocess.run(
+        [str(BIN_ASAN), "--cert", "/nonexistent/c.pem", "--key", "/nonexistent/k.pem"],
+        capture_output=True,
+    )
+    assert r.returncode != 0
+    # Invalid IP address must fail cleanly.
+    r = subprocess.run([str(BIN_ASAN), "--address", "not-an-ip"], capture_output=True)
+    assert r.returncode != 0
+
+    # IPv6 loopback bind on port 0.
+    srv6 = RunningServer(BIN_ASAN, "--address", "::1", "--port", "0")
+    try:
+        s = socket.create_connection(("::1", srv6.port), timeout=5)
+        s.sendall(b"GET / HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n")
+        resp = b""
+        while True:
+            d = s.recv(4096)
+            if not d:
+                break
+            resp += d
+        s.close()
+        assert b"HTTP/1.1 200 OK" in resp and resp.endswith(b"ok\n")
+    finally:
+        srv6.stop(signal.SIGINT)
+
+
+def test_h1_suite() -> None:
+    log("Suite 2: HTTP/1.1 protocol, binary echo, pipelining, chunked, 100-continue, 413, half-close")
+    srv = RunningServer(BIN_ASAN, "--port", "0", "--max-body", "300000", "--max-jobs", "8")
+    try:
+        # Binary echo (all 256 byte values + NULs + 256 KiB random binary) over keep-alive.
+        conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=10)
+        p1 = bytes(range(256)) * 16 + b"\x00\x00\xff\xfe\x00end\x00"
+        conn.request("POST", "/echo?a=1&b=2", body=p1, headers={"X-Test-Header": "binary-ok"})
+        r = conn.getresponse()
+        b1 = r.read()
+        assert r.status == 200 and b1 == p1
+        assert r.getheader("X-Echo-Method") == "POST"
+        assert r.getheader("X-Echo-Target") == "/echo?a=1&b=2"
+        assert r.getheader("X-Echo-Test-Header") == "binary-ok"
+        assert r.getheader("X-Echo-Body-Len") == str(len(p1))
+        assert r.getheader("X-Echo-Host") is not None
+
+        p2 = os.urandom(262144)
+        conn.request("PUT", "/echo", body=p2)
+        r = conn.getresponse()
+        b2 = r.read()
+        assert r.status == 200 and b2 == p2
+
+        # HEAD with Content-Length preserved and zero body bytes on wire.
+        conn.request("HEAD", "/head-cl")
+        r = conn.getresponse()
+        assert r.status == 200 and r.getheader("Content-Length") == "12345" and r.read() == b""
+
+        # 204 No Content.
+        conn.request("GET", "/status/204")
+        r = conn.getresponse()
+        assert r.status == 204 and r.getheader("Content-Length") is None and r.read() == b""
+
+        # Edge headers: CRLF injection stripped, multiple Set-Cookie kept.
+        conn.request("GET", "/headers-edge")
+        r = conn.getresponse()
+        b_edge = r.read()
+        assert r.status == 200 and b_edge == b"headers-ok\n"
+        assert r.getheader("X-Mixed-Case") == "Works"
+        assert r.getheader("X-Evil-CRLF") is None
+        assert r.getheader("X-Injected") is None
+        cookies = r.headers.get_all("Set-Cookie")
+        assert cookies == ["a=1", "b=2"], cookies
+        conn.close()
+
+        # Pipelining: 4 requests in one TCP write.
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s.sendall(
+            b"POST /echo HTTP/1.1\r\nHost: p\r\nContent-Length: 3\r\n\r\n\x00\x01\x02"
+            b"GET /status/204 HTTP/1.1\r\nHost: p\r\n\r\n"
+            b"POST /echo HTTP/1.1\r\nHost: p\r\nContent-Length: 4\r\n\r\nTEST"
+            b"GET / HTTP/1.1\r\nHost: p\r\nConnection: close\r\n\r\n"
+        )
+        raw = b""
+        while True:
+            d = s.recv(4096)
+            if not d:
+                break
+            raw += d
+        s.close()
+        assert raw.count(b"HTTP/1.1 200 OK") == 3 and raw.count(b"HTTP/1.1 204 No Content") == 1
+        assert b"\x00\x01\x02HTTP/1.1 204" in raw and b"TESTHTTP/1.1 200" in raw and raw.endswith(b"ok\n")
+
+        # 1-byte-at-a-time fragmented HTTP/1.1 request.
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        req = b"POST /echo HTTP/1.1\r\nHost: frag\r\nContent-Length: 6\r\nConnection: close\r\n\r\n\x00a\xffb\x00c"
+        for i in range(len(req)):
+            s.sendall(req[i:i + 1])
+        raw = b""
+        while True:
+            d = s.recv(4096)
+            if not d:
+                break
+            raw += d
+        s.close()
+        assert b"HTTP/1.1 200 OK" in raw and raw.endswith(b"\x00a\xffb\x00c")
+
+        # Chunked upload + Expect: 100-continue.
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s.sendall(
+            b"POST /echo HTTP/1.1\r\nHost: c\r\nExpect: 100-continue\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )
+        cont = s.recv(1024)
+        assert b"HTTP/1.1 100 Continue\r\n\r\n" in cont, cont
+        s.sendall(b"4\r\n\x00\x01\x02\x03\r\n3\r\n\xfe\xff\x00\r\n0\r\n\r\n")
+        raw = b""
+        while True:
+            d = s.recv(4096)
+            if not d:
+                break
+            raw += d
+        s.close()
+        assert b"HTTP/1.1 200 OK" in raw and raw.endswith(b"\x00\x01\x02\x03\xfe\xff\x00")
+
+        # Oversized Content-Length -> 413.
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s.sendall(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 400000\r\n\r\n")
+        resp = s.recv(4096)
+        s.close()
+        assert b"413 Payload Too Large" in resp
+
+        # Oversized chunked body -> 413.
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        big_chunk = b"a" * 310000
+        s.sendall(
+            f"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{len(big_chunk):x}\r\n".encode()
+        )
+        try:
+            s.sendall(big_chunk + b"\r\n0\r\n\r\n")
+        except OSError:
+            pass
+        resp = s.recv(4096)
+        s.close()
+        assert b"413 Payload Too Large" in resp
+
+        # Bad request -> 400.
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s.sendall(b"NOT_HTTP GARBAGE\r\n\r\n")
+        resp = s.recv(4096)
+        s.close()
+        assert b"400 Bad Request" in resp
+
+        # Half-close (SHUT_WR) during slow request still returns 200 OK.
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s.sendall(b"GET /slow?ms=80 HTTP/1.1\r\nHost: half\r\n\r\n")
+        s.shutdown(socket.SHUT_WR)
+        raw = b""
+        while True:
+            d = s.recv(4096)
+            if not d:
+                break
+            raw += d
+        s.close()
+        assert b"HTTP/1.1 200 OK" in raw and b"slept=80" in raw
+
+        # Large 1 MiB streaming download over H1.
+        code, ver, _, data = curl_request(
+            f"http://127.0.0.1:{srv.port}/large?bytes=1048576",
+            extra_args=["--http1.1"],
+        )
+        assert code == 200 and ver == "1.1" and data == deterministic_large(1048576)
+    finally:
+        srv.stop(signal.SIGTERM)
+
+
+def test_h2c_suite() -> None:
+    log("Suite 3: HTTP/2 cleartext (h2c prior knowledge) binary echo, headers, 413, fragmented preface, h2load")
+    srv = RunningServer(BIN_ASAN, "--port", "0", "--max-body", "300000", "--max-jobs", "32")
+    try:
+        # Binary echo (all 256 bytes + NULs + 256 KiB random) over h2c prior knowledge.
+        payload = bytes(range(256)) * 8 + b"\x00\x01\x00\xff" + os.urandom(200000)
+        code, ver, hdrs, body = curl_request(
+            f"http://127.0.0.1:{srv.port}/echo?proto=h2c",
+            method="POST",
+            body=payload,
+            headers=["X-Test-Header: h2c-bin"],
+            extra_args=["--http2-prior-knowledge"],
+        )
+        assert code == 200 and ver == "2", (code, ver)
+        assert body == payload
+        assert hdrs.get("x-echo-method") == ["POST"]
+        assert hdrs.get("x-echo-target") == ["/echo?proto=h2c"]
+        assert hdrs.get("x-echo-test-header") == ["h2c-bin"]
+        assert hdrs.get("x-echo-host") == [f"127.0.0.1:{srv.port}"]
+
+        # Edge headers over H2: mixed-case lowercased, forbidden hop-by-hop stripped, CRLF stripped.
+        code, ver, hdrs, body = curl_request(
+            f"http://127.0.0.1:{srv.port}/headers-edge",
+            extra_args=["--http2-prior-knowledge"],
+        )
+        assert code == 200 and ver == "2" and body == b"headers-ok\n"
+        assert hdrs.get("x-mixed-case") == ["Works"]
+        assert hdrs.get("set-cookie") == ["a=1", "b=2"]
+        for forbidden in ("connection", "keep-alive", "transfer-encoding", "upgrade", "x-evil-crlf", "x-injected"):
+            assert forbidden not in hdrs, f"Forbidden header {forbidden} leaked: {hdrs}"
+
+        # HEAD and 204 over h2c (--head makes curl write headers to output, ending at CRLFCRLF with 0 body bytes).
+        code, ver, hdrs, body = curl_request(
+            f"http://127.0.0.1:{srv.port}/head-cl",
+            method="HEAD",
+            extra_args=["--http2-prior-knowledge", "--head"],
+        )
+        assert code == 200 and ver == "2" and hdrs.get("content-length") == ["12345"] and body.endswith(b"\r\n\r\n")
+
+        code, ver, hdrs, body = curl_request(
+            f"http://127.0.0.1:{srv.port}/status/204",
+            extra_args=["--http2-prior-knowledge"],
+        )
+        assert code == 204 and ver == "2" and body == b""
+
+        # Large 1 MiB download over h2c.
+        code, ver, _, data = curl_request(
+            f"http://127.0.0.1:{srv.port}/large?bytes=1048576",
+            extra_args=["--http2-prior-knowledge"],
+        )
+        assert code == 200 and ver == "2" and data == deterministic_large(1048576)
+
+        # Oversized body -> 413 over h2c.
+        code, ver, _, _ = curl_request(
+            f"http://127.0.0.1:{srv.port}/echo",
+            method="POST",
+            body=b"x" * 350000,
+            extra_args=["--http2-prior-knowledge"],
+        )
+        assert code == 413 and ver == "2", (code, ver)
+
+        # Fragmented h2c preface sent 3 bytes at a time + raw H2 request & RST_STREAM test.
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        for i in range(0, len(H2_PREFACE), 3):
+            s.sendall(H2_PREFACE[i:i + 3])
+            time.sleep(0.005)
+        # Send empty client SETTINGS frame.
+        s.sendall(h2_frame(0x04, 0x00, 0, b""))
+        # Read server SETTINGS frame.
+        ftype, flags, sid, _ = h2_recv_frame(s)
+        assert ftype == 0x04 and sid == 0, (ftype, flags, sid)
+        # Ack server SETTINGS.
+        s.sendall(h2_frame(0x04, 0x01, 0, b""))
+
+        # Stream 1: slow request that we will immediately cancel with RST_STREAM!
+        hb1 = (
+            hpack_lit_never(b":method", b"GET")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+            + hpack_lit_never(b":path", b"/slow?ms=200")
+        )
+        # Stream 3: fast echo request on the same connection.
+        hb3 = (
+            hpack_lit_never(b":method", b"POST")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+            + hpack_lit_never(b":path", b"/echo")
+        )
+        s.sendall(h2_frame(0x01, 0x05, 1, hb1))  # END_HEADERS | END_STREAM
+        time.sleep(0.03)
+        # Cancel stream 1 while handler is sleeping in worker thread!
+        s.sendall(h2_frame(0x03, 0x00, 1, struct.pack("!I", 0x08)))  # RST_STREAM(CANCEL)
+        # Open stream 3 with binary DATA payload.
+        s.sendall(h2_frame(0x01, 0x04, 3, hb3))  # END_HEADERS
+        s.sendall(h2_frame(0x00, 0x01, 3, b"\x00h2-alive\xff"))  # DATA | END_STREAM
+
+        got_stream3_data = b""
+        got_stream3_end = False
+        while not got_stream3_end:
+            ft, fl, st, pl = h2_recv_frame(s)
+            if st == 3 and ft == 0x00:
+                got_stream3_data += pl
+            if st == 3 and (fl & 0x01):
+                got_stream3_end = True
+        assert got_stream3_data == b"\x00h2-alive\xff", got_stream3_data
+        s.close()
+        time.sleep(0.25)  # Allow stream 1's canceled worker job to finish and free response.
+
+        # nghttp verification (if installed).
+        if subprocess.run(["which", "nghttp"], capture_output=True).returncode == 0:
+            r = subprocess.run(
+                ["nghttp", f"http://127.0.0.1:{srv.port}/"],
+                capture_output=True, text=True, timeout=5,
+            )
+            assert r.returncode == 0 and r.stdout == "ok\n", (r.returncode, r.stdout, r.stderr)
+
+        # Multiplexed concurrent streams via h2load (if installed).
+        if subprocess.run(["which", "h2load"], capture_output=True).returncode == 0:
+            r = subprocess.run(
+                ["h2load", "-n", "60", "-c", "4", "-m", "8", f"http://127.0.0.1:{srv.port}/"],
+                capture_output=True, text=True, timeout=15,
+            )
+            assert r.returncode == 0 and "60 2xx, 0 3xx, 0 4xx, 0 5xx" in r.stdout, r.stdout
+    finally:
+        srv.stop(signal.SIGTERM)
+
+
+def test_tls_alpn_suite() -> None:
+    log("Suite 4: TLS + ALPN (h2, http/1.1, no-ALPN fallback), binary echo, large stream, bad TLS client")
+    srv = RunningServer(
+        BIN_ASAN, "--port", "0",
+        "--cert", str(CERT_FILE), "--key", str(KEY_FILE),
+        "--max-body", "300000", "--max-jobs", "32",
+    )
+    try:
+        payload = bytes(range(256)) * 8 + b"\x00tls-binary\xff\x00" + os.urandom(180000)
+
+        # 1. TLS ALPN h2 binary echo.
+        code, ver, hdrs, body = curl_request(
+            f"https://127.0.0.1:{srv.port}/echo?tls=h2",
+            method="POST",
+            body=payload,
+            headers=["X-Test-Header: tls-h2"],
+            extra_args=["-k", "--http2"],
+        )
+        assert code == 200 and ver == "2", (code, ver)
+        assert body == payload
+        assert hdrs.get("x-echo-test-header") == ["tls-h2"]
+
+        # 2. TLS ALPN http/1.1 binary echo.
+        code, ver, hdrs, body = curl_request(
+            f"https://127.0.0.1:{srv.port}/echo?tls=h1",
+            method="POST",
+            body=payload,
+            headers=["X-Test-Header: tls-h1"],
+            extra_args=["-k", "--http1.1"],
+        )
+        assert code == 200 and ver == "1.1", (code, ver)
+        assert body == payload
+        assert hdrs.get("x-echo-test-header") == ["tls-h1"]
+
+        # 3. TLS without ALPN -> falls back to HTTP/1.1.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection(("127.0.0.1", srv.port), timeout=5) as raw_s:
+            with ctx.wrap_socket(raw_s, server_hostname="localhost") as tls_s:
+                assert tls_s.selected_alpn_protocol() is None
+                tls_s.sendall(
+                    b"POST /echo HTTP/1.1\r\nHost: noalpn\r\nContent-Length: 5\r\nConnection: close\r\n\r\n\x00A\xffB\x00"
+                )
+                resp = b""
+                while True:
+                    d = tls_s.recv(4096)
+                    if not d:
+                        break
+                    resp += d
+                assert b"HTTP/1.1 200 OK" in resp and resp.endswith(b"\x00A\xffB\x00")
+
+        # 4. Large 1 MiB download over both TLS h2 and TLS http/1.1.
+        expected_1m = deterministic_large(1048576)
+        code, ver, _, d_h2 = curl_request(
+            f"https://127.0.0.1:{srv.port}/large?bytes=1048576",
+            extra_args=["-k", "--http2"],
+        )
+        assert code == 200 and ver == "2" and d_h2 == expected_1m
+
+        code, ver, _, d_h1 = curl_request(
+            f"https://127.0.0.1:{srv.port}/large?bytes=1048576",
+            extra_args=["-k", "--http1.1"],
+        )
+        assert code == 200 and ver == "1.1" and d_h1 == expected_1m
+
+        # 5. Plaintext garbage sent to TLS port -> handshake fails cleanly without hurting server.
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s.sendall(b"GET / HTTP/1.1\r\nHost: plain\r\n\r\n")
+        _ = s.recv(1024)
+        s.close()
+
+        # Verify server is still healthy after TLS error.
+        code, ver, _, body = curl_request(f"https://127.0.0.1:{srv.port}/", extra_args=["-k", "--http2"])
+        assert code == 200 and ver == "2" and body == b"ok\n"
+
+        # 6. Multiplexed TLS h2 via h2load (if installed).
+        if subprocess.run(["which", "h2load"], capture_output=True).returncode == 0:
+            r = subprocess.run(
+                ["h2load", "-n", "60", "-c", "4", "-m", "8", f"https://127.0.0.1:{srv.port}/"],
+                capture_output=True, text=True, timeout=15,
+            )
+            assert r.returncode == 0 and "60 2xx, 0 3xx, 0 4xx, 0 5xx" in r.stdout, r.stdout
+    finally:
+        srv.stop(signal.SIGTERM)
+
+
+def test_bounded_jobs_and_connections() -> None:
+    log("Suite 5: Bounded asynchronous jobs (max_jobs) and max_connections")
+
+    # 5a. Bounded async jobs (max_jobs = 2) on H1 and H2.
+    srv = RunningServer(BIN_ASAN, "--port", "0", "--max-jobs", "2", "--max-conns", "32")
+    try:
+        # First verify true parallel async execution: 2 x 200ms requests finish in < 380ms.
+        def hit_slow_h1(ms: int) -> tuple[int, int]:
+            c = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+            c.request("GET", f"/slow?ms={ms}")
+            r = c.getresponse()
+            _ = r.read()
+            peak = int(r.getheader("X-Peak-Concurrency") or "0")
+            c.close()
+            return r.status, peak
+
+        t0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            futs = [ex.submit(hit_slow_h1, 200) for _ in range(2)]
+            res2 = [f.result() for f in futs]
+        dt = time.monotonic() - t0
+        assert all(st == 200 for st, _ in res2), res2
+        assert max(p for _, p in res2) == 2, f"Expected concurrency 2, got {res2}"
+        assert dt < 0.39, f"Jobs did not run in parallel! Elapsed {dt:.3f}s"
+
+        # Now flood with 8 simultaneous 250ms requests -> max 2 in-flight, excess shed with 503!
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            futs = [ex.submit(hit_slow_h1, 250) for _ in range(8)]
+            results = [f.result() for f in futs]
+        ok_cnt = sum(1 for st, _ in results if st == 200)
+        rej_cnt = sum(1 for st, _ in results if st == 503)
+        max_peak = max(p for _, p in results)
+        assert ok_cnt >= 2 and rej_cnt >= 1 and ok_cnt + rej_cnt == 8, results
+        assert max_peak <= 2, f"Concurrency exceeded max_jobs=2: peak={max_peak}"
+
+        # Same check over h2c prior knowledge.
+        def hit_slow_h2(ms: int) -> int:
+            code, _, _, _ = curl_request(
+                f"http://127.0.0.1:{srv.port}/slow?ms={ms}",
+                extra_args=["--http2-prior-knowledge"],
+            )
+            return code
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            h2_codes = [f.result() for f in [ex.submit(hit_slow_h2, 250) for _ in range(6)]]
+        assert h2_codes.count(200) >= 2 and h2_codes.count(503) >= 1, h2_codes
+
+        # Verify server recovered cleanly with zero leaked job slots.
+        code, _, _, body = curl_request(f"http://127.0.0.1:{srv.port}/stats", extra_args=["--http1.1"])
+        assert code == 200 and b"peak=2 " in body, body
+    finally:
+        srv.stop(signal.SIGTERM)
+
+    # 5b. max_connections = 2.
+    srv_c = RunningServer(BIN_ASAN, "--port", "0", "--max-conns", "2", "--max-jobs", "4")
+    try:
+        held1 = socket.create_connection(("127.0.0.1", srv_c.port), timeout=5)
+        held2 = socket.create_connection(("127.0.0.1", srv_c.port), timeout=5)
+        time.sleep(0.05)
+
+        # 3rd connection should be immediately dropped when we try to use it.
+        extra_rejected = False
+        try:
+            s3 = socket.create_connection(("127.0.0.1", srv_c.port), timeout=2)
+            s3.settimeout(2.0)
+            s3.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            data = s3.recv(1024)
+            s3.close()
+            if data == b"":
+                extra_rejected = True
+        except OSError:
+            extra_rejected = True
+        assert extra_rejected, "Expected 3rd connection to be rejected when max_connections=2"
+
+        # Release one held connection -> new request succeeds immediately!
+        held1.close()
+        time.sleep(0.05)
+        code, _, _, body = curl_request(f"http://127.0.0.1:{srv_c.port}/", extra_args=["--http1.1"])
+        assert code == 200 and body == b"ok\n"
+        held2.close()
+    finally:
+        srv_c.stop(signal.SIGTERM)
+
+
+def test_disconnect_and_lifetime_stress() -> None:
+    log("Suite 6: Disconnect, uv_close, mid-job & mid-write RST lifetime stress (ASan/UBSan)")
+
+    # Plaintext (H1 + h2c)
+    srv = RunningServer(BIN_ASAN, "--port", "0", "--max-jobs", "16")
+    try:
+        # 1. Mid-job TCP RST on H1.
+        for _ in range(6):
+            s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+            set_rst_linger(s)
+            s.sendall(b"GET /slow?ms=120 HTTP/1.1\r\nHost: rst\r\n\r\n")
+            time.sleep(0.015)
+            s.close()
+
+        # 2. Mid-write TCP RST on 2 MiB H1 streaming response.
+        for _ in range(6):
+            s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+            set_rst_linger(s)
+            s.sendall(b"GET /large?bytes=2097152 HTTP/1.1\r\nHost: rst\r\n\r\n")
+            _ = s.recv(4096)
+            s.close()
+
+        # 3. Mid-job TCP RST on h2c prior knowledge.
+        for _ in range(4):
+            s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+            set_rst_linger(s)
+            hb = (
+                hpack_lit_never(b":method", b"GET")
+                + hpack_lit_never(b":scheme", b"http")
+                + hpack_lit_never(b":authority", b"localhost")
+                + hpack_lit_never(b":path", b"/slow?ms=120")
+            )
+            s.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, b"") + h2_frame(0x01, 0x05, 1, hb))
+            time.sleep(0.015)
+            s.close()
+
+        # 4. Mid-write TCP RST on 2 MiB h2c streaming response.
+        for _ in range(4):
+            s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+            set_rst_linger(s)
+            hb = (
+                hpack_lit_never(b":method", b"GET")
+                + hpack_lit_never(b":scheme", b"http")
+                + hpack_lit_never(b":authority", b"localhost")
+                + hpack_lit_never(b":path", b"/large?bytes=2097152")
+            )
+            s.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, b"") + h2_frame(0x01, 0x05, 1, hb))
+            _ = s.recv(4096)
+            s.close()
+
+        # 5. Partial headers & partial h2c preface abrupt EOF.
+        for partial in (b"GET /ech", b"PRI * HTTP/2.0\r\n", b"POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 500\r\n\r\nhi"):
+            s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+            s.sendall(partial)
+            s.close()
+
+        time.sleep(0.25)
+        code, _, _, body = curl_request(f"http://127.0.0.1:{srv.port}/", extra_args=["--http1.1"])
+        assert code == 200 and body == b"ok\n"
+    finally:
+        srv.stop(signal.SIGTERM)
+
+    # TLS (H1 + H2) mid-job and mid-write disconnects.
+    srv_tls = RunningServer(
+        BIN_ASAN, "--port", "0", "--cert", str(CERT_FILE), "--key", str(KEY_FILE), "--max-jobs", "16"
+    )
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.set_alpn_protocols(["http/1.1"])
+
+        for _ in range(4):
+            raw = socket.create_connection(("127.0.0.1", srv_tls.port), timeout=5)
+            ts = ctx.wrap_socket(raw, server_hostname="localhost")
+            set_rst_linger(ts)
+            ts.sendall(b"GET /slow?ms=120 HTTP/1.1\r\nHost: tlsrst\r\n\r\n")
+            time.sleep(0.015)
+            ts.close()
+            raw.close()
+
+        for _ in range(4):
+            raw = socket.create_connection(("127.0.0.1", srv_tls.port), timeout=5)
+            ts = ctx.wrap_socket(raw, server_hostname="localhost")
+            set_rst_linger(ts)
+            ts.sendall(b"GET /large?bytes=2097152 HTTP/1.1\r\nHost: tlsrst\r\n\r\n")
+            _ = ts.recv(4096)
+            ts.close()
+            raw.close()
+
+        # TLS ALPN h2 mid-job & mid-write TCP RST.
+        ctx_h2 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx_h2.check_hostname = False
+        ctx_h2.verify_mode = ssl.CERT_NONE
+        ctx_h2.set_alpn_protocols(["h2"])
+
+        for path, read_first in (("/slow?ms=120", False), ("/large?bytes=2097152", True)):
+            for _ in range(3):
+                raw = socket.create_connection(("127.0.0.1", srv_tls.port), timeout=5)
+                ts = ctx_h2.wrap_socket(raw, server_hostname="localhost")
+                assert ts.selected_alpn_protocol() == "h2"
+                set_rst_linger(ts)
+                hb = (
+                    hpack_lit_never(b":method", b"GET")
+                    + hpack_lit_never(b":scheme", b"https")
+                    + hpack_lit_never(b":authority", b"localhost")
+                    + hpack_lit_never(b":path", path.encode())
+                )
+                ts.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, b"") + h2_frame(0x01, 0x05, 1, hb))
+                if read_first:
+                    _ = ts.recv(4096)
+                else:
+                    time.sleep(0.015)
+                ts.close()
+                raw.close()
+
+        # Truncated TLS ClientHello abrupt close.
+        raw = socket.create_connection(("127.0.0.1", srv_tls.port), timeout=5)
+        raw.sendall(b"\x16\x03\x01\x00\x20\x01\x00\x00")
+        raw.close()
+
+        time.sleep(0.25)
+        code, ver, _, body = curl_request(f"https://127.0.0.1:{srv_tls.port}/", extra_args=["-k", "--http2"])
+        assert code == 200 and ver == "2" and body == b"ok\n"
+    finally:
+        srv_tls.stop(signal.SIGTERM)
+
+
+def test_graceful_shutdown_suite() -> None:
+    log("Suite 7: Graceful SIGINT/SIGTERM draining in-flight H1 & H2 requests and idle keep-alive sockets")
+
+    # 7a. SIGINT while an H1 /slow request is in-flight + an idle keep-alive socket is open.
+    srv1 = RunningServer(BIN_ASAN, "--port", "0", "--max-jobs", "8")
+    idle_sock = socket.create_connection(("127.0.0.1", srv1.port), timeout=5)
+    # Prime idle keep-alive connection.
+    idle_sock.sendall(b"GET / HTTP/1.1\r\nHost: idle\r\n\r\n")
+    assert b"200 OK" in idle_sock.recv(1024)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(
+            curl_request,
+            f"http://127.0.0.1:{srv1.port}/slow?ms=250",
+            extra_args=["--http1.1"],
+        )
+        time.sleep(0.05)
+        srv1.proc.send_signal(signal.SIGINT)
+        code, ver, _, body = fut.result(timeout=5)
+        assert code == 200 and ver == "1.1" and b"slept=250" in body, (code, body)
+
+    idle_sock.close()
+    srv1.stop(signal.SIGINT)
+
+    # 7b. SIGTERM while an H2 (TLS ALPN) /slow request is in-flight!
+    srv2 = RunningServer(
+        BIN_ASAN, "--port", "0", "--cert", str(CERT_FILE), "--key", str(KEY_FILE), "--max-jobs", "8"
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(
+            curl_request,
+            f"https://127.0.0.1:{srv2.port}/slow?ms=250",
+            extra_args=["-k", "--http2"],
+        )
+        time.sleep(0.06)
+        srv2.proc.send_signal(signal.SIGTERM)
+        code, ver, _, body = fut.result(timeout=5)
+        assert code == 200 and ver == "2" and b"slept=250" in body, (code, ver, body)
+
+    srv2.stop(signal.SIGTERM)
+
+
+def test_optimized_smoke() -> None:
+    log("Suite 8: Optimized (-O2) binary verification across H1, h2c, and ALPN TLS")
+    srv_plain = RunningServer(BIN_OPT, "--port", "0", "--max-jobs", "32")
+    try:
+        payload = os.urandom(65536)
+        for extra, expected_ver in ((["--http1.1"], "1.1"), (["--http2-prior-knowledge"], "2")):
+            code, ver, _, body = curl_request(
+                f"http://127.0.0.1:{srv_plain.port}/echo",
+                method="POST",
+                body=payload,
+                extra_args=extra,
+            )
+            assert code == 200 and ver == expected_ver and body == payload
+    finally:
+        srv_plain.stop(signal.SIGTERM)
+
+    srv_tls = RunningServer(
+        BIN_OPT, "--port", "0", "--cert", str(CERT_FILE), "--key", str(KEY_FILE), "--max-jobs", "32"
+    )
+    try:
+        payload = os.urandom(65536)
+        for extra, expected_ver in ((["-k", "--http1.1"], "1.1"), (["-k", "--http2"], "2")):
+            code, ver, _, body = curl_request(
+                f"https://127.0.0.1:{srv_tls.port}/echo",
+                method="POST",
+                body=payload,
+                extra_args=extra,
+            )
+            assert code == 200 and ver == expected_ver and body == payload
+    finally:
+        srv_tls.stop(signal.SIGTERM)
+
+
+def test_tsan_concurrency_and_disconnects() -> None:
+    log("Suite 9: ThreadSanitizer concurrency, H1/h2c/TLS binary echo, disconnects & graceful stop")
+    srv = RunningServer(
+        BIN_TSAN, "--port", "0",
+        "--cert", str(CERT_FILE), "--key", str(KEY_FILE),
+        "--max-jobs", "8",
+    )
+    try:
+        payload = os.urandom(65536) + b"\x00\xff\x00"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            futs = [
+                ex.submit(
+                    curl_request,
+                    f"https://127.0.0.1:{srv.port}/echo?i={i}",
+                    method="POST",
+                    body=payload,
+                    extra_args=["-k", "--http2" if i % 2 == 0 else "--http1.1"],
+                )
+                for i in range(12)
+            ]
+            for f in futs:
+                code, _, _, body = f.result(timeout=10)
+                assert code == 200 and body == payload
+
+        # Concurrent mid-job disconnects under TSan.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.set_alpn_protocols(["http/1.1"])
+        for _ in range(4):
+            raw = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+            ts = ctx.wrap_socket(raw, server_hostname="localhost")
+            set_rst_linger(ts)
+            ts.sendall(b"GET /slow?ms=100 HTTP/1.1\r\nHost: tsan\r\n\r\n")
+            time.sleep(0.015)
+            ts.close()
+            raw.close()
+        time.sleep(0.2)
+    finally:
+        srv.stop(signal.SIGTERM)
+
+
+def test_macos_leaks() -> None:
+    if sys.platform != "darwin" or subprocess.run(["which", "leaks"], capture_output=True).returncode != 0:
+        return
+    log("Suite 10: macOS leaks --atExit zero-leak check (plaintext H1+h2c & TLS H1+H2)")
+
+    def run_case(extra_args: list[str], use_tls: bool) -> None:
+        cmd = ["leaks", "--atExit", "--", str(BIN_OPT), "--port", "0", "--max-jobs", "16", *extra_args]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert proc.stdout is not None
+        line = proc.stdout.readline().decode("ascii").strip()
+        assert line.startswith("LISTEN "), line
+        port = int(line.split()[1])
+        payload = os.urandom(65536) + b"\x00\xff\x00"
+
+        if not use_tls:
+            for extra in (["--http1.1"], ["--http2-prior-knowledge"]):
+                code, _, _, body = curl_request(
+                    f"http://127.0.0.1:{port}/echo", method="POST", body=payload, extra_args=extra
+                )
+                assert code == 200 and body == payload
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            set_rst_linger(s)
+            s.sendall(b"GET /slow?ms=100 HTTP/1.1\r\nHost: lk\r\n\r\n")
+            time.sleep(0.02)
+            s.close()
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            set_rst_linger(s)
+            s.sendall(b"GET /large?bytes=1048576 HTTP/1.1\r\nHost: lk\r\n\r\n")
+            _ = s.recv(4096)
+            s.close()
+        else:
+            for extra in (["-k", "--http1.1"], ["-k", "--http2"]):
+                code, _, _, body = curl_request(
+                    f"https://127.0.0.1:{port}/echo", method="POST", body=payload, extra_args=extra
+                )
+                assert code == 200 and body == payload
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+            ts = ctx.wrap_socket(raw, server_hostname="localhost")
+            set_rst_linger(ts)
+            ts.sendall(b"GET /slow?ms=100 HTTP/1.1\r\nHost: lk\r\n\r\n")
+            time.sleep(0.02)
+            ts.close()
+            raw.close()
+
+        time.sleep(0.2)
+        subprocess.run(["pkill", "-TERM", "-P", str(proc.pid)], check=False)
+        out, err = proc.communicate(timeout=10)
+        text = out.decode("utf-8", "replace") + err.decode("utf-8", "replace")
+        assert proc.returncode == 0, text
+        assert "0 leaks for 0 total leaked bytes" in text, text
+
+    run_case(["--max-body", "300000"], use_tls=False)
+    run_case(["--cert", str(CERT_FILE), "--key", str(KEY_FILE), "--max-body", "300000"], use_tls=True)
+
+
+def main() -> int:
+    t_start = time.monotonic()
+    build_binaries()
+    generate_tls_cert()
+    test_config_validation()
+    test_h1_suite()
+    test_h2c_suite()
+    test_tls_alpn_suite()
+    test_bounded_jobs_and_connections()
+    test_disconnect_and_lifetime_stress()
+    test_graceful_shutdown_suite()
+    test_optimized_smoke()
+    test_tsan_concurrency_and_disconnects()
+    test_macos_leaks()
+    log(f"ALL 10 E2E SUITES PASSED in {time.monotonic() - t_start:.2f}s!")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,52 @@
+{
+  "arm64mac": {
+    "roc": [
+      "https://github.com/roc-lang/roc/releases/download/0.1.0/roc-macos_apple_silicon-0.1.0.tar.gz",
+      "6143ed7eb2b5bebaefa6c4b48f97dede0e97644d4fde076b6258076cbecfc504"
+    ],
+    "zig": [
+      "https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz",
+      "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
+    ]
+  },
+  "x64mac": {
+    "roc": [
+      "https://github.com/roc-lang/roc/releases/download/0.1.0/roc-macos_x86_64-0.1.0.tar.gz",
+      "12ac24a0eea147134d74b060746388e7f1981db996c2fbeb47c21f2fafd9ca45"
+    ],
+    "zig": [
+      "https://ziglang.org/download/0.17.1/zig-x86_64-macos-0.17.1.tar.xz",
+      "9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7"
+    ]
+  },
+  "arm64linux": {
+    "roc": [
+      "https://github.com/roc-lang/roc/releases/download/0.1.0/roc-linux_arm64-0.1.0.tar.gz",
+      "635c38a0128fdc77cfe4f225ecd2e213e24f04fe65e3ccbafea5ca20e041d01f"
+    ],
+    "zig": [
+      "https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz",
+      "a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"
+    ]
+  },
+  "x64linux": {
+    "roc": [
+      "https://github.com/roc-lang/roc/releases/download/0.1.0/roc-linux_x86_64-0.1.0.tar.gz",
+      "40f3e43f762dbf18597201739a6f645badcd05edbf9ea353805c5453a9336cfd"
+    ],
+    "zig": [
+      "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz",
+      "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+    ]
+  },
+  "x64win": {
+    "roc": [
+      "https://github.com/roc-lang/roc/releases/download/0.1.0/roc-windows_x86_64-0.1.0.zip",
+      "32ec57fc3a22303877043b6e0a8a45d10700624abb8ff3ddee180cb176d259ae"
+    ],
+    "zig": [
+      "https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip",
+      "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e"
+    ]
+  }
+}
