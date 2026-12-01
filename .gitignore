@@ -1,0 +1,10 @@
+.zig-cache/
+zig-cache/
+zig-out/
+.build/
+.roc/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+platform/targets/
