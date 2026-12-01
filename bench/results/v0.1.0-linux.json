@@ -1,0 +1,1506 @@
+{
+  "revision": "922a2000d3c3835af3ddbdbdd069576362348ea1",
+  "workload_run": "https://github.com/tzekid/roc-web-framework/actions/runs/46566445746",
+  "capacity_run": "https://github.com/tzekid/roc-web-framework/actions/runs/46566446233",
+  "release_stretch_evaluation": {
+    "interactive_target_ms": 25,
+    "interactive_p99_ms": 156.212,
+    "delivery_target_ms": 50,
+    "delivery_p99_ms": 51.965,
+    "note": "The original harness populated unrealized_targets for throughput and delivery integrity. This evaluation applies the two planning latency thresholds to its measured p99 values."
+  },
+  "workloads": {
+    "analytics-stretch": {
+      "coalescing": {
+        "average_revisions_per_frame": 1.714,
+        "coalesced_frame_ratio": 0.56,
+        "coalesced_frames": 588000,
+        "description": "Stream-side coalescing when a woken SSE stream pulls multiple newly committed _rf_events rows in one db.events query and emits a single SSE update frame carrying all covered revision IDs.",
+        "max_revisions_per_frame": 13,
+        "uncoalesced_frames": 462000
+      },
+      "config": {
+        "batch_size": 250,
+        "drain_seconds": 15,
+        "offered_batch_rate": 40,
+        "offered_interactive_rps": 20,
+        "offered_logical_rate": 10000,
+        "seconds": 15,
+        "server_db_max_readers": 16,
+        "server_max_connections": 276,
+        "server_max_jobs": 64,
+        "server_max_streams": 2256,
+        "sse_mode": "h2",
+        "sse_tcp_connections": 20,
+        "streams": 2000,
+        "streams_per_conn": 100
+      },
+      "durable_events": {
+        "baseline_revision": 4,
+        "description": "Durable _rf_events rows committed atomically with ingest batches (1 durable rollup event per batch) and interactive commands (1 durable event per command).",
+        "durable_events_per_sec": 59.997,
+        "final_committed_revision": 904,
+        "logical_events_per_batch_event": 250,
+        "total_committed": 900
+      },
+      "errors_and_gaps": {
+        "ingest_errors": 0,
+        "interactive_errors": 0,
+        "sqlite_durability_verified": true,
+        "sse_connect_errors": 0,
+        "sse_duplicate_or_out_of_order": 0,
+        "sse_gap_events": 0,
+        "sse_incomplete_streams": 0,
+        "sse_parse_errors": 0,
+        "sse_reset_events": 0,
+        "sse_stream_errors": 0,
+        "sse_unexplained_revision_gaps": 0,
+        "unmatched_sse_revisions": 0
+      },
+      "fanout": {
+        "caught_up_streams": 2000,
+        "connected_streams": 2000,
+        "description": "Wire-level SSE fan-out across concurrent durable streams versus durable-event and logical-event fan-out represented by those frames.",
+        "durable_event_deliveries_per_sec": 119673.573,
+        "durable_event_deliveries_total": 1800000,
+        "incomplete_streams": 0,
+        "logical_event_fanout_per_sec": 19945595.495,
+        "logical_event_fanout_total": 300000000,
+        "sse_frames_delivered_total": 1050000,
+        "sse_frames_per_sec": 69809.584,
+        "sse_mode": "h2",
+        "sse_tcp_connections": 20,
+        "sse_wire_bytes_total": 419230000,
+        "sse_wire_mb_per_sec": 26.581,
+        "survived_streams": 2000,
+        "target_streams": 2000
+      },
+      "host": {
+        "arch": "amd64",
+        "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+        "generator_cpu_pinned": false,
+        "generator_cpus_allowed_list": "0-3",
+        "kernel_release": "7.0.0-1020-azure",
+        "os": "linux",
+        "runtime_cpus": 4,
+        "server_cpu_pin": {
+          "requested": "none",
+          "applied": false,
+          "cpu": null,
+          "cpus_allowed_list": "0-3",
+          "method": "unpinned"
+        }
+      },
+      "interactive_commands": {
+        "achieved_rps": 19.999,
+        "command_latency_ms": {
+          "count": 300,
+          "max_ms": 277.166,
+          "p50_ms": 5.912,
+          "p95_ms": 24.09,
+          "p999_ms": 227.219,
+          "p99_ms": 156.212
+        },
+        "committed_total": 300,
+        "description": "Interactive console mutations committed via higher-priority Db.command! urgent writer lane alongside Db.ingest!.",
+        "errors": 0,
+        "expected_sqlite_commands": 302,
+        "http_ok": 300,
+        "offered_rps": 20,
+        "offered_total": 300,
+        "status_counts": {
+          "200": 300
+        },
+        "verified_sqlite_commands": 302
+      },
+      "logical_throughput": {
+        "achieved_ingest_batches_per_sec": 39.998,
+        "achieved_logical_events_per_sec": 9999.553,
+        "batch_size": 250,
+        "description": "Logical analytics events durably inserted as individual SQLite rows via bounded batch Db.ingest! transactions.",
+        "expected_sqlite_event_rows": 150020,
+        "ingest_batch_latency_ms": {
+          "count": 600,
+          "max_ms": 278.494,
+          "p50_ms": 7.938,
+          "p95_ms": 26.562,
+          "p999_ms": 278.378,
+          "p99_ms": 208.253
+        },
+        "ingest_batches_committed": 600,
+        "ingest_batches_offered": 600,
+        "ingest_errors": 0,
+        "ingest_http_ok": 600,
+        "ingest_status_counts": {
+          "200": 600
+        },
+        "logical_events_committed": 150000,
+        "offered_ingest_batches_per_sec": 40,
+        "offered_logical_events_per_sec": 10000,
+        "sqlite_durability_verified": true,
+        "verified_sqlite_batches": 602,
+        "verified_sqlite_event_rows": 150020
+      },
+      "loopback_only": "127.0.0.1",
+      "profile": "analytics stretch workload: bounded batch Db.ingest! + interactive Db.command! + durable SSE console fan-out (FULL SQLite durability, shared-non-personal-cached)",
+      "projection_mode": "shared-non-personal-cached",
+      "receipt_latency": {
+        "commit_to_client_all_ms": {
+          "count": 1800000,
+          "max_ms": 105.384,
+          "p50_ms": 26.636,
+          "p95_ms": 43.04,
+          "p999_ms": 83.658,
+          "p99_ms": 51.965
+        },
+        "commit_to_client_ingest_ms": {
+          "count": 1200000,
+          "max_ms": 89.737,
+          "p50_ms": 26.79,
+          "p95_ms": 42.903,
+          "p999_ms": 66,
+          "p99_ms": 51.009
+        },
+        "commit_to_client_interactive_ms": {
+          "count": 600000,
+          "max_ms": 105.384,
+          "p50_ms": 26.276,
+          "p95_ms": 43.349,
+          "p999_ms": 97.546,
+          "p99_ms": 53.509
+        },
+        "description": "commit_to_client_* measures exact post-commit unix_nanos to client SSE frame receipt for EVERY (stream, revision) delivery even when coalesced; durable_created_to_client_* measures directly from _rf_events.created_at embedded in each SSE frame (oldest and newest event in frame).",
+        "durable_created_to_client_newest_ms": {
+          "count": 1050000,
+          "max_ms": 113.61,
+          "p50_ms": 27.78,
+          "p95_ms": 43.31,
+          "p999_ms": 99.655,
+          "p99_ms": 50.65
+        },
+        "durable_created_to_client_oldest_ms": {
+          "count": 1050000,
+          "max_ms": 312.277,
+          "p50_ms": 32.77,
+          "p95_ms": 49.221,
+          "p999_ms": 297.16,
+          "p99_ms": 63.392
+        }
+      },
+      "server": {
+        "exit_code": 0,
+        "feed_cache": {
+          "bypasses": 0,
+          "bytes": 355034,
+          "commit_gen": 905,
+          "entries": 512,
+          "evictions": 13,
+          "hits": 1054294,
+          "inflight": 0,
+          "invalidation_gen": 1,
+          "invalidations": 0,
+          "max_bytes": 4194304,
+          "max_entries": 512,
+          "misses": 528,
+          "singleflight_hits": 2545,
+          "singleflight_waits": 2545,
+          "stale_discards": 0,
+          "stores": 528
+        },
+        "max_rss_kib": 24088,
+        "sys_cpu_seconds": 8.785,
+        "transport_metrics": {
+          "roc_web_representation_bytes_total": 199927,
+          "roc_web_transport_connections_high_water": 39,
+          "roc_web_transport_handler_jobs_admitted_total": 2907,
+          "roc_web_transport_jobs_high_water": 64,
+          "roc_web_transport_late_completions_total": 0,
+          "roc_web_transport_pull_jobs_admitted_total": 1621205,
+          "roc_web_transport_pull_queue_high_water": 2000,
+          "roc_web_transport_revision_heartbeats_total": 0,
+          "roc_web_transport_revision_immediate_rewakes_total": 520682,
+          "roc_web_transport_revision_waiters_high_water": 2000,
+          "roc_web_transport_revision_wakes_total": 46523,
+          "roc_web_transport_streams_canceled_total": 0,
+          "roc_web_transport_streams_high_water": 2000
+        },
+        "user_cpu_seconds": 20.553
+      },
+      "shared_projection_requested": true,
+      "sqlite_synchronous": "FULL",
+      "sqlite_synchronous_configurable": true,
+      "sqlite_synchronous_env": "ROC_WEB_DB_SYNCHRONOUS=FULL",
+      "sqlite_synchronous_pragma_value": 2,
+      "sqlite_synchronous_verified_by_writer": true,
+      "timing": {
+        "drain_elapsed_seconds": 0.04,
+        "sse_ramp_seconds": 0.132,
+        "total_stream_seconds": 15.041,
+        "write_elapsed_seconds": 15.001
+      },
+      "unrealized_targets": []
+    },
+    "approvals-1vcpu-FULL": {
+      "achieved_rps": 499.9982806559123,
+      "all": {
+        "p50_ms": 0.842522,
+        "p95_ms": 1.396732,
+        "p999_ms": 2.11963,
+        "p99_ms": 1.607268
+      },
+      "arch": "amd64",
+      "cpu_model": "Intel(R) Xeon(R) 6975P-C",
+      "elapsed_seconds": 20.000068774,
+      "errors": 0,
+      "generator_cpu_pinned": false,
+      "generator_cpus_allowed_list": "0-3",
+      "kernel_release": "7.0.0-1018-aws",
+      "loopback_only": "127.0.0.1",
+      "offered_rps": 500,
+      "os": "linux",
+      "profile": "approval queue, 90% HTML reads and 10% authenticated multipart writes, FULL SQLite durability, 100 warm rows",
+      "read_count": 9000,
+      "read_errors": 0,
+      "reads": {
+        "p50_ms": 0.810849,
+        "p95_ms": 1.302867,
+        "p999_ms": 1.816409,
+        "p99_ms": 1.463336
+      },
+      "requests": 10000,
+      "runtime_cpus": 4,
+      "seconds": 20,
+      "server": {
+        "cpu_utilization_of_one_vcpu": 0.10480943959178007,
+        "exit_code": 0,
+        "max_rss_kib": 15332,
+        "sys_cpu_seconds": 0.439395,
+        "user_cpu_seconds": 1.656801
+      },
+      "server_cpu_pin": {
+        "requested": "auto",
+        "applied": true,
+        "cpu": 0,
+        "cpus_allowed_list": "0",
+        "method": "taskset"
+      },
+      "sqlite_synchronous": "FULL",
+      "sqlite_synchronous_configurable": true,
+      "sqlite_synchronous_env": "ROC_WEB_DB_SYNCHRONOUS=FULL",
+      "sqlite_synchronous_pragma_value": 2,
+      "sqlite_synchronous_verified_by_writer": true,
+      "status_counts": {
+        "200": 9000,
+        "303": 1000
+      },
+      "worker_override": "",
+      "write_count": 1000,
+      "write_errors": 0,
+      "writer_and_admission_metrics": [
+        "roc_web_transport_jobs_active 1",
+        "roc_web_transport_jobs_high_water 2",
+        "roc_web_writer_completed_total{lane=\"interactive\"} 1100",
+        "roc_web_writer_rejected_total{lane=\"interactive\"} 0",
+        "roc_web_writer_queue_depth{lane=\"interactive\"} 0",
+        "roc_web_writer_queue_high_water{lane=\"interactive\"} 1",
+        "roc_web_writer_wait_nanoseconds_total{lane=\"interactive\"} 8238647",
+        "roc_web_writer_wait_nanoseconds_max{lane=\"interactive\"} 31733",
+        "roc_web_writer_work_nanoseconds_total{lane=\"interactive\"} 472914524",
+        "roc_web_writer_work_nanoseconds_max{lane=\"interactive\"} 3601529",
+        "roc_web_writer_completed_total{lane=\"ingest\"} 0",
+        "roc_web_writer_rejected_total{lane=\"ingest\"} 0",
+        "roc_web_writer_queue_depth{lane=\"ingest\"} 0",
+        "roc_web_writer_queue_high_water{lane=\"ingest\"} 0",
+        "roc_web_writer_wait_nanoseconds_total{lane=\"ingest\"} 0",
+        "roc_web_writer_wait_nanoseconds_max{lane=\"ingest\"} 0",
+        "roc_web_writer_work_nanoseconds_total{lane=\"ingest\"} 0",
+        "roc_web_writer_work_nanoseconds_max{lane=\"ingest\"} 0"
+      ],
+      "writes": {
+        "p50_ms": 1.208993,
+        "p95_ms": 1.678474,
+        "p999_ms": 3.254474,
+        "p99_ms": 1.963285
+      }
+    },
+    "approvals-1vcpu-NORMAL": {
+      "achieved_rps": 499.99814088191266,
+      "all": {
+        "p50_ms": 0.790414,
+        "p95_ms": 1.288464,
+        "p999_ms": 1.555572,
+        "p99_ms": 1.400799
+      },
+      "arch": "amd64",
+      "cpu_model": "Intel(R) Xeon(R) 6975P-C",
+      "elapsed_seconds": 20.000074365,
+      "errors": 0,
+      "generator_cpu_pinned": false,
+      "generator_cpus_allowed_list": "0-3",
+      "kernel_release": "7.0.0-1018-aws",
+      "loopback_only": "127.0.0.1",
+      "offered_rps": 500,
+      "os": "linux",
+      "profile": "approval queue, 90% HTML reads and 10% authenticated multipart writes, NORMAL SQLite durability, 100 warm rows",
+      "read_count": 9000,
+      "read_errors": 0,
+      "reads": {
+        "p50_ms": 0.783812,
+        "p95_ms": 1.282872,
+        "p999_ms": 1.490275,
+        "p99_ms": 1.390121
+      },
+      "requests": 10000,
+      "runtime_cpus": 4,
+      "seconds": 20,
+      "server": {
+        "cpu_utilization_of_one_vcpu": 0.09641799149380313,
+        "exit_code": 0,
+        "max_rss_kib": 15156,
+        "sys_cpu_seconds": 0.355033,
+        "user_cpu_seconds": 1.573334
+      },
+      "server_cpu_pin": {
+        "requested": "auto",
+        "applied": true,
+        "cpu": 0,
+        "cpus_allowed_list": "0",
+        "method": "taskset"
+      },
+      "sqlite_synchronous": "NORMAL",
+      "sqlite_synchronous_configurable": true,
+      "sqlite_synchronous_env": "ROC_WEB_DB_SYNCHRONOUS=NORMAL",
+      "sqlite_synchronous_pragma_value": 1,
+      "sqlite_synchronous_verified_by_writer": true,
+      "status_counts": {
+        "200": 9000,
+        "303": 1000
+      },
+      "worker_override": "",
+      "write_count": 1000,
+      "write_errors": 0,
+      "writer_and_admission_metrics": [
+        "roc_web_transport_jobs_active 1",
+        "roc_web_transport_jobs_high_water 2",
+        "roc_web_writer_completed_total{lane=\"interactive\"} 1100",
+        "roc_web_writer_rejected_total{lane=\"interactive\"} 0",
+        "roc_web_writer_queue_depth{lane=\"interactive\"} 0",
+        "roc_web_writer_queue_high_water{lane=\"interactive\"} 1",
+        "roc_web_writer_wait_nanoseconds_total{lane=\"interactive\"} 7764631",
+        "roc_web_writer_wait_nanoseconds_max{lane=\"interactive\"} 49419",
+        "roc_web_writer_work_nanoseconds_total{lane=\"interactive\"} 163505683",
+        "roc_web_writer_work_nanoseconds_max{lane=\"interactive\"} 914937",
+        "roc_web_writer_completed_total{lane=\"ingest\"} 0",
+        "roc_web_writer_rejected_total{lane=\"ingest\"} 0",
+        "roc_web_writer_queue_depth{lane=\"ingest\"} 0",
+        "roc_web_writer_queue_high_water{lane=\"ingest\"} 0",
+        "roc_web_writer_wait_nanoseconds_total{lane=\"ingest\"} 0",
+        "roc_web_writer_wait_nanoseconds_max{lane=\"ingest\"} 0",
+        "roc_web_writer_work_nanoseconds_total{lane=\"ingest\"} 0",
+        "roc_web_writer_work_nanoseconds_max{lane=\"ingest\"} 0"
+      ],
+      "writes": {
+        "p50_ms": 0.839773,
+        "p95_ms": 1.331048,
+        "p999_ms": 1.677087,
+        "p99_ms": 1.472091
+      }
+    }
+  },
+  "capacity": {
+    "h1-tls-10000": {
+      "fixture": "bench/idle/main.roc",
+      "kind": "H1 keep-alive",
+      "streams_or_connections": 10000,
+      "tls_connections": 10000,
+      "host": {
+        "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.33,
+        "rlimit_nofile_soft": 65536,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "ramp_seconds": 6.894,
+      "recovery_seconds_including_quiet": 3.561,
+      "hold_seconds": 2.0128659230000068,
+      "baseline": {
+        "rss_kib": 11300,
+        "fds": 12,
+        "memory": {
+          "server_kib": {
+            "Rss": 11300,
+            "Pss": 9474,
+            "Private_Clean": 20,
+            "Private_Dirty": 9396
+          },
+          "server_status_kib": {
+            "VmSize": 180032,
+            "VmHWM": 11300,
+            "VmStk": 136
+          },
+          "host_kib_includes_load_generator": {
+            "MemAvailable": 15186356,
+            "Slab": 116636,
+            "SReclaimable": 41996,
+            "SUnreclaim": 74640,
+            "KernelStack": 4744
+          },
+          "cgroup_bytes_includes_load_generator": {
+            "kernel": 86904832,
+            "kernel_stack": 2342912,
+            "sock": 12288,
+            "slab": 41235112
+          }
+        },
+        "cpu_seconds": 0.0
+      },
+      "end_of_ramp": {
+        "rss_kib": 292192,
+        "fds": 10012,
+        "memory": {
+          "server_kib": {
+            "Rss": 292192,
+            "Pss": 290366,
+            "Private_Clean": 8,
+            "Private_Dirty": 290300
+          },
+          "server_status_kib": {
+            "VmSize": 983936,
+            "VmHWM": 292192,
+            "VmStk": 136
+          },
+          "host_kib_includes_load_generator": {
+            "MemAvailable": 11828908,
+            "Slab": 213512,
+            "SReclaimable": 71256,
+            "SUnreclaim": 142256,
+            "KernelStack": 4816
+          },
+          "cgroup_bytes_includes_load_generator": {
+            "kernel": 183717888,
+            "kernel_stack": 2342912,
+            "sock": 8192,
+            "slab": 131440584
+          }
+        },
+        "cpu_seconds": 4.98
+      },
+      "peak": {
+        "rss_kib": 292192,
+        "fds": 10012,
+        "memory": {
+          "server_kib": {
+            "Rss": 292192,
+            "Pss": 290366,
+            "Private_Clean": 8,
+            "Private_Dirty": 290300
+          },
+          "server_status_kib": {
+            "VmSize": 983936,
+            "VmHWM": 292192,
+            "VmStk": 136
+          },
+          "host_kib_includes_load_generator": {
+            "MemAvailable": 11828840,
+            "Slab": 213824,
+            "SReclaimable": 71372,
+            "SUnreclaim": 142452,
+            "KernelStack": 4800
+          },
+          "cgroup_bytes_includes_load_generator": {
+            "kernel": 183689216,
+            "kernel_stack": 2326528,
+            "sock": 8192,
+            "slab": 131426856
+          }
+        },
+        "cpu_seconds": 4.98
+      },
+      "after_close": {
+        "rss_kib": 14648,
+        "fds": 12,
+        "memory": {
+          "server_kib": {
+            "Rss": 14648,
+            "Pss": 12701,
+            "Private_Clean": 8,
+            "Private_Dirty": 12628
+          },
+          "server_status_kib": {
+            "VmSize": 1000292,
+            "VmHWM": 292104,
+            "VmStk": 136
+          },
+          "host_kib_includes_load_generator": {
+            "MemAvailable": 11896456,
+            "Slab": 134976,
+            "SReclaimable": 51396,
+            "SUnreclaim": 83580,
+            "KernelStack": 4816
+          },
+          "cgroup_bytes_includes_load_generator": {
+            "kernel": 102547456,
+            "kernel_stack": 2342912,
+            "sock": 8192,
+            "slab": 50487768
+          }
+        },
+        "cpu_seconds": 5.16
+      },
+      "reconnect_verified": true,
+      "shutdown_exit_code": 0
+    },
+    "h2-tls-100000": {
+      "fixture": "bench/idle/main.roc",
+      "kind": "H2 SSE",
+      "streams_or_connections": 100000,
+      "tls_connections": 1000,
+      "host": {
+        "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.33,
+        "rlimit_nofile_soft": 65536,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "ramp_seconds": 2.866,
+      "recovery_seconds_including_quiet": 3.251,
+      "hold_seconds": 2.005007441999993,
+      "baseline": {
+        "rss_kib": 11396,
+        "fds": 12,
+        "memory": {
+          "server_kib": {
+            "Rss": 11396,
+            "Pss": 9570,
+            "Private_Clean": 20,
+            "Private_Dirty": 9492
+          },
+          "server_status_kib": {
+            "VmSize": 180032,
+            "VmHWM": 11396,
+            "VmStk": 136
+          },
+          "host_kib_includes_load_generator": {
+            "MemAvailable": 15200812,
+            "Slab": 116184,
+            "SReclaimable": 41848,
+            "SUnreclaim": 74336,
+            "KernelStack": 4776
+          },
+          "cgroup_bytes_includes_load_generator": {
+            "kernel": 86908928,
+            "kernel_stack": 2359296,
+            "sock": 12288,
+            "slab": 41258320
+          }
+        },
+        "cpu_seconds": 0.0
+      },
+      "end_of_ramp": {
+        "rss_kib": 196940,
+        "fds": 1012,
+        "memory": {
+          "server_kib": {
+            "Rss": 196940,
+            "Pss": 195114,
+            "Private_Clean": 8,
+            "Private_Dirty": 195048
+          },
+          "server_status_kib": {
+            "VmSize": 866704,
+            "VmHWM": 196940,
+            "VmStk": 136
+          },
+          "host_kib_includes_load_generator": {
+            "MemAvailable": 14770604,
+            "Slab": 125616,
+            "SReclaimable": 44680,
+            "SUnreclaim": 80936,
+            "KernelStack": 4864
+          },
+          "cgroup_bytes_includes_load_generator": {
+            "kernel": 96903168,
+            "kernel_stack": 2375680,
+            "sock": 61440,
+            "slab": 50267904
+          }
+        },
+        "cpu_seconds": 3.95
+      },
+      "peak": {
+        "rss_kib": 196940,
+        "fds": 1012,
+        "memory": {
+          "server_kib": {
+            "Rss": 196940,
+            "Pss": 195114,
+            "Private_Clean": 8,
+            "Private_Dirty": 195048
+          },
+          "server_status_kib": {
+            "VmSize": 866704,
+            "VmHWM": 196940,
+            "VmStk": 136
+          },
+          "host_kib_includes_load_generator": {
+            "MemAvailable": 14770572,
+            "Slab": 125800,
+            "SReclaimable": 44740,
+            "SUnreclaim": 81060,
+            "KernelStack": 4864
+          },
+          "cgroup_bytes_includes_load_generator": {
+            "kernel": 96911360,
+            "kernel_stack": 2375680,
+            "sock": 4096,
+            "slab": 50289872
+          }
+        },
+        "cpu_seconds": 3.97
+      },
+      "after_close": {
+        "rss_kib": 14328,
+        "fds": 12,
+        "memory": {
+          "server_kib": {
+            "Rss": 14328,
+            "Pss": 12381,
+            "Private_Clean": 8,
+            "Private_Dirty": 12308
+          },
+          "server_status_kib": {
+            "VmSize": 882936,
+            "VmHWM": 196780,
+            "VmStk": 136
+          },
+          "host_kib_includes_load_generator": {
+            "MemAvailable": 14896576,
+            "Slab": 119812,
+            "SReclaimable": 43424,
+            "SUnreclaim": 76388,
+            "KernelStack": 4848
+          },
+          "cgroup_bytes_includes_load_generator": {
+            "kernel": 88690688,
+            "kernel_stack": 2359296,
+            "sock": 4096,
+            "slab": 42175640
+          }
+        },
+        "cpu_seconds": 4.21
+      },
+      "reconnect_verified": true,
+      "shutdown_exit_code": 0
+    },
+    "keepalive-10000": {
+      "binary": "bench/idle/main.roc",
+      "binary_bytes": 13945176,
+      "loopback_only": "127.0.0.1",
+      "host_limits": {
+        "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.61,
+        "rlimit_nofile_soft": 1048576,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "declared_budgets": {
+        "keepalive": 10000,
+        "sse": 0,
+        "sse_mode": "h1",
+        "max_jobs": 256
+      },
+      "keepalive": {
+        "budget": 10000,
+        "achieved": 10000,
+        "still_alive_after_hold": 10000,
+        "failed": 0,
+        "ramp_seconds": 0.638,
+        "idle_hold": {
+          "seconds": 2.0001,
+          "server_cpu_percent_one_core": 0.0
+        },
+        "drain_and_quiet_seconds": 3.123,
+        "fresh_connection_probe_ms": [
+          0.487,
+          0.262,
+          0.197
+        ],
+        "memory": {
+          "baseline": {
+            "server_kib": {
+              "Rss": 7304,
+              "Pss": 5540,
+              "Private_Clean": 20,
+              "Private_Dirty": 5468
+            },
+            "server_status_kib": {
+              "VmSize": 228520,
+              "VmHWM": 7304,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 15348420,
+              "Slab": 119200,
+              "SReclaimable": 43544,
+              "SUnreclaim": 75656,
+              "KernelStack": 4440
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 91541504,
+              "kernel_stack": 2392064,
+              "sock": 8192,
+              "slab": 45605384
+            }
+          },
+          "peak": {
+            "server_kib": {
+              "Rss": 23072,
+              "Pss": 21308,
+              "Private_Clean": 8,
+              "Private_Dirty": 21248
+            },
+            "server_status_kib": {
+              "VmSize": 703044,
+              "VmHWM": 23072,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 15289324,
+              "Slab": 204020,
+              "SReclaimable": 64184,
+              "SUnreclaim": 139836,
+              "KernelStack": 4496
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 170229760,
+              "kernel_stack": 2392064,
+              "sock": 8192,
+              "slab": 124284432
+            }
+          },
+          "after_close": {
+            "server_kib": {
+              "Rss": 8048,
+              "Pss": 6162,
+              "Private_Clean": 8,
+              "Private_Dirty": 6096
+            },
+            "server_status_kib": {
+              "VmSize": 719240,
+              "VmHWM": 22928,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 15327288,
+              "Slab": 134784,
+              "SReclaimable": 53036,
+              "SUnreclaim": 81748,
+              "KernelStack": 4448
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 100663296,
+              "kernel_stack": 2342912,
+              "sock": 8192,
+              "slab": 54799456
+            }
+          }
+        },
+        "baseline_rss_kib": 7304,
+        "peak_rss_kib": 23072,
+        "recovered_rss_kib": 8048,
+        "kib_per_connection": 1.58,
+        "baseline_fds": 12,
+        "peak_fds": 10012,
+        "recovered_fds": 12,
+        "probe_ok": 20,
+        "probe_p50_ms": 0.19,
+        "probe_p95_ms": 0.243,
+        "probe_p99_ms": 0.575,
+        "post_recovery_probe_ok": 3,
+        "shutdown_exit_code": 0,
+        "qualified": true
+      },
+      "sse": null
+    },
+    "keepalive-100000": {
+      "binary": "bench/idle/main.roc",
+      "binary_bytes": 13945176,
+      "loopback_only": "127.0.0.1",
+      "host_limits": {
+        "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.61,
+        "rlimit_nofile_soft": 1048576,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "declared_budgets": {
+        "keepalive": 100000,
+        "sse": 0,
+        "sse_mode": "h1",
+        "max_jobs": 256
+      },
+      "keepalive": {
+        "budget": 100000,
+        "achieved": 100000,
+        "still_alive_after_hold": 100000,
+        "failed": 0,
+        "ramp_seconds": 5.563,
+        "idle_hold": {
+          "seconds": 2.0001,
+          "server_cpu_percent_one_core": 1.0
+        },
+        "drain_and_quiet_seconds": 4.061,
+        "fresh_connection_probe_ms": [
+          0.573,
+          0.324,
+          0.286
+        ],
+        "memory": {
+          "baseline": {
+            "server_kib": {
+              "Rss": 7508,
+              "Pss": 5739,
+              "Private_Clean": 20,
+              "Private_Dirty": 5668
+            },
+            "server_status_kib": {
+              "VmSize": 228520,
+              "VmHWM": 7508,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 15329732,
+              "Slab": 119988,
+              "SReclaimable": 43528,
+              "SUnreclaim": 76460,
+              "KernelStack": 4600
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 92454912,
+              "kernel_stack": 2506752,
+              "sock": 4096,
+              "slab": 45959960
+            }
+          },
+          "peak": {
+            "server_kib": {
+              "Rss": 164160,
+              "Pss": 162392,
+              "Private_Clean": 8,
+              "Private_Dirty": 162332
+            },
+            "server_status_kib": {
+              "VmSize": 843864,
+              "VmHWM": 164160,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 14598740,
+              "Slab": 959704,
+              "SReclaimable": 250040,
+              "SUnreclaim": 709664,
+              "KernelStack": 4448
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 868986880,
+              "kernel_stack": 2310144,
+              "sock": 8192,
+              "slab": 822670312
+            }
+          },
+          "after_close": {
+            "server_kib": {
+              "Rss": 9184,
+              "Pss": 7296,
+              "Private_Clean": 8,
+              "Private_Dirty": 7228
+            },
+            "server_status_kib": {
+              "VmSize": 860128,
+              "VmHWM": 164064,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 14860096,
+              "Slab": 251344,
+              "SReclaimable": 132880,
+              "SUnreclaim": 118464,
+              "KernelStack": 4464
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 183361536,
+              "kernel_stack": 2326528,
+              "sock": 4096,
+              "slab": 137386144
+            }
+          }
+        },
+        "baseline_rss_kib": 7508,
+        "peak_rss_kib": 164160,
+        "recovered_rss_kib": 9184,
+        "kib_per_connection": 1.57,
+        "baseline_fds": 12,
+        "peak_fds": 100012,
+        "recovered_fds": 12,
+        "probe_ok": 20,
+        "probe_p50_ms": 0.239,
+        "probe_p95_ms": 0.32,
+        "probe_p99_ms": 0.66,
+        "post_recovery_probe_ok": 3,
+        "shutdown_exit_code": 0,
+        "qualified": true
+      },
+      "sse": null
+    },
+    "keepalive-1000000": {
+      "binary": "bench/idle/main.roc",
+      "binary_bytes": 13945176,
+      "loopback_only": "127.0.0.1",
+      "host_limits": {
+        "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.33,
+        "rlimit_nofile_soft": 1048576,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "declared_budgets": {
+        "keepalive": 1000000,
+        "sse": 0,
+        "sse_mode": "h1",
+        "max_jobs": 256
+      },
+      "keepalive": {
+        "budget": 1000000,
+        "achieved": 1000000,
+        "still_alive_after_hold": 1000000,
+        "failed": 0,
+        "ramp_seconds": 36.814,
+        "idle_hold": {
+          "seconds": 2.0001,
+          "server_cpu_percent_one_core": 9.0
+        },
+        "drain_and_quiet_seconds": 12.511,
+        "fresh_connection_probe_ms": [
+          0.571,
+          0.181,
+          0.168
+        ],
+        "memory": {
+          "baseline": {
+            "server_kib": {
+              "Rss": 7536,
+              "Pss": 5771,
+              "Private_Clean": 20,
+              "Private_Dirty": 5696
+            },
+            "server_status_kib": {
+              "VmSize": 228520,
+              "VmHWM": 7536,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 15184316,
+              "Slab": 116244,
+              "SReclaimable": 41736,
+              "SUnreclaim": 74508,
+              "KernelStack": 4808
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 86970368,
+              "kernel_stack": 2375680,
+              "sock": 12288,
+              "slab": 41188312
+            }
+          },
+          "peak": {
+            "server_kib": {
+              "Rss": 1571008,
+              "Pss": 1569243,
+              "Private_Clean": 2316,
+              "Private_Dirty": 1566872
+            },
+            "server_status_kib": {
+              "VmSize": 2250732,
+              "VmHWM": 1571008,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 7179396,
+              "Slab": 8477788,
+              "SReclaimable": 2106936,
+              "SUnreclaim": 6370852,
+              "KernelStack": 4832
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 7838027776,
+              "kernel_stack": 2359296,
+              "sock": 8192,
+              "slab": 7772143096
+            }
+          },
+          "after_close": {
+            "server_kib": {
+              "Rss": 16364,
+              "Pss": 14478,
+              "Private_Clean": 2316,
+              "Private_Dirty": 12100
+            },
+            "server_status_kib": {
+              "VmSize": 2266948,
+              "VmHWM": 1570956,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 14753628,
+              "Slab": 1370412,
+              "SReclaimable": 928716,
+              "SUnreclaim": 441696,
+              "KernelStack": 4864
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 1000992768,
+              "kernel_stack": 2392064,
+              "sock": 8192,
+              "slab": 938260712
+            }
+          }
+        },
+        "baseline_rss_kib": 7536,
+        "peak_rss_kib": 1571008,
+        "recovered_rss_kib": 16364,
+        "kib_per_connection": 1.56,
+        "baseline_fds": 12,
+        "peak_fds": 1000012,
+        "recovered_fds": 12,
+        "probe_ok": 20,
+        "probe_p50_ms": 0.149,
+        "probe_p95_ms": 0.217,
+        "probe_p99_ms": 0.66,
+        "post_recovery_probe_ok": 3,
+        "shutdown_exit_code": 0,
+        "qualified": true
+      },
+      "sse": null
+    },
+    "sse-10000": {
+      "binary": "bench/idle/main.roc",
+      "binary_bytes": 13945176,
+      "loopback_only": "127.0.0.1",
+      "host_limits": {
+        "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.33,
+        "rlimit_nofile_soft": 1048576,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "declared_budgets": {
+        "keepalive": 0,
+        "sse": 10000,
+        "sse_mode": "h2",
+        "max_jobs": 256
+      },
+      "keepalive": null,
+      "sse": {
+        "mode": "h2",
+        "budget": 10000,
+        "achieved": 10000,
+        "tcp_connections": 100,
+        "failed": 0,
+        "ramp_seconds": 0.203,
+        "idle_hold": {
+          "seconds": 2.0001,
+          "server_cpu_percent_one_core": 0.0
+        },
+        "drain_and_quiet_seconds": 3.102,
+        "fresh_connection_probe_ms": [
+          0.549,
+          0.182,
+          0.138
+        ],
+        "memory": {
+          "baseline": {
+            "server_kib": {
+              "Rss": 7508,
+              "Pss": 5743,
+              "Private_Clean": 20,
+              "Private_Dirty": 5668
+            },
+            "server_status_kib": {
+              "VmSize": 228520,
+              "VmHWM": 7508,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 15189708,
+              "Slab": 116764,
+              "SReclaimable": 41948,
+              "SUnreclaim": 74816,
+              "KernelStack": 4824
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 86925312,
+              "kernel_stack": 2375680,
+              "sock": 8192,
+              "slab": 41181024
+            }
+          },
+          "peak": {
+            "server_kib": {
+              "Rss": 22920,
+              "Pss": 21155,
+              "Private_Clean": 16,
+              "Private_Dirty": 21084
+            },
+            "server_status_kib": {
+              "VmSize": 700668,
+              "VmHWM": 22920,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 15188380,
+              "Slab": 117444,
+              "SReclaimable": 42072,
+              "SUnreclaim": 75372,
+              "KernelStack": 4880
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 87715840,
+              "kernel_stack": 2392064,
+              "sock": 8192,
+              "slab": 41971272
+            }
+          },
+          "after_close": {
+            "server_kib": {
+              "Rss": 8888,
+              "Pss": 7002,
+              "Private_Clean": 16,
+              "Private_Dirty": 6924
+            },
+            "server_status_kib": {
+              "VmSize": 716904,
+              "VmHWM": 22888,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 15209796,
+              "Slab": 117572,
+              "SReclaimable": 42108,
+              "SUnreclaim": 75464,
+              "KernelStack": 4880
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 87048192,
+              "kernel_stack": 2392064,
+              "sock": 8192,
+              "slab": 41319432
+            }
+          }
+        },
+        "baseline_rss_kib": 7508,
+        "peak_rss_kib": 22920,
+        "recovered_rss_kib": 8888,
+        "kib_per_stream": 1.54,
+        "baseline_fds": 12,
+        "peak_fds": 112,
+        "recovered_fds": 12,
+        "probe_ok": 20,
+        "probe_p50_ms": 0.132,
+        "probe_p95_ms": 0.365,
+        "probe_p99_ms": 0.583,
+        "publish_fanout": null,
+        "post_recovery_probe_ok": 3,
+        "shutdown_exit_code": 0,
+        "qualified": true
+      }
+    },
+    "sse-100000": {
+      "binary": "bench/idle/main.roc",
+      "binary_bytes": 13945176,
+      "loopback_only": "127.0.0.1",
+      "host_limits": {
+        "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.61,
+        "rlimit_nofile_soft": 1048576,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "declared_budgets": {
+        "keepalive": 0,
+        "sse": 100000,
+        "sse_mode": "h2",
+        "max_jobs": 256
+      },
+      "keepalive": null,
+      "sse": {
+        "mode": "h2",
+        "budget": 100000,
+        "achieved": 100000,
+        "tcp_connections": 1000,
+        "failed": 0,
+        "ramp_seconds": 2.955,
+        "idle_hold": {
+          "seconds": 2.0001,
+          "server_cpu_percent_one_core": 1.0
+        },
+        "drain_and_quiet_seconds": 3.213,
+        "fresh_connection_probe_ms": [
+          0.506,
+          0.19,
+          0.161
+        ],
+        "memory": {
+          "baseline": {
+            "server_kib": {
+              "Rss": 7540,
+              "Pss": 5773,
+              "Private_Clean": 20,
+              "Private_Dirty": 5700
+            },
+            "server_status_kib": {
+              "VmSize": 228520,
+              "VmHWM": 7540,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 15429880,
+              "Slab": 116180,
+              "SReclaimable": 41800,
+              "SUnreclaim": 74380,
+              "KernelStack": 4360
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 91181056,
+              "kernel_stack": 2375680,
+              "sock": 4096,
+              "slab": 45361960
+            }
+          },
+          "peak": {
+            "server_kib": {
+              "Rss": 157660,
+              "Pss": 155896,
+              "Private_Clean": 8,
+              "Private_Dirty": 155832
+            },
+            "server_status_kib": {
+              "VmSize": 819812,
+              "VmHWM": 157660,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 15342896,
+              "Slab": 124388,
+              "SReclaimable": 43772,
+              "SUnreclaim": 80616,
+              "KernelStack": 4352
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 98705408,
+              "kernel_stack": 2342912,
+              "sock": 4096,
+              "slab": 52939408
+            }
+          },
+          "after_close": {
+            "server_kib": {
+              "Rss": 8964,
+              "Pss": 7078,
+              "Private_Clean": 8,
+              "Private_Dirty": 7008
+            },
+            "server_status_kib": {
+              "VmSize": 836052,
+              "VmHWM": 157736,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 15493076,
+              "Slab": 120284,
+              "SReclaimable": 43496,
+              "SUnreclaim": 76788,
+              "KernelStack": 4336
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 91779072,
+              "kernel_stack": 2326528,
+              "sock": 4096,
+              "slab": 46233416
+            }
+          }
+        },
+        "baseline_rss_kib": 7540,
+        "peak_rss_kib": 157660,
+        "recovered_rss_kib": 8964,
+        "kib_per_stream": 1.5,
+        "baseline_fds": 12,
+        "peak_fds": 1012,
+        "recovered_fds": 12,
+        "probe_ok": 20,
+        "probe_p50_ms": 0.15,
+        "probe_p95_ms": 0.222,
+        "probe_p99_ms": 0.49,
+        "publish_fanout": null,
+        "post_recovery_probe_ok": 3,
+        "shutdown_exit_code": 0,
+        "qualified": true
+      }
+    },
+    "sse-1000000": {
+      "binary": "bench/idle/main.roc",
+      "binary_bytes": 13945176,
+      "loopback_only": "127.0.0.1",
+      "host_limits": {
+        "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+        "machine": "x86_64",
+        "cpus": 4,
+        "mem_gib": 15.61,
+        "rlimit_nofile_soft": 1048576,
+        "kern_maxfilesperproc": null,
+        "ephemeral_ports": 28232,
+        "baseline_tcp_pcbcount": null
+      },
+      "declared_budgets": {
+        "keepalive": 0,
+        "sse": 1000000,
+        "sse_mode": "h2",
+        "max_jobs": 256
+      },
+      "keepalive": null,
+      "sse": {
+        "mode": "h2",
+        "budget": 1000000,
+        "achieved": 1000000,
+        "tcp_connections": 10000,
+        "failed": 0,
+        "ramp_seconds": 52.335,
+        "idle_hold": {
+          "seconds": 2.0001,
+          "server_cpu_percent_one_core": 10.5
+        },
+        "drain_and_quiet_seconds": 4.727,
+        "fresh_connection_probe_ms": [
+          0.56,
+          0.374,
+          0.337
+        ],
+        "memory": {
+          "baseline": {
+            "server_kib": {
+              "Rss": 7388,
+              "Pss": 5684,
+              "Private_Clean": 20,
+              "Private_Dirty": 5612
+            },
+            "server_status_kib": {
+              "VmSize": 228520,
+              "VmHWM": 7388,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 15471084,
+              "Slab": 109952,
+              "SReclaimable": 41436,
+              "SUnreclaim": 68516,
+              "KernelStack": 4168
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 90664960,
+              "kernel_stack": 2310144,
+              "sock": 4096,
+              "slab": 44874808
+            }
+          },
+          "peak": {
+            "server_kib": {
+              "Rss": 1502916,
+              "Pss": 1501214,
+              "Private_Clean": 2284,
+              "Private_Dirty": 1498876
+            },
+            "server_status_kib": {
+              "VmSize": 2012196,
+              "VmHWM": 1502916,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 13953816,
+              "Slab": 201808,
+              "SReclaimable": 63940,
+              "SUnreclaim": 137868,
+              "KernelStack": 4384
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 172273664,
+              "kernel_stack": 2244608,
+              "sock": 4096,
+              "slab": 123755440
+            }
+          },
+          "after_close": {
+            "server_kib": {
+              "Rss": 8916,
+              "Pss": 7093,
+              "Private_Clean": 2284,
+              "Private_Dirty": 4748
+            },
+            "server_status_kib": {
+              "VmSize": 2028440,
+              "VmHWM": 1502856,
+              "VmStk": 136
+            },
+            "host_kib_includes_load_generator": {
+              "MemAvailable": 15462544,
+              "Slab": 140524,
+              "SReclaimable": 53368,
+              "SUnreclaim": 87156,
+              "KernelStack": 4416
+            },
+            "cgroup_bytes_includes_load_generator": {
+              "kernel": 102629376,
+              "kernel_stack": 2277376,
+              "sock": 4096,
+              "slab": 56839608
+            }
+          }
+        },
+        "baseline_rss_kib": 7388,
+        "peak_rss_kib": 1502916,
+        "recovered_rss_kib": 8916,
+        "kib_per_stream": 1.5,
+        "baseline_fds": 12,
+        "peak_fds": 10012,
+        "recovered_fds": 12,
+        "probe_ok": 20,
+        "probe_p50_ms": 0.267,
+        "probe_p95_ms": 0.602,
+        "probe_p99_ms": 1.261,
+        "publish_fanout": null,
+        "post_recovery_probe_ok": 3,
+        "shutdown_exit_code": 0,
+        "qualified": true
+      }
+    }
+  }
+}

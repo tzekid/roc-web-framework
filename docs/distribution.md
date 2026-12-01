@@ -74,15 +74,16 @@ Packagers and installers both enforce strict hygiene and reject any bundle conta
 
 ## Target Matrix & Qualification Rules
 
-| Target | Roc Target | Zig Link Target | Format / Arch | Status |
-|---|---|---|---|---|
-| `arm64mac` | `arm64mac` | `aarch64-macos` | `macho64` / `arm64` | Qualified & verified locally on Apple Silicon + CI (`macos-15`) |
-| `x64mac` | `x64mac` | `x86_64-macos` | `macho64` / `x86_64` | CI qualification target (`macos-15-intel`) |
-| `x64musl` | `x64musl` | `x86_64-linux-musl` | `elf64` / `x86_64` | CI qualification target (`ubuntu-24.04`) |
-| `arm64musl` | `arm64musl` | `aarch64-linux-musl` | `elf64` / `arm64` | CI qualification target (`ubuntu-24.04-arm`) |
-| `x64glibc` | `x64glibc` | `x86_64-linux-gnu.2.39` | `elf64` / `x86_64` | CI qualification target (`ubuntu-24.04`) |
-| `arm64glibc` | `arm64glibc` | `aarch64-linux-gnu.2.39` | `elf64` / `arm64` | CI qualification target (`ubuntu-24.04-arm`) |
-| `x64win` | `x64win` | `x86_64-windows-msvc` | `coff` / `x86_64` | CI qualification target (`windows-2025`) |
+| SDK target | Use on | Release qualification |
+| --- | --- | --- |
+| `arm64mac` | Apple Silicon macOS | Native macOS build and installed-app run |
+| `x64mac` | Intel macOS | Native Intel macOS build and installed-app run |
+| `x64musl` | x86-64 Linux, static musl | Static linkage and installed-app run |
+| `x64v1musl` | Baseline x86-64 Linux, static musl | Installed app and masked-CPU Linux VM |
+| `arm64musl` | ARM64 Linux, static musl | Native ARM64 build and installed-app run |
+| `x64glibc` | x86-64 Linux, glibc 2.39+ | Native Linux build and installed-app run |
+| `arm64glibc` | ARM64 Linux, glibc 2.39+ | Native ARM64 build and installed-app run |
+| `x64win` | 64-bit Windows | Native MSVC link and installed-app run |
 
 Every object file (`roc-host`, `native/objects/*`) and **every object member inside every static archive** (`native/libs/*`) is inspected in pure Python:
 - Must match the target's exact binary format (`macho64`, `elf64`, or `coff`) and CPU architecture (`arm64` or `x86_64`).

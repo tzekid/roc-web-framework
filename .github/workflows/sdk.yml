@@ -43,6 +43,11 @@ jobs:
       - name: Install pinned compilers
         run: python tools/toolchain.py "${{ runner.temp }}/roc-web-tools"
 
+      - name: Normalize the release tag for archive filenames
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: echo "RF_SDK_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
       - name: Package locked SDK from staged Git checkout and verify clean install
         run: >-
           python tools/package_sdk.py package
@@ -69,6 +74,14 @@ jobs:
           archive, = pathlib.Path(sys.argv[1]).glob('*.' + sys.argv[2]);
           subprocess.run([sys.executable,'tests/sdk_apps.py',str(archive)],check=True)"
           "${{ runner.temp }}/sdk-dist" "${{ env.SDK_EXT }}"
+
+      - name: Boot the installed baseline SDK application on the original x86-64 ISA
+        if: matrix.target == 'x64v1musl'
+        shell: bash
+        run: |
+          python web sdk install "$RUNNER_TEMP"/sdk-dist/*.tar.gz --target x64v1musl --dest "$RUNNER_TEMP/baseline-sdk"
+          python web build examples/hello/main.roc --sdk "$RUNNER_TEMP/baseline-sdk" -o .build/hello-static
+          tests/baseline/guest.sh
 
       - name: Stage SDK archive and checksum as CI artifact
         uses: actions/upload-artifact@v4

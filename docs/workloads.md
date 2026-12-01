@@ -1,6 +1,6 @@
 # Workload Measurements
 
-This document defines the analytics stretch workload, the one-vCPU approval queue measurement harness, the isolated GitHub Actions measurement workflow, and the observed local receipts versus pending isolated Linux runner targets.
+The approval benchmark measures interactive reads and writes with the server pinned to one logical CPU. The analytics benchmark measures durable ingest and delivery to 2,000 subscribers. The hosted results appear at the end of this guide.
 
 ## Ownership & Files
 
@@ -124,9 +124,12 @@ All measurement jobs upload their JSON receipts and stdout/stderr logs with `if:
 
 ---
 
-## 4. Unrealized Targets and Pending Isolated Runs
+## Measured Linux results
 
-The following targets are **not yet realized on isolated Linux runners** and must not be treated as completed Linux evidence until `.github/workflows/workload.yml` is dispatched and its artifacts are recorded:
+At revision `8d91010`, the reference approval queue served 10,000 scheduled requests per durability setting on a single logical CPU with a separate unpinned load generator. FULL reached 499.99 successful requests/s and 1.60 ms p99. NORMAL reached 499.99/s and 1.41 ms p99. Both completed without errors. An earlier FULL run shed 308 requests, and its repeat shed 354. Between the runs, the host moved passive WAL checkpoints off the writer and increased the minimum application worker count. Runner storage and hardware also varied, so these runs cannot isolate the contribution of either change.
 
-1. **Isolated 1-vCPU pinned Linux approval 500 RPS (`FULL` and `NORMAL`)**: Hard single-CPU child pinning via `taskset` requires Linux. Local macOS runs are unpinned (`darwin/arm64`, 8 CPUs) and verified `-pin-cpu` refusal on non-Linux hosts; actual 1-vCPU pinned `FULL` and `NORMAL` receipts await execution of `.github/workflows/workload.yml` on `ubuntu-24.04`.
-2. **Isolated Linux runner analytics stretch receipt**: Both the small local case (`200` streams / `2k` logical events/s) and the full named stretch parameters (`2,000` streams / `10k` logical events/s / `20` interactive RPS) passed with zero errors and zero gaps locally on `darwin/arm64` (8 CPUs). On a 4-vCPU `ubuntu-24.04` GitHub runner with virtualized storage `fsync`, achieved throughput, coalescing ratio, commit-to-client p99, or `503` writer backpressure under `FULL` durability have not yet been observed and must be reported directly from the isolated workflow artifacts once executed.
+The four-CPU analytics run durably wrote 9,999.8 logical events/s while serving 2,000 subscribers. Interactive command p99 was 9.01 ms. Commit-return-to-client p99 was 32.59 ms. The latter interval begins at the server timestamp recorded immediately after the database command returned. The client separately checked durable revisions and reported gaps, duplicates and delivery counts.
+
+[Earlier run](../bench/results/linux-mixed-initial.json) · [Qualification results](../bench/results/linux-mixed-qualification.json) · [Hosted jobs](https://github.com/tzekid/roc-web-framework/actions/runs/46564710659)
+
+At release implementation `922a200`, a second measurement delivered all expected revisions at 9,999.6 logical events/s. The observed interactive p99 was 156.21 ms and delivery p99 was 51.97 ms. Both exceeded their stretch thresholds. The single-CPU FULL approval run again passed at 1.61 ms p99 and zero errors. [Release receipts](../bench/results/v0.1.0-linux.json)

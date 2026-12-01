@@ -1,0 +1,188 @@
+{
+  "implementation_revision": "922a2000d3c3835af3ddbdbdd069576362348ea1",
+  "environment": "Apple M1, macOS 27.2.1",
+  "roc": "0.1.0",
+  "zig": "0.17.1",
+  "browser_engines": [
+    "Chromium",
+    "WebKit"
+  ],
+  "acme_test_authority": "local Pebble",
+  "operations": [
+    {
+      "case": "generated ABI",
+      "seconds": 0.752,
+      "exit_code": 0
+    },
+    {
+      "case": "build approvals",
+      "seconds": 5.051,
+      "exit_code": 0
+    },
+    {
+      "case": "two-tab HTTP contract and replay",
+      "seconds": 10.397,
+      "exit_code": 0
+    },
+    {
+      "case": "files and observability",
+      "seconds": 0.097,
+      "exit_code": 0
+    },
+    {
+      "case": "structured telemetry and shutdown flush",
+      "seconds": 0.098,
+      "exit_code": 0
+    },
+    {
+      "case": "browser form and live reader",
+      "seconds": 7.329,
+      "exit_code": 0
+    },
+    {
+      "case": "build lifecycle",
+      "seconds": 1.422,
+      "exit_code": 0
+    },
+    {
+      "case": "configured listener and application shutdown",
+      "seconds": 0.375,
+      "exit_code": 0
+    },
+    {
+      "case": "build session",
+      "seconds": 2.623,
+      "exit_code": 0
+    },
+    {
+      "case": "sessions and CSRF",
+      "seconds": 0.327,
+      "exit_code": 0
+    },
+    {
+      "case": "build transform",
+      "seconds": 2.122,
+      "exit_code": 0
+    },
+    {
+      "case": "native Roc transforms and rehearsal",
+      "seconds": 0.369,
+      "exit_code": 0
+    },
+    {
+      "case": "template LSP",
+      "seconds": 0.173,
+      "exit_code": 0
+    },
+    {
+      "case": "template and route generator",
+      "seconds": 7.537,
+      "exit_code": 0
+    },
+    {
+      "case": "storage faults, queries and migrations",
+      "seconds": 6.287,
+      "exit_code": 0
+    },
+    {
+      "case": "typed native effects",
+      "seconds": 12.837,
+      "exit_code": 0
+    },
+    {
+      "case": "declarative schema reconciliation",
+      "seconds": 0.358,
+      "exit_code": 0
+    },
+    {
+      "case": "live inbound first chunk and cancellation",
+      "seconds": 23.779,
+      "exit_code": 0
+    },
+    {
+      "case": "request-scoped leases and statement reuse",
+      "seconds": 23.54,
+      "exit_code": 0
+    },
+    {
+      "case": "normalized SQL unions and cardinality",
+      "seconds": 62.594,
+      "exit_code": 0
+    },
+    {
+      "case": "build basic-effects",
+      "seconds": 7.652,
+      "exit_code": 0
+    },
+    {
+      "case": "raw OS effects and body cursors",
+      "seconds": 1.649,
+      "exit_code": 0
+    },
+    {
+      "case": "build jobs",
+      "seconds": 24.377,
+      "exit_code": 0
+    },
+    {
+      "case": "request-free background publication",
+      "seconds": 81.142,
+      "exit_code": 0
+    },
+    {
+      "case": "build staging",
+      "seconds": 23.551,
+      "exit_code": 0
+    },
+    {
+      "case": "staged raw and multipart uploads",
+      "seconds": 1.52,
+      "exit_code": 0
+    },
+    {
+      "case": "protocol equivalence with an independent server",
+      "seconds": 22.696,
+      "exit_code": 0
+    },
+    {
+      "case": "scheduler and disk simulation",
+      "seconds": 12.077,
+      "exit_code": 0
+    },
+    {
+      "case": "upload storage and native targets",
+      "seconds": 5.562,
+      "exit_code": 0
+    },
+    {
+      "case": "sanitized transport and cancellation",
+      "seconds": 28.458,
+      "exit_code": 0
+    },
+    {
+      "case": "markup-only and structural view changes",
+      "seconds": 53.153,
+      "exit_code": 0
+    },
+    {
+      "case": "passkey registration, restart and sign-in",
+      "seconds": 98.495,
+      "exit_code": 0
+    },
+    {
+      "case": "in-flight stream and code retirement",
+      "seconds": 49.64,
+      "exit_code": 0
+    },
+    {
+      "case": "live Roc generations",
+      "seconds": 21.777,
+      "exit_code": 0
+    },
+    {
+      "case": "ACME issuance, renewal and rotation",
+      "seconds": 13.539,
+      "exit_code": 0
+    }
+  ]
+}

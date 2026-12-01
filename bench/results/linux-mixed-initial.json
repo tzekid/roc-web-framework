@@ -176,7 +176,27 @@
           "p99_ms": 62.235
         }
       },
-      "server": "bench/analytics/main.roc",
+      "server": {
+        "exit_code": 0,
+        "max_rss_kib": 24376,
+        "sys_cpu_seconds": 4.602,
+        "transport_metrics": {
+          "roc_web_representation_bytes_total": 199927,
+          "roc_web_transport_connections_high_water": 23,
+          "roc_web_transport_handler_jobs_admitted_total": 2907,
+          "roc_web_transport_jobs_high_water": 50,
+          "roc_web_transport_late_completions_total": 0,
+          "roc_web_transport_pull_jobs_admitted_total": 1192798,
+          "roc_web_transport_pull_queue_high_water": 2000,
+          "roc_web_transport_revision_heartbeats_total": 0,
+          "roc_web_transport_revision_immediate_rewakes_total": 578753,
+          "roc_web_transport_revision_waiters_high_water": 2000,
+          "roc_web_transport_revision_wakes_total": 15646,
+          "roc_web_transport_streams_canceled_total": 0,
+          "roc_web_transport_streams_high_water": 2000
+        },
+        "user_cpu_seconds": 40.196
+      },
       "sqlite_synchronous": "FULL",
       "sqlite_synchronous_configurable": true,
       "timing": {
@@ -186,57 +206,6 @@
         "write_elapsed_seconds": 15
       },
       "unrealized_targets": []
-    },
-    "approvals-1vcpu-NORMAL": {
-      "achieved_rps": 500.0410502949768,
-      "all": {
-        "p50_ms": 0.80499,
-        "p95_ms": 1.293655,
-        "p999_ms": 2.703348,
-        "p99_ms": 1.526749
-      },
-      "arch": "amd64",
-      "elapsed_seconds": 19.998358123,
-      "errors": 0,
-      "generator_cpu_pinned": false,
-      "generator_cpus_allowed_list": "0-3",
-      "loopback_only": "127.0.0.1",
-      "offered_rps": 500,
-      "os": "linux",
-      "profile": "approval queue, 90% HTML reads and 10% authenticated multipart writes, NORMAL SQLite durability, 100 warm rows",
-      "read_count": 9000,
-      "read_errors": 0,
-      "reads": {
-        "p50_ms": 0.790652,
-        "p95_ms": 1.277561,
-        "p999_ms": 1.641443,
-        "p99_ms": 1.525215
-      },
-      "requests": 10000,
-      "runtime_cpus": 4,
-      "seconds": 20,
-      "server": "examples/approvals/main.roc",
-      "server_cpu_pin": {
-        "requested": "auto",
-        "applied": true,
-        "cpu": 0,
-        "cpus_allowed_list": "0",
-        "method": "taskset"
-      },
-      "sqlite_synchronous": "NORMAL",
-      "sqlite_synchronous_configurable": true,
-      "status_counts": {
-        "200": 9000,
-        "303": 1000
-      },
-      "write_count": 1000,
-      "write_errors": 0,
-      "writes": {
-        "p50_ms": 0.879441,
-        "p95_ms": 1.370705,
-        "p999_ms": 4.2869,
-        "p99_ms": 2.488447
-      }
     },
     "approvals-1vcpu-FULL": {
       "achieved_rps": 484.62693389302285,
@@ -266,7 +235,12 @@
       "requests": 10000,
       "runtime_cpus": 4,
       "seconds": 20,
-      "server": "examples/approvals/main.roc",
+      "server": {
+        "exit_code": 0,
+        "max_rss_kib": 13232,
+        "sys_cpu_seconds": 0.361513,
+        "user_cpu_seconds": 1.165081
+      },
       "server_cpu_pin": {
         "requested": "auto",
         "applied": true,
@@ -288,6 +262,62 @@
         "p95_ms": 3.396239,
         "p999_ms": 645.076651,
         "p99_ms": 356.476695
+      }
+    },
+    "approvals-1vcpu-NORMAL": {
+      "achieved_rps": 500.0410502949768,
+      "all": {
+        "p50_ms": 0.80499,
+        "p95_ms": 1.293655,
+        "p999_ms": 2.703348,
+        "p99_ms": 1.526749
+      },
+      "arch": "amd64",
+      "elapsed_seconds": 19.998358123,
+      "errors": 0,
+      "generator_cpu_pinned": false,
+      "generator_cpus_allowed_list": "0-3",
+      "loopback_only": "127.0.0.1",
+      "offered_rps": 500,
+      "os": "linux",
+      "profile": "approval queue, 90% HTML reads and 10% authenticated multipart writes, NORMAL SQLite durability, 100 warm rows",
+      "read_count": 9000,
+      "read_errors": 0,
+      "reads": {
+        "p50_ms": 0.790652,
+        "p95_ms": 1.277561,
+        "p999_ms": 1.641443,
+        "p99_ms": 1.525215
+      },
+      "requests": 10000,
+      "runtime_cpus": 4,
+      "seconds": 20,
+      "server": {
+        "exit_code": 0,
+        "max_rss_kib": 12232,
+        "sys_cpu_seconds": 0.3472,
+        "user_cpu_seconds": 1.635131
+      },
+      "server_cpu_pin": {
+        "requested": "auto",
+        "applied": true,
+        "cpu": 0,
+        "cpus_allowed_list": "0",
+        "method": "taskset"
+      },
+      "sqlite_synchronous": "NORMAL",
+      "sqlite_synchronous_configurable": true,
+      "status_counts": {
+        "200": 9000,
+        "303": 1000
+      },
+      "write_count": 1000,
+      "write_errors": 0,
+      "writes": {
+        "p50_ms": 0.879441,
+        "p95_ms": 1.370705,
+        "p999_ms": 4.2869,
+        "p99_ms": 2.488447
       }
     }
   }

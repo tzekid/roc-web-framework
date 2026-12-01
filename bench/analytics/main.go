@@ -38,8 +38,8 @@ type cpuPinInfo struct {
 }
 
 type summaryResp struct {
-	OK             bool `json:"ok"`
-	Cursor         struct {
+	OK     bool `json:"ok"`
+	Cursor struct {
 		Epoch    string `json:"epoch"`
 		Revision int64  `json:"revision"`
 	} `json:"cursor"`
@@ -428,19 +428,19 @@ func fetchSummary(client *http.Client, baseURL string) (summaryResp, error) {
 
 func scrapeTransportMetrics(client *http.Client, baseURL string) map[string]float64 {
 	wanted := map[string]bool{
-		"roc_web_transport_connections_high_water":         true,
-		"roc_web_transport_jobs_high_water":                true,
-		"roc_web_transport_streams_high_water":             true,
-		"roc_web_transport_pull_queue_high_water":          true,
-		"roc_web_transport_revision_waiters_high_water":    true,
-		"roc_web_transport_revision_wakes_total":           true,
+		"roc_web_transport_connections_high_water":           true,
+		"roc_web_transport_jobs_high_water":                  true,
+		"roc_web_transport_streams_high_water":               true,
+		"roc_web_transport_pull_queue_high_water":            true,
+		"roc_web_transport_revision_waiters_high_water":      true,
+		"roc_web_transport_revision_wakes_total":             true,
 		"roc_web_transport_revision_immediate_rewakes_total": true,
-		"roc_web_transport_revision_heartbeats_total":      true,
-		"roc_web_transport_pull_jobs_admitted_total":       true,
-		"roc_web_transport_handler_jobs_admitted_total":    true,
-		"roc_web_transport_streams_canceled_total":         true,
-		"roc_web_transport_late_completions_total":         true,
-		"roc_web_representation_bytes_total":               true,
+		"roc_web_transport_revision_heartbeats_total":        true,
+		"roc_web_transport_pull_jobs_admitted_total":         true,
+		"roc_web_transport_handler_jobs_admitted_total":      true,
+		"roc_web_transport_streams_canceled_total":           true,
+		"roc_web_transport_late_completions_total":           true,
+		"roc_web_representation_bytes_total":                 true,
 	}
 	out := map[string]float64{}
 	resp, err := client.Get(baseURL + "/metrics")
@@ -1193,23 +1193,23 @@ func main() {
 	totalDurableCommitted := committedIngestBatches + committedInteractive
 
 	var (
-		sseConnectErrors     int64
-		sseStreamErrors      int64
-		sseParseErrors       int64
-		sseGapEvents         int64
-		sseResetEvents       int64
-		sseUnexplainedGaps   int64
-		sseDupOrOutOfOrder   int64
-		sseFramesTotal       int64
-		sseWireBytesTotal    int64
-		durableDeliveries    int64
-		logicalDeliveries    int64
-		coalescedFrames      int64
-		uncoalescedFrames    int64
-		maxCoalesced         int64
-		unmatchedRevisions   int64
-		totalRevSamples      int
-		totalCreatedSamples  int
+		sseConnectErrors    int64
+		sseStreamErrors     int64
+		sseParseErrors      int64
+		sseGapEvents        int64
+		sseResetEvents      int64
+		sseUnexplainedGaps  int64
+		sseDupOrOutOfOrder  int64
+		sseFramesTotal      int64
+		sseWireBytesTotal   int64
+		durableDeliveries   int64
+		logicalDeliveries   int64
+		coalescedFrames     int64
+		uncoalescedFrames   int64
+		maxCoalesced        int64
+		unmatchedRevisions  int64
+		totalRevSamples     int
+		totalCreatedSamples int
 	)
 	for _, tr := range trackers {
 		if tr.connectErr {
@@ -1298,6 +1298,17 @@ func main() {
 	achievedInteractiveRate := float64(committedInteractive) / elapsedSec
 
 	unrealized := []string{}
+	interactiveP99, serving := quantiles(cmdLatencies)["p99_ms"].(float64)
+	deliveryP99, delivering := quantiles(commitToClientAll)["p99_ms"].(float64)
+	meetsInteractive := serving && interactiveP99 < 25
+	meetsDelivery := delivering && deliveryP99 < 50
+	if !meetsInteractive {
+		unrealized = append(unrealized, fmt.Sprintf("interactive p99 %.3f ms exceeds the 25 ms stretch threshold", interactiveP99))
+	}
+	if !meetsDelivery {
+		unrealized = append(unrealized, fmt.Sprintf("commit-return-to-client p99 %.3f ms exceeds the 50 ms stretch threshold", deliveryP99))
+	}
+
 	if connectedCount < *streams {
 		unrealized = append(unrealized, fmt.Sprintf("connected SSE streams %d < target %d", connectedCount, *streams))
 	}
@@ -1366,101 +1377,103 @@ func main() {
 			"server_db_max_readers":   *readers,
 		},
 		"timing": map[string]any{
-			"sse_ramp_seconds":       round3(rampSeconds),
-			"write_elapsed_seconds":  round3(elapsedSec),
-			"drain_elapsed_seconds":  round3(drainElapsed.Seconds()),
-			"total_stream_seconds":   round3(totalStreamSec),
+			"sse_ramp_seconds":      round3(rampSeconds),
+			"write_elapsed_seconds": round3(elapsedSec),
+			"drain_elapsed_seconds": round3(drainElapsed.Seconds()),
+			"total_stream_seconds":  round3(totalStreamSec),
 		},
 		"logical_throughput": map[string]any{
-			"description":                    "Logical analytics events durably inserted as individual SQLite rows via bounded batch Db.ingest! transactions.",
-			"offered_logical_events_per_sec": *logicalRate,
+			"description":                     "Logical analytics events durably inserted as individual SQLite rows via bounded batch Db.ingest! transactions.",
+			"offered_logical_events_per_sec":  *logicalRate,
 			"achieved_logical_events_per_sec": round3(achievedLogicalRate),
-			"logical_events_committed":       committedLogicalEvents,
-			"batch_size":                     *batchSize,
-			"offered_ingest_batches_per_sec": round3(offeredBatchRate),
+			"logical_events_committed":        committedLogicalEvents,
+			"batch_size":                      *batchSize,
+			"offered_ingest_batches_per_sec":  round3(offeredBatchRate),
 			"achieved_ingest_batches_per_sec": round3(achievedBatchRate),
-			"ingest_batches_offered":         totalBatches,
-			"ingest_batches_committed":       committedIngestBatches,
-			"ingest_http_ok":                 ingestOK,
-			"ingest_errors":                  ingestErrors,
-			"ingest_status_counts":           ingestStatusCounts,
-			"ingest_batch_latency_ms":        quantiles(ingestLatencies),
-			"verified_sqlite_event_rows":     endSummary.StoredEvents,
-			"expected_sqlite_event_rows":     expectedStoredEvents,
-			"verified_sqlite_batches":        endSummary.StoredBatches,
-			"sqlite_durability_verified":     durabilityOK,
+			"ingest_batches_offered":          totalBatches,
+			"ingest_batches_committed":        committedIngestBatches,
+			"ingest_http_ok":                  ingestOK,
+			"ingest_errors":                   ingestErrors,
+			"ingest_status_counts":            ingestStatusCounts,
+			"ingest_batch_latency_ms":         quantiles(ingestLatencies),
+			"verified_sqlite_event_rows":      endSummary.StoredEvents,
+			"expected_sqlite_event_rows":      expectedStoredEvents,
+			"verified_sqlite_batches":         endSummary.StoredBatches,
+			"sqlite_durability_verified":      durabilityOK,
 		},
 		"interactive_commands": map[string]any{
-			"description":                "Interactive console mutations committed via higher-priority Db.command! urgent writer lane alongside Db.ingest!.",
-			"offered_rps":                *interactiveRate,
-			"achieved_rps":               round3(achievedInteractiveRate),
-			"offered_total":              totalCmds,
-			"committed_total":            committedInteractive,
-			"http_ok":                    cmdOK,
-			"errors":                     cmdErrors,
-			"status_counts":              cmdStatusCounts,
-			"command_latency_ms":         quantiles(cmdLatencies),
-			"verified_sqlite_commands":   endSummary.StoredCommands,
-			"expected_sqlite_commands":   expectedStoredCommands,
+			"description":              "Interactive console mutations committed via higher-priority Db.command! urgent writer lane alongside Db.ingest!.",
+			"offered_rps":              *interactiveRate,
+			"achieved_rps":             round3(achievedInteractiveRate),
+			"offered_total":            totalCmds,
+			"committed_total":          committedInteractive,
+			"http_ok":                  cmdOK,
+			"errors":                   cmdErrors,
+			"status_counts":            cmdStatusCounts,
+			"command_latency_ms":       quantiles(cmdLatencies),
+			"verified_sqlite_commands": endSummary.StoredCommands,
+			"expected_sqlite_commands": expectedStoredCommands,
 		},
 		"durable_events": map[string]any{
-			"description":                  "Durable _rf_events rows committed atomically with ingest batches (1 durable rollup event per batch) and interactive commands (1 durable event per command).",
-			"baseline_revision":            baselineRev,
-			"final_committed_revision":     finalRev,
-			"total_committed":              totalDurableCommitted,
-			"durable_events_per_sec":       round3(float64(totalDurableCommitted) / elapsedSec),
+			"description":                    "Durable _rf_events rows committed atomically with ingest batches (1 durable rollup event per batch) and interactive commands (1 durable event per command).",
+			"baseline_revision":              baselineRev,
+			"final_committed_revision":       finalRev,
+			"total_committed":                totalDurableCommitted,
+			"durable_events_per_sec":         round3(float64(totalDurableCommitted) / elapsedSec),
 			"logical_events_per_batch_event": round3(logicalPerBatch),
 		},
 		"fanout": map[string]any{
-			"description":                        "Wire-level SSE fan-out across concurrent durable streams versus durable-event and logical-event fan-out represented by those frames.",
-			"target_streams":                     *streams,
-			"connected_streams":                  connectedCount,
-			"survived_streams":                   survivedStreams,
-			"caught_up_streams":                  caughtUpStreams,
-			"incomplete_streams":                 incompleteStreams,
-			"sse_mode":                           *sseMode,
-			"sse_tcp_connections":                sseTCPConns,
-			"sse_frames_delivered_total":         sseFramesTotal,
-			"sse_frames_per_sec":                 round3(float64(sseFramesTotal) / totalStreamSec),
-			"durable_event_deliveries_total":     durableDeliveries,
-			"durable_event_deliveries_per_sec":   round3(float64(durableDeliveries) / totalStreamSec),
-			"logical_event_fanout_total":         logicalDeliveries,
-			"logical_event_fanout_per_sec":       round3(float64(logicalDeliveries) / totalStreamSec),
-			"sse_wire_bytes_total":               sseWireBytesTotal,
-			"sse_wire_mb_per_sec":                round3(float64(sseWireBytesTotal) / (1024.0 * 1024.0) / totalStreamSec),
+			"description":                      "Wire-level SSE fan-out across concurrent durable streams versus durable-event and logical-event fan-out represented by those frames.",
+			"target_streams":                   *streams,
+			"connected_streams":                connectedCount,
+			"survived_streams":                 survivedStreams,
+			"caught_up_streams":                caughtUpStreams,
+			"incomplete_streams":               incompleteStreams,
+			"sse_mode":                         *sseMode,
+			"sse_tcp_connections":              sseTCPConns,
+			"sse_frames_delivered_total":       sseFramesTotal,
+			"sse_frames_per_sec":               round3(float64(sseFramesTotal) / totalStreamSec),
+			"durable_event_deliveries_total":   durableDeliveries,
+			"durable_event_deliveries_per_sec": round3(float64(durableDeliveries) / totalStreamSec),
+			"logical_event_fanout_total":       logicalDeliveries,
+			"logical_event_fanout_per_sec":     round3(float64(logicalDeliveries) / totalStreamSec),
+			"sse_wire_bytes_total":             sseWireBytesTotal,
+			"sse_wire_mb_per_sec":              round3(float64(sseWireBytesTotal) / (1024.0 * 1024.0) / totalStreamSec),
 		},
 		"coalescing": map[string]any{
-			"description":                "Stream-side coalescing when a woken SSE stream pulls multiple newly committed _rf_events rows in one db.events query and emits a single SSE update frame carrying all covered revision IDs.",
+			"description":                 "Stream-side coalescing when a woken SSE stream pulls multiple newly committed _rf_events rows in one db.events query and emits a single SSE update frame carrying all covered revision IDs.",
 			"average_revisions_per_frame": round3(avgRevsPerFrame),
-			"max_revisions_per_frame":    maxCoalesced,
-			"coalesced_frames":           coalescedFrames,
-			"uncoalesced_frames":         uncoalescedFrames,
-			"coalesced_frame_ratio":      round3(coalescedFrameRatio),
+			"max_revisions_per_frame":     maxCoalesced,
+			"coalesced_frames":            coalescedFrames,
+			"uncoalesced_frames":          uncoalescedFrames,
+			"coalesced_frame_ratio":       round3(coalescedFrameRatio),
 		},
 		"receipt_latency": map[string]any{
-			"description":                           "commit_to_client_* measures exact post-commit unix_nanos to client SSE frame receipt for EVERY (stream, revision) delivery even when coalesced; durable_created_to_client_* measures directly from _rf_events.created_at embedded in each SSE frame (oldest and newest event in frame).",
-			"commit_to_client_all_ms":               quantiles(commitToClientAll),
-			"commit_to_client_interactive_ms":       quantiles(commitToClientInteractive),
-			"commit_to_client_ingest_ms":            quantiles(commitToClientIngest),
-			"durable_created_to_client_oldest_ms":   quantiles(oldestCreatedAll),
-			"durable_created_to_client_newest_ms":   quantiles(newestCreatedAll),
+			"description":                         "commit_to_client_* measures exact post-commit unix_nanos to client SSE frame receipt for EVERY (stream, revision) delivery even when coalesced; durable_created_to_client_* measures directly from _rf_events.created_at embedded in each SSE frame (oldest and newest event in frame).",
+			"commit_to_client_all_ms":             quantiles(commitToClientAll),
+			"commit_to_client_interactive_ms":     quantiles(commitToClientInteractive),
+			"commit_to_client_ingest_ms":          quantiles(commitToClientIngest),
+			"durable_created_to_client_oldest_ms": quantiles(oldestCreatedAll),
+			"durable_created_to_client_newest_ms": quantiles(newestCreatedAll),
 		},
 		"errors_and_gaps": map[string]any{
-			"ingest_errors":               ingestErrors,
-			"interactive_errors":          cmdErrors,
-			"sse_connect_errors":          sseConnectErrors,
-			"sse_stream_errors":           sseStreamErrors,
-			"sse_parse_errors":            sseParseErrors,
-			"sse_gap_events":              sseGapEvents,
-			"sse_reset_events":            sseResetEvents,
+			"ingest_errors":                 ingestErrors,
+			"interactive_errors":            cmdErrors,
+			"sse_connect_errors":            sseConnectErrors,
+			"sse_stream_errors":             sseStreamErrors,
+			"sse_parse_errors":              sseParseErrors,
+			"sse_gap_events":                sseGapEvents,
+			"sse_reset_events":              sseResetEvents,
 			"sse_unexplained_revision_gaps": sseUnexplainedGaps,
 			"sse_duplicate_or_out_of_order": sseDupOrOutOfOrder,
-			"sse_incomplete_streams":      incompleteStreams,
-			"unmatched_sse_revisions":     unmatchedRevisions,
-			"sqlite_durability_verified":  durabilityOK,
+			"sse_incomplete_streams":        incompleteStreams,
+			"unmatched_sse_revisions":       unmatchedRevisions,
+			"sqlite_durability_verified":    durabilityOK,
 		},
-		"unrealized_targets": unrealized,
-		"server":             serverInfo,
+		"unrealized_targets":             unrealized,
+		"interactive_latency_target_met": meetsInteractive,
+		"delivery_latency_target_met":    meetsDelivery,
+		"server":                         serverInfo,
 	}
 
 	encoded, _ := json.MarshalIndent(receipt, "", "  ")

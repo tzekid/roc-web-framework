@@ -2,7 +2,21 @@
 
 Write the application in Roc and deploy one native executable. A Zig host schedules application work, libuv handles operating-system I/O, llhttp and nghttp2 parse HTTP, OpenSSL handles TLS, and SQLite stores application data. The same listener accepts HTTP/1.1 and prior-knowledge HTTP/2. With a certificate, ALPN negotiates the protocol.
 
-## Run an application
+## Install the release SDK
+
+Download the archive and its adjacent `.sha256` file for your target from the [release](https://github.com/tzekid/roc-web-framework/releases/tag/v0.1.0). The CLI verifies the checksum and package contents during installation. On Apple Silicon, from this checkout:
+
+```sh
+gh release download v0.1.0 -p '*-arm64mac.tar.gz*' -D .build/downloads
+./web sdk install .build/downloads/roc-web-sdk-0.1.0-arm64mac.tar.gz --dest .build/sdk
+./web new my-app --sdk .build/sdk
+./web build my-app/main.roc --sdk .build/sdk -o ./my-server
+ROC_WEB_PORT=8080 ./my-server
+```
+
+The [distribution guide](docs/distribution.md) lists the eight SDK targets and required toolchains. The [offline presentation](docs/architecture.html) contains the architecture decisions, implementation plan and release measurements.
+
+## Build the native host from source
 
 Install Roc 0.1.0, Zig 0.17.1, Python 3.12 or newer, CMake, Perl, curl and a native C/C++ toolchain. The first build fetches and verifies the native sources in [the dependency lock](vendor/sources.json).
 
@@ -35,6 +49,7 @@ Set the two password variables to different, nonempty values of your choice befo
 | `ROC_WEB_PUBLIC` | Optional directory mounted under `/assets/`. |
 | `ROC_WEB_FILES` | Root for relative paths passed to `Web.file` after application authorization. |
 | `ROC_WEB_METRICS`, `ROC_WEB_ACCESS_LOG` | Optional exact metrics path and JSON access logging (`1`). |
+| `ROC_WEB_WORKERS`, `ROC_WEB_CMD_JOBS` | Bound application worker threads and concurrent child commands. |
 | `ROC_WEB_BODY_BYTES`, `ROC_WEB_CONNECTIONS`, `ROC_WEB_JOBS` | Set the inbound body, connection and admitted job limits. |
 
 The [parity ledger](docs/parity.md) lists the observable contracts. The [qualification report](docs/qualification.md) records the workloads, hardware, sample sizes and measured limits. The [native application workflow](.github/workflows/native.yml) builds and exercises the approval queue on macOS, Linux and Windows.
@@ -43,7 +58,9 @@ The [parity ledger](docs/parity.md) lists the observable contracts. The [qualifi
 
 - Place HTML templates in `views/` or `templates/` and declare composable routes in `routes.json`. The build emits ordinary typed Roc modules into `generated/`. Run `./web check main.roc` to validate the project. Editors can use the stdio server with `./web lsp`. See [authoring](docs/authoring.md).
 - Declare your desired STRICT tables in `db/schema.sql`, with optional append-only statements in `db/ledger.sql`. Call `generated/Database.open!()` in the app’s startup function after importing that module. A rename or drop requires an explicit ledger step. `ROC_WEB_REHEARSE=1 ./my-server` applies the actual app startup and migrations to a database copy and exits before binding a listener. Numbered migrations and typed SQL have a separate [storage guide](docs/storage.md).
+- A [background job](docs/jobs.md) registered during startup can publish with no request in flight. Its generation owns and stops the callback. Use `Feed.subscribe_shared!` when authorized subscribers share the same non-personal projection.
 - Use `Web.stream` and `Sse.unfold!` for a typed event source, or `Live.revisions!` for an authorized durable subscription. A SQL command can commit its changes and revision atomically. `Live.publish!` publishes without a request. Revision waiters yield their worker and wake on a successful commit or their heartbeat deadline.
+- Set `ROC_WEB_STREAM_PATH` for direct, incremental request reads over either HTTP protocol. `Inbound.Reader` can act on the first chunk while the client is still sending the rest.
 - Configure a [staging path](docs/upload.md) to accept large multipart or raw uploads with bounded RAM. A handler inspects part metadata and publishes an authorized part before it returns. Use `Web.file` for protected downloads with validators and byte ranges. A public file can have precompressed `.gz`, `.br` or `.zst` siblings. The host checks modification times and encoding preferences and serves ranges from the original bytes.
 - To use WebAuthn, build the [passkey integration](docs/passkeys.md) with `./web build --passkeys`. Registration, assertions and expiring challenges run in the same process as the app. The example uses revocable sessions backed by SQLite.
 - The [effects guide](docs/effects.md) covers local files, outbound HTTP/TCP, time, environment and bounded commands. `Session` stores a hash of the session identifier, revokes sessions explicitly and checks form tokens. An app using sessions includes `Session.schema` in its declared schema.
