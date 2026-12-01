@@ -1,0 +1,322 @@
+{
+  "format_version": 1,
+  "migrations": [
+    {
+      "checksum": "8253e86cbbb4216a0385c0924e19001b5951f3efe706c3fa1fe297562dbe3526",
+      "description": "Create projects and tasks tables with foreign keys and typed columns",
+      "filename": "001_init.sql",
+      "name": "001_init",
+      "statement_count": 3,
+      "version": 1
+    },
+    {
+      "checksum": "1df8a30557e5a15320eb8cc876e93991f9d57284d11dc5f0910f4a7e1ca5b26e",
+      "description": "Add JSON metadata and tags columns with native SQLite JSON validation and summary view",
+      "filename": "002_tags_and_json.sql",
+      "name": "002_tags_and_json",
+      "statement_count": 3,
+      "version": 2
+    },
+    {
+      "checksum": "683fd4494eb4e84215b6978c5cfc73a913c7eb924fb71acc60b1f71dc7a5e698",
+      "description": "Add archived flag, backfill default priority in JSON metadata, and add JSON expression index",
+      "filename": "003_archived_and_indexes.sql",
+      "name": "003_archived_and_indexes",
+      "statement_count": 4,
+      "version": 3
+    },
+    {
+      "checksum": "8bce36c2803721ba919b6aead0d39532e5abac102dbfaf58aa540e9c3ed51a32",
+      "description": "Add typed nested JSON workflow spec column and append-only task_history audit table",
+      "filename": "004_workflow_spec_and_history.sql",
+      "name": "004_workflow_spec_and_history",
+      "statement_count": 7,
+      "version": 4
+    }
+  ],
+  "schema_sha256": "807405a5b108d35d744d4360cdb4b03d462424c4af7266344522c13c6315affb",
+  "schema_version": 4,
+  "sqlite_version": "3.54.1",
+  "tables": {
+    "projects": {
+      "columns": [
+        {
+          "default": null,
+          "name": "id",
+          "notnull": false,
+          "pk": 1,
+          "type": "INTEGER"
+        },
+        {
+          "default": null,
+          "name": "slug",
+          "notnull": true,
+          "pk": 0,
+          "type": "TEXT"
+        },
+        {
+          "default": null,
+          "name": "name",
+          "notnull": true,
+          "pk": 0,
+          "type": "TEXT"
+        },
+        {
+          "default": "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+          "name": "created_at",
+          "notnull": true,
+          "pk": 0,
+          "type": "TEXT"
+        }
+      ],
+      "foreign_keys": [],
+      "indexes": [
+        {
+          "columns": [
+            "slug"
+          ],
+          "name": "sqlite_autoindex_projects_1",
+          "origin": "u",
+          "unique": true
+        }
+      ],
+      "kind": "table"
+    },
+    "task_history": {
+      "columns": [
+        {
+          "default": null,
+          "name": "id",
+          "notnull": false,
+          "pk": 1,
+          "type": "INTEGER"
+        },
+        {
+          "default": null,
+          "name": "task_id",
+          "notnull": true,
+          "pk": 0,
+          "type": "INTEGER"
+        },
+        {
+          "default": null,
+          "name": "event_kind",
+          "notnull": true,
+          "pk": 0,
+          "type": "TEXT"
+        },
+        {
+          "default": null,
+          "name": "spec_snapshot_json",
+          "notnull": true,
+          "pk": 0,
+          "type": "TEXT"
+        }
+      ],
+      "foreign_keys": [
+        {
+          "from": "task_id",
+          "on_delete": "CASCADE",
+          "on_update": "NO ACTION",
+          "table": "tasks",
+          "to": "id"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "task_id",
+            "id"
+          ],
+          "name": "idx_task_history_task_id",
+          "origin": "c",
+          "unique": false
+        },
+        {
+          "columns": [
+            "task_id",
+            "event_kind"
+          ],
+          "name": "sqlite_autoindex_task_history_1",
+          "origin": "u",
+          "unique": true
+        }
+      ],
+      "kind": "table"
+    },
+    "task_json_overview": {
+      "columns": [
+        {
+          "default": null,
+          "name": "id",
+          "notnull": false,
+          "pk": 0,
+          "type": "INTEGER"
+        },
+        {
+          "default": null,
+          "name": "project_id",
+          "notnull": false,
+          "pk": 0,
+          "type": "INTEGER"
+        },
+        {
+          "default": null,
+          "name": "title",
+          "notnull": false,
+          "pk": 0,
+          "type": "TEXT"
+        },
+        {
+          "default": null,
+          "name": "done",
+          "notnull": false,
+          "pk": 0,
+          "type": "BOOLEAN"
+        },
+        {
+          "default": null,
+          "name": "priority",
+          "notnull": false,
+          "pk": 0,
+          "type": ""
+        },
+        {
+          "default": null,
+          "name": "tag_count",
+          "notnull": false,
+          "pk": 0,
+          "type": ""
+        }
+      ],
+      "foreign_keys": [],
+      "indexes": [],
+      "kind": "view"
+    },
+    "tasks": {
+      "columns": [
+        {
+          "default": null,
+          "name": "id",
+          "notnull": false,
+          "pk": 1,
+          "type": "INTEGER"
+        },
+        {
+          "default": null,
+          "name": "project_id",
+          "notnull": true,
+          "pk": 0,
+          "type": "INTEGER"
+        },
+        {
+          "default": null,
+          "name": "title",
+          "notnull": true,
+          "pk": 0,
+          "type": "TEXT"
+        },
+        {
+          "default": "0",
+          "name": "done",
+          "notnull": true,
+          "pk": 0,
+          "type": "BOOLEAN"
+        },
+        {
+          "default": null,
+          "name": "notes",
+          "notnull": false,
+          "pk": 0,
+          "type": "TEXT"
+        },
+        {
+          "default": null,
+          "name": "estimate_hours",
+          "notnull": false,
+          "pk": 0,
+          "type": "REAL"
+        },
+        {
+          "default": null,
+          "name": "attachment",
+          "notnull": false,
+          "pk": 0,
+          "type": "BLOB"
+        },
+        {
+          "default": "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+          "name": "created_at",
+          "notnull": true,
+          "pk": 0,
+          "type": "TEXT"
+        },
+        {
+          "default": "'{}'",
+          "name": "meta_json",
+          "notnull": true,
+          "pk": 0,
+          "type": "TEXT"
+        },
+        {
+          "default": "'[]'",
+          "name": "tags_json",
+          "notnull": true,
+          "pk": 0,
+          "type": "TEXT"
+        },
+        {
+          "default": "0",
+          "name": "archived",
+          "notnull": true,
+          "pk": 0,
+          "type": "BOOLEAN"
+        },
+        {
+          "default": "'{\"labels\":[],\"priority\":\"Normal\",\"reviewers\":[],\"state\":\"Queued\"}'",
+          "name": "spec_json",
+          "notnull": true,
+          "pk": 0,
+          "type": "TEXT"
+        }
+      ],
+      "foreign_keys": [
+        {
+          "from": "project_id",
+          "on_delete": "CASCADE",
+          "on_update": "NO ACTION",
+          "table": "projects",
+          "to": "id"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [],
+          "name": "idx_tasks_priority",
+          "origin": "c",
+          "unique": false
+        },
+        {
+          "columns": [
+            "project_id",
+            "archived",
+            "id"
+          ],
+          "name": "idx_tasks_project_archived",
+          "origin": "c",
+          "unique": false
+        },
+        {
+          "columns": [
+            "project_id",
+            "done"
+          ],
+          "name": "idx_tasks_project_done",
+          "origin": "c",
+          "unique": false
+        }
+      ],
+      "kind": "table"
+    }
+  }
+}

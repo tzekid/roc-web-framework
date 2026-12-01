@@ -1,3 +1,5 @@
+import Web
+
 ## Checked, escaped HTML construction and serialization.
 ##
 ## `Html` is an opaque type: plain strings cannot be treated as HTML without
@@ -8,18 +10,11 @@ Html :: [Html(Str)].{
 	## An HTML element attribute. Values are always HTML-escaped when rendered.
 	Attr : { name : Str, value : Str }
 
-	## Structural HTTP response shape compatible with `Web.Response`.
-	Response : {
-		status : U16,
-		headers : List({ name : Str, value : Str }),
-		body : List(U8),
-	}
-
 	## Canonical Content-Type header value for UTF-8 HTML responses.
 	content_type : Str
 	content_type = "text/html; charset=utf-8"
 
-	## Structural equality for tests and pure response assertions.
+	## Structural equality for tests and pure assertions.
 	is_eq : Html, Html -> Bool
 	is_eq = |Html(a), Html(b)| a == b
 
@@ -152,7 +147,7 @@ Html :: [Html(Str)].{
 	to_str : Html -> Str
 	to_str = |Html(markup)| markup
 
-	## Extract the rendered HTML as UTF-8 bytes for HTTP responses.
+	## Extract the rendered HTML as UTF-8 bytes.
 	to_utf8 : Html -> List(U8)
 	to_utf8 = |Html(markup)| Str.to_utf8(markup)
 
@@ -160,17 +155,13 @@ Html :: [Html(Str)].{
 	is_empty : Html -> Bool
 	is_empty = |Html(markup)| Str.is_empty(markup)
 
-	## Build an HTTP response with `content-type: text/html; charset=utf-8`.
-	response : U16, Html -> Response
-	response = |status, doc| {
-		status,
-		headers: [{ name: "content-type", value: content_type }],
-		body: to_utf8(doc),
-	}
+	## Build a `Web.Response` with `content-type: text/html; charset=utf-8`.
+	response : U16, Html -> Web.Response
+	response = |status, doc| Web.html(status, to_str(doc))
 
-	## Build a 200 OK HTML HTTP response.
-	ok : Html -> Response
-	ok = |doc| response(200, doc)
+	## Build a 200 OK HTML `Web.Response`.
+	ok : Html -> Web.Response
+	ok = |doc| Web.html(200, to_str(doc))
 }
 
 render_attrs : List(Html.Attr) -> Str
@@ -261,8 +252,16 @@ expect Html.safe_url("javascript:alert(1)") == ""
 expect Html.safe_url("/ok") == "/ok"
 expect Html.is_empty(Html.empty) == Bool.True
 expect Html.is_empty(Html.text("x")) == Bool.False
-expect Html.ok(Html.text("<ok>")) == {
-	status: 200,
-	headers: [{ name: "content-type", value: "text/html; charset=utf-8" }],
-	body: Str.to_utf8("&lt;ok&gt;"),
-}
+expect
+	match Html.ok(Html.text("<ok>")) {
+		Buffered(msg) =>
+			msg.status == 200
+				and msg.headers == [{ name: "content-type", value: "text/html; charset=utf-8" }]
+				and msg.body == Str.to_utf8("&lt;ok&gt;")
+		_ => Bool.False
+	}
+expect
+	match Html.response(201, Html.text("created")) {
+		Buffered(msg) => msg.status == 201 and msg.body == Str.to_utf8("created")
+		_ => Bool.False
+	}

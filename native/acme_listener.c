@@ -169,8 +169,8 @@ void *rf_challenge_open(uint16_t port) {
   if (uv_async_init(&s->loop, &s->stop, stop_loop))
     goto handles_fail;
   s->stop.data = s;
-  struct sockaddr_in addr;
-  uv_ip4_addr("0.0.0.0", port, &addr);
+  struct sockaddr_in6 addr;
+  uv_ip6_addr("::", port, &addr);
   if (uv_tcp_bind(&s->listen, (struct sockaddr *)&addr, 0) ||
       uv_listen((uv_stream_t *)&s->listen, 32, accepted) ||
       uv_thread_create(&s->thread, run, s))

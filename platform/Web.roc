@@ -20,7 +20,7 @@ Web := [].{
 	})
 
 	file : Str -> Response
-	file = |path| File({ path, headers: [] })
+	file = |path| File({ path, headers: [{ name: "content-disposition", value: "attachment" }, { name: "cache-control", value: "private, no-store" }] })
 
 	with_header : Response, Str, Str -> Response
 	with_header = |response, name, value| match response {

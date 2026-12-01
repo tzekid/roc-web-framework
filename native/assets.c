@@ -294,8 +294,16 @@ void rf_asset(const rf_request *req, rf_response *r, const char *root,
   }
   uint64_t size = (uint64_t)st.st_size, first = 0, count = size;
   char tag[100], text[160];
-  snprintf(tag, sizeof(tag), "W/\"%llx-%llx\"", (unsigned long long)st.st_mtime,
-           (unsigned long long)size);
+#if defined(__APPLE__)
+  long subseconds = st.st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+  long subseconds = 0;
+#else
+  long subseconds = st.st_mtim.tv_nsec;
+#endif
+  snprintf(tag, sizeof(tag), "W/\"%llx-%lx-%llx-%llx\"",
+           (unsigned long long)st.st_mtime, (unsigned long)subseconds,
+           (unsigned long long)size, (unsigned long long)st.st_ino);
   time_t modified = (time_t)st.st_mtime;
   struct tm tm;
 #ifdef _WIN32
@@ -311,6 +319,17 @@ void rf_asset(const rf_request *req, rf_response *r, const char *root,
   if (!rf_header_value(r->headers, r->header_count, "content-type") &&
       !rf_set_header(r, "content-type", mime(path)))
     goto failed;
+  const rf_slice *match =
+      rf_header_value(req->headers, req->header_count, "if-match");
+  const rf_slice *unmod =
+      rf_header_value(req->headers, req->header_count, "if-unmodified-since");
+  time_t unmod_time = date(unmod);
+  if ((match && !rf_name_is(*match, "*")) ||
+      (!match && unmod && unmod_time != (time_t)-1 && modified > unmod_time)) {
+    fclose(file);
+    r->status = 412;
+    return;
+  }
   const rf_slice *inm =
       rf_header_value(req->headers, req->header_count, "if-none-match");
   const rf_slice *ims =

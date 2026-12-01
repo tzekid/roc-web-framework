@@ -1,0 +1,17 @@
+{{%
+import ../Fmt
+import Routes
+## Detailed view for a single dish.
+Ctx : { title : Str, dish : { id : U64, name : Str, price : U32, spicy : Bool, kitchen : { section : Str } } }
+%}}
+{{> _Head}}
+<main>
+<h1>{{ dish.name }}</h1>
+<p>Station: {{ dish.kitchen.section }}</p>
+<p>Price: {{ Fmt.price_kr(dish.price) }}{{?dish.spicy}} — spicy{{/dish.spicy}}</p>
+<form method="POST" action="{{ Routes.dish_update_path(dish) }}">
+<button type="submit">Update</button>
+</form>
+<p><a href="{{ Routes.home_path }}">Back to menu</a></p>
+</main>
+{{> _Foot}}

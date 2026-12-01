@@ -7,12 +7,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Include libuv before OpenSSL so Windows winsock2.h precedes windows.h/winsock.h. */
+#include <uv.h>
 #include <llhttp.h>
 #include <nghttp2/nghttp2.h>
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
-#include <uv.h>
 
 #define RF_DEFAULT_MAX_BODY_BYTES (16u * 1024u * 1024u)
 #define RF_DEFAULT_MAX_CONNECTIONS 1024u
@@ -21,12 +22,39 @@
 #define RF_MAX_HEADERS 256u
 #define RF_MAX_HEADER_BYTES (64u * 1024u)
 #define RF_WRITE_CHUNK_BYTES (64u * 1024u)
+#define RF_WRITE_LOW_WATER_BYTES (32u * 1024u)
+#define RF_PULL_CHUNK_BYTES (16u * 1024u)
 #define RF_SHUTDOWN_GRACE_MS 5000u
+
+/* Bounded heartbeat range for RF_WAIT_REVISION streams when no commit arrives. */
+#define RF_DEFAULT_REV_HEARTBEAT_MS 30000u
+#define RF_MAX_REV_HEARTBEAT_MS 300000u
+
+/* Default connection/header/body/write timeouts (overrideable via RF_*_TIMEOUT_MS). */
+#define RF_DEFAULT_HEADER_TIMEOUT_MS 15000u
+#define RF_DEFAULT_BODY_TIMEOUT_MS 30000u
+#define RF_DEFAULT_IDLE_TIMEOUT_MS 60000u
+#define RF_DEFAULT_WRITE_TIMEOUT_MS 30000u
+
+/*
+ * Terminal outcome codes passed to rf_config.observe(status, representation_bytes, terminal_code):
+ *   RF_TERMINAL_COMPLETE   (0): full response body/representation written cleanly
+ *   RF_TERMINAL_DISCONNECT (1): client disconnected, stream reset, write/flow-control stall, or shutdown abort
+ *   RF_TERMINAL_ERROR      (2): producer returned RF_ERROR, length mismatch, or internal response error
+ */
+typedef enum {
+    RF_TERMINAL_COMPLETE = 0,
+    RF_TERMINAL_DISCONNECT = 1,
+    RF_TERMINAL_ERROR = 2
+} rf_terminal_code;
 
 typedef struct rf_server rf_server;
 typedef struct rf_conn rf_conn;
 typedef struct rf_job rf_job;
 typedef struct rf_h2_stream rf_h2_stream;
+typedef struct rf_wait_timer rf_wait_timer;
+typedef struct rf_rev_waiter rf_rev_waiter;
+typedef struct rf_pull_node rf_pull_node;
 
 /* Growable binary-safe byte buffer. */
 typedef struct {
@@ -48,21 +76,35 @@ typedef struct {
     size_t total_bytes;
 } rf_header_list;
 
+typedef enum {
+    RF_JOB_HANDLER = 0,
+    RF_JOB_PULL
+} rf_job_kind;
+
 /* Bounded asynchronous job sent to the worker pool. */
 struct rf_job {
     struct rf_job *next;
+    rf_job_kind kind;
     rf_server *server;
     rf_conn *conn;
     int32_t stream_id; /* 0 for H1; >0 for H2 stream */
 
+    /* Handler job fields (RF_JOB_HANDLER) */
     rf_buf method_buf;
     rf_buf target_buf;
     rf_buf body_buf;
     rf_header_list headers_owned;
     rf_header *headers_view;
-
     rf_request request;
     rf_response response;
+
+    /* Producer pull job fields (RF_JOB_PULL): producer is exclusively owned here while pulling. */
+    rf_producer *producer;
+    uint8_t *pull_buf;
+    size_t pull_cap;
+    size_t pull_written;
+    unsigned pull_wait_ms;
+    rf_pull_result pull_result;
 };
 
 /* Dedicated bounded worker thread pool. */
@@ -82,6 +124,33 @@ typedef struct {
 
     rf_server *server;
 } rf_job_pool;
+
+/* Detached wait timer for RF_WAIT and RF_WAIT_REVISION heartbeats without holding a worker. */
+struct rf_wait_timer {
+    uv_timer_t timer;
+    rf_server *server;
+    rf_conn *conn;
+    int32_t stream_id; /* 0 for H1; >0 for H2 stream */
+};
+
+/* Intrusive registration node for RF_WAIT_REVISION streams (loop-thread owned). */
+struct rf_rev_waiter {
+    struct rf_rev_waiter *prev;
+    struct rf_rev_waiter *next;
+    rf_conn *conn;
+    int32_t stream_id; /* 0 for H1; >0 for H2 stream */
+    uint64_t wake_epoch;
+    bool linked;
+};
+
+/* Intrusive FIFO fair scheduling node for streams ready to run a pull job (loop-thread owned). */
+struct rf_pull_node {
+    struct rf_pull_node *prev;
+    struct rf_pull_node *next;
+    rf_conn *conn;
+    int32_t stream_id; /* 0 for H1; >0 for H2 stream */
+    bool queued;
+};
 
 /* Connection protocol state. */
 typedef enum {
@@ -114,7 +183,6 @@ typedef struct {
     bool reject_hdr_too_large;
     bool reject_bad_request;
     bool expect_100_continue;
-    bool cur_is_value;
     bool keep_alive;
     bool is_head;
 
@@ -135,6 +203,22 @@ typedef struct {
     rf_response active_response;
     size_t body_offset;
     bool close_after_response;
+
+    /* Producer streaming state */
+    bool producer_mode;
+    bool counted_producer;
+    bool chunked_response;
+    bool pull_in_flight;
+    bool producer_eof;
+    int64_t producer_length;
+    rf_wait_timer *wait_timer;
+    rf_rev_waiter rev_waiter;
+    rf_pull_node pull_node;
+
+    /* Observation state */
+    unsigned response_status;
+    uint64_t response_bytes_sent;
+    bool response_observed;
 } rf_h1_conn;
 
 /* HTTP/2 stream state. */
@@ -150,15 +234,42 @@ struct rf_h2_stream {
     rf_header_list headers;
 
     bool has_host_header;
+    bool headers_complete;
+    bool request_complete;
     bool is_head;
     bool too_large;
     bool hdr_too_large;
+    bool timed_out;
     bool responded;
     bool waiting_job;
     bool has_response;
 
     rf_response response;
     size_t body_offset;
+
+    /* Producer streaming state */
+    bool producer_mode;
+    bool counted_producer;
+    bool pull_in_flight;
+    bool pull_eof;
+    bool data_deferred;
+    bool needs_pull;
+    int64_t producer_length;
+    rf_buf pull_buf;
+    size_t pull_offset;
+    rf_wait_timer *wait_timer;
+    rf_rev_waiter rev_waiter;
+    rf_pull_node pull_node;
+
+    /* Per-stream timeout & flow-control stall timestamps (uv_now ms) */
+    uint64_t stream_start_ms;
+    uint64_t last_rx_ms;
+    uint64_t stall_since_ms;
+
+    /* Observation state */
+    unsigned response_status;
+    uint64_t response_bytes_sent;
+    bool response_observed;
 };
 
 /* Sans-I/O HTTP/2 state. */
@@ -182,11 +293,17 @@ struct rf_conn {
     rf_proto_state proto;
     bool use_tls;
     bool reading;
+    bool read_paused_backpressure;
     bool peer_eof;
     bool closing;
     bool tcp_closed;
     bool write_in_flight;
     bool close_after_write;
+
+    /* Monotonic timestamps in ms (from uv_now) for connection/header/body/write timeouts */
+    uint64_t last_activity_ms;
+    uint64_t header_start_ms;
+    uint64_t write_start_ms;
 
     /* Number of async jobs referencing this connection */
     size_t pending_jobs;
@@ -205,34 +322,57 @@ struct rf_conn {
     rf_h2_conn h2;
 };
 
-/* Server context (one per rf_serve invocation; zero global state). */
+/* Server context (one per rf_serve invocation). */
 struct rf_server {
+    struct rf_server *global_next;
+
     uv_loop_t loop;
     uv_tcp_t listener;
     uv_signal_t sigint;
     uv_signal_t sigterm;
     uv_async_t job_done_async;
+    uv_async_t wake_async;
     uv_timer_t shutdown_timer;
+    uv_timer_t sweep_timer;
 
     bool loop_initialized;
     bool listener_open;
     bool sigint_open;
     bool sigterm_open;
     bool async_open;
+    bool wake_async_open;
+    bool wake_pending;
     bool timer_open;
+    bool sweep_open;
     bool shutting_down;
     bool pool_stopped;
 
     rf_handler handler;
+    rf_observer observe;
     size_t max_body_bytes;
     unsigned max_connections;
     unsigned max_jobs;
+    unsigned max_pull_jobs;
+    unsigned max_active_producers;
+
+    uint64_t header_timeout_ms;
+    uint64_t body_timeout_ms;
+    uint64_t idle_timeout_ms;
+    uint64_t write_timeout_ms;
 
     SSL_CTX *tls_ctx;
 
     rf_conn *conns_head;
+    rf_rev_waiter *rev_head;
+    rf_rev_waiter *rev_tail;
+    rf_pull_node *pull_ready_head;
+    rf_pull_node *pull_ready_tail;
+
     unsigned active_connections;
     unsigned active_jobs;
+    unsigned active_pull_jobs;
+    unsigned active_producers;
+    unsigned open_wait_timers;
 
     rf_job_pool pool;
 };
@@ -250,7 +390,8 @@ bool rf_buf_append(rf_buf *b, const void *src, size_t len);
 bool rf_buf_append_str(rf_buf *b, const char *s);
 void rf_buf_move(rf_buf *dst, rf_buf *src);
 
-/* Header list & validation helpers (transport_jobs.c) */
+/* Header list, producer & validation helpers (transport_jobs.c) */
+void rf_producer_free(rf_producer *p);
 void rf_header_list_init(rf_header_list *list);
 void rf_header_list_free(rf_header_list *list);
 bool rf_header_list_push(rf_header_list *list,
@@ -269,14 +410,28 @@ void rf_job_pool_destroy(rf_server *server);
 rf_job *rf_job_create(rf_server *server, rf_conn *conn, int32_t stream_id,
                       rf_buf *method_buf, rf_buf *target_buf, rf_buf *body_buf,
                       rf_header_list *headers);
+rf_job *rf_job_create_pull(rf_server *server, rf_conn *conn, int32_t stream_id,
+                           rf_producer *producer, size_t cap);
 void rf_job_free_request_data(rf_job *job);
 void rf_job_destroy(rf_job *job);
 bool rf_job_pool_submit(rf_server *server, rf_job *job);
+bool rf_job_pool_submit_pull(rf_server *server, rf_job *job);
 rf_job *rf_job_pool_drain_done(rf_server *server);
 
-/* Connection I/O & lifecycle callbacks (transport.c) */
+/* Connection I/O, timer, wake, queue, observer & lifecycle callbacks (transport.c) */
+uint64_t rf_server_now_ms(rf_server *server);
+void rf_server_observe(rf_server *server, unsigned status, uint64_t bytes, rf_terminal_code terminal);
+rf_wait_timer *rf_wait_timer_start(rf_conn *conn, int32_t stream_id, unsigned delay_ms);
+void rf_wait_timer_cancel(rf_wait_timer **slot);
+void rf_rev_waiter_register(rf_server *server, rf_rev_waiter *w, rf_conn *conn,
+                            int32_t stream_id, uint64_t epoch);
+void rf_rev_waiter_unlink(rf_server *server, rf_rev_waiter *w);
+void rf_pull_queue_push(rf_server *server, rf_pull_node *node, rf_conn *conn, int32_t stream_id);
+void rf_pull_queue_remove(rf_server *server, rf_pull_node *node);
+void rf_server_drain_pull_ready(rf_server *server);
 bool rf_conn_write_app(rf_conn *conn, const uint8_t *data, size_t len);
 void rf_conn_flush_wire(rf_conn *conn);
+bool rf_conn_outbound_backpressured(const rf_conn *conn);
 void rf_conn_start_read(rf_conn *conn);
 void rf_conn_stop_read(rf_conn *conn);
 void rf_conn_close(rf_conn *conn);
@@ -300,7 +455,12 @@ void rf_h1_cleanup(rf_conn *conn);
 void rf_h1_on_data(rf_conn *conn, const uint8_t *data, size_t len);
 void rf_h1_on_eof(rf_conn *conn);
 void rf_h1_on_job_done(rf_conn *conn, rf_response *res);
+void rf_h1_on_pull_done(rf_conn *conn, rf_job *job);
+void rf_h1_on_wait_timer(rf_conn *conn);
+void rf_h1_on_revision_wake(rf_conn *conn);
+bool rf_h1_try_submit_pull(rf_conn *conn);
 void rf_h1_on_write_complete(rf_conn *conn);
+void rf_h1_on_sweep(rf_conn *conn, uint64_t now_ms);
 void rf_h1_on_server_shutdown(rf_conn *conn);
 
 /* HTTP/2 engine (transport_h2.c) */
@@ -308,7 +468,12 @@ bool rf_h2_init(rf_conn *conn);
 void rf_h2_cleanup(rf_conn *conn);
 void rf_h2_on_data(rf_conn *conn, const uint8_t *data, size_t len);
 void rf_h2_on_job_done(rf_conn *conn, int32_t stream_id, rf_response *res);
+void rf_h2_on_pull_done(rf_conn *conn, rf_job *job);
+void rf_h2_on_wait_timer(rf_conn *conn, int32_t stream_id);
+void rf_h2_on_revision_wake(rf_conn *conn, int32_t stream_id);
+bool rf_h2_try_submit_pull(rf_conn *conn, int32_t stream_id);
 void rf_h2_on_write_complete(rf_conn *conn);
+void rf_h2_on_sweep(rf_conn *conn, uint64_t now_ms);
 void rf_h2_on_server_shutdown(rf_conn *conn);
 void rf_h2_pump_send(rf_conn *conn);
 

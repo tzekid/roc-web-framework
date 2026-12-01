@@ -53,7 +53,10 @@ def build_binaries() -> None:
     flags = pkg_config_flags()
     srcs = [str(p) for p in NATIVE_SOURCES] + [str(SERVER_SOURCE)]
 
-    common = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'native'}"]
+    common = [
+        "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+        "-DNGHTTP2_NO_SSIZE_T", f"-I{ROOT / 'native'}",
+    ]
 
     log("Building ASan/UBSan test server...")
     subprocess.check_call(
@@ -616,9 +619,9 @@ def test_tls_alpn_suite() -> None:
         _ = s.recv(1024)
         s.close()
 
-        # Verify server is still healthy after TLS error.
-        code, ver, _, body = curl_request(f"https://127.0.0.1:{srv.port}/", extra_args=["-k", "--http2"])
-        assert code == 200 and ver == "2" and body == b"ok\n"
+        # Verify server is still healthy after TLS error and cfg->configure_tls ran once.
+        code, ver, _, body = curl_request(f"https://127.0.0.1:{srv.port}/stats", extra_args=["-k", "--http2"])
+        assert code == 200 and ver == "2" and b"tls_cfg=1 " in body, body
 
         # 6. Multiplexed TLS h2 via h2load (if installed).
         if subprocess.run(["which", "h2load"], capture_output=True).returncode == 0:
@@ -996,16 +999,25 @@ def test_macos_leaks() -> None:
                     f"https://127.0.0.1:{port}/echo", method="POST", body=payload, extra_args=extra
                 )
                 assert code == 200 and body == payload
+                code, _, _, sse = curl_request(
+                    f"https://127.0.0.1:{port}/stream-sse?events=3&wait=15", extra_args=extra
+                )
+                assert code == 200 and sse == b"data: event-0\n\ndata: event-1\n\ndata: event-2\n\n"
+                code, _, _, fixed = curl_request(
+                    f"https://127.0.0.1:{port}/stream-fixed?bytes=32768&chunk=4096", extra_args=extra
+                )
+                assert code == 200 and fixed == deterministic_large(32768)
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-            raw = socket.create_connection(("127.0.0.1", port), timeout=5)
-            ts = ctx.wrap_socket(raw, server_hostname="localhost")
-            set_rst_linger(ts)
-            ts.sendall(b"GET /slow?ms=100 HTTP/1.1\r\nHost: lk\r\n\r\n")
-            time.sleep(0.02)
-            ts.close()
-            raw.close()
+            for path in ("/slow?ms=100", "/stream-slow-pull?ms=100"):
+                raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+                ts = ctx.wrap_socket(raw, server_hostname="localhost")
+                set_rst_linger(ts)
+                ts.sendall(f"GET {path} HTTP/1.1\r\nHost: lk\r\n\r\n".encode())
+                time.sleep(0.02)
+                ts.close()
+                raw.close()
 
         time.sleep(0.2)
         subprocess.run(["pkill", "-TERM", "-P", str(proc.pid)], check=False)
@@ -1016,6 +1028,623 @@ def test_macos_leaks() -> None:
 
     run_case(["--max-body", "300000"], use_tls=False)
     run_case(["--cert", str(CERT_FILE), "--key", str(KEY_FILE), "--max-body", "300000"], use_tls=True)
+
+
+def test_producers_and_observer_suite() -> None:
+    log("Suite 11: rf_producer streaming (fixed, SSE RF_WAIT, RF_ERROR, HEAD, mid-pull RST) & rf_observer")
+    # Use max_jobs=2 to ALSO prove 4 concurrent SSE RF_WAIT streams do NOT hold worker slots!
+    srv = RunningServer(
+        BIN_ASAN, "--port", "0",
+        "--cert", str(CERT_FILE), "--key", str(KEY_FILE),
+        "--max-jobs", "2",
+    )
+    try:
+        expected_fixed = deterministic_large(131072)
+
+        # 1. Fixed-length producer over BOTH H1 TLS and H2 TLS.
+        for extra, exp_ver in ((["-k", "--http1.1"], "1.1"), (["-k", "--http2"], "2")):
+            code, ver, hdrs, body = curl_request(
+                f"https://127.0.0.1:{srv.port}/stream-fixed?bytes=131072&chunk=3000",
+                extra_args=extra,
+            )
+            assert code == 200 and ver == exp_ver
+            assert hdrs.get("content-length") == ["131072"], hdrs
+            assert body == expected_fixed
+
+        # 2. HEAD on fixed-length producer emits Content-Length, 0 body bytes, and performs ZERO pulls!
+        def get_stats(port: int, tls: bool = True) -> dict[str, int]:
+            url = f"{'https' if tls else 'http'}://127.0.0.1:{port}/stats"
+            extra = ["-k", "--http2"] if tls else ["--http1.1"]
+            c, _, _, b = curl_request(url, extra_args=extra)
+            assert c == 200
+            return {k: int(v) for k, v in (tok.split("=", 1) for tok in b.decode().strip().split())}
+
+        pulls_before = get_stats(srv.port)["pulls"]
+        for extra, exp_ver in ((["-k", "--http1.1", "--head"], "1.1"), (["-k", "--http2", "--head"], "2")):
+            code, ver, hdrs, body = curl_request(
+                f"https://127.0.0.1:{srv.port}/stream-fixed?bytes=98765",
+                method="HEAD",
+                extra_args=extra,
+            )
+            assert code == 200 and ver == exp_ver
+            assert hdrs.get("content-length") == ["98765"], hdrs
+            assert body.endswith(b"\r\n\r\n")
+        pulls_after = get_stats(srv.port)["pulls"]
+        assert pulls_after == pulls_before, f"HEAD invoked producer pull! before={pulls_before} after={pulls_after}"
+
+        # 2b. Zero-byte fixed-length producer on both H1 and H2.
+        for extra, exp_ver in ((["-k", "--http1.1"], "1.1"), (["-k", "--http2"], "2")):
+            code, ver, hdrs, body = curl_request(
+                f"https://127.0.0.1:{srv.port}/stream-fixed?bytes=0",
+                extra_args=extra,
+            )
+            assert code == 200 and ver == exp_ver
+            assert hdrs.get("content-length") == ["0"], hdrs
+            assert body == b""
+
+        # 3. Unknown-length SSE producer with RF_WAIT over BOTH H1 (chunked) and H2 (deferred DATA).
+        expected_sse = b"data: event-0\n\ndata: event-1\n\ndata: event-2\n\ndata: event-3\n\n"
+        for extra, exp_ver in ((["-k", "--http1.1"], "1.1"), (["-k", "--http2"], "2")):
+            code, ver, hdrs, body = curl_request(
+                f"https://127.0.0.1:{srv.port}/stream-sse?events=4&wait=20",
+                extra_args=extra,
+            )
+            assert code == 200 and ver == exp_ver
+            assert "content-length" not in hdrs, hdrs
+            if exp_ver == "1.1":
+                assert hdrs.get("transfer-encoding") == ["chunked"], hdrs
+            assert body == expected_sse, body
+
+        # 4. RF_WAIT does NOT hold worker slots: 4 concurrent SSE streams with 80ms wait run on max_jobs=2!
+        def run_sse(i: int) -> bytes:
+            code, _, _, body = curl_request(
+                f"https://127.0.0.1:{srv.port}/stream-sse?events=3&wait=80",
+                extra_args=["-k", "--http2" if i % 2 == 0 else "--http1.1"],
+            )
+            assert code == 200
+            return body
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(run_sse, range(4)))
+        assert all(b == b"data: event-0\n\ndata: event-1\n\ndata: event-2\n\n" for b in results)
+
+        # 5. RF_ERROR mid-stream on H1 and H2 (client sees stream error/truncation; observer records error!).
+        for extra in (["-k", "--http1.1"], ["-k", "--http2"]):
+            r = subprocess.run(
+                ["curl", "-sS", *extra, f"https://127.0.0.1:{srv.port}/stream-err"],
+                capture_output=True, timeout=5,
+            )
+            assert r.returncode != 0, f"Expected curl error on RF_ERROR stream ({extra})"
+
+        # 6. Mid-pull client disconnect on /stream-slow-pull (verifies producer->close waits for pull!).
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.set_alpn_protocols(["http/1.1"])
+        for _ in range(2):
+            raw = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+            ts = ctx.wrap_socket(raw, server_hostname="localhost")
+            set_rst_linger(ts)
+            ts.sendall(b"GET /stream-slow-pull?ms=120 HTTP/1.1\r\nHost: sp\r\n\r\n")
+            time.sleep(0.03)
+            ts.close()
+            raw.close()
+
+        # Mid-pull H2 RST_STREAM on /stream-slow-pull!
+        ctx_h2 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx_h2.check_hostname = False
+        ctx_h2.verify_mode = ssl.CERT_NONE
+        ctx_h2.set_alpn_protocols(["h2"])
+        raw = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        ts = ctx_h2.wrap_socket(raw, server_hostname="localhost")
+        hb = (
+            hpack_lit_never(b":method", b"GET")
+            + hpack_lit_never(b":scheme", b"https")
+            + hpack_lit_never(b":authority", b"localhost")
+            + hpack_lit_never(b":path", b"/stream-slow-pull?ms=120")
+        )
+        ts.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, b"") + h2_frame(0x01, 0x05, 1, hb))
+        time.sleep(0.03)
+        ts.sendall(h2_frame(0x03, 0, 1, struct.pack("!I", 0x08)))  # RST_STREAM(CANCEL)
+        time.sleep(0.2)
+        ts.close()
+        raw.close()
+
+        time.sleep(0.2)
+
+        # 7. Verify rf_observer counts and zero leaked producers via /stats!
+        code, _, _, stats = curl_request(f"https://127.0.0.1:{srv.port}/stats", extra_args=["-k", "--http2"])
+        assert code == 200, stats
+        text = stats.decode("ascii")
+        fields = dict(tok.split("=", 1) for tok in text.strip().split())
+        assert int(fields["prod_open"]) == 0, fields
+        assert int(fields["obs_ok"]) >= 10, fields
+        assert int(fields["obs_disc"]) >= 2, fields
+        assert int(fields["obs_err"]) >= 2, fields
+        assert int(fields["obs_bytes"]) >= 2 * 131072, fields
+    finally:
+        srv.stop(signal.SIGTERM)
+
+
+def test_backpressure_and_timeouts_suite() -> None:
+    log("Suite 12: H2 flow-control backpressure, multiplexed parked SSE, stream cap & header/body/idle/write timeouts")
+
+    # 12a. Negotiated H2 flow-control backpressure + 4 parked SSE streams on ONE H2 connection (max_jobs=2).
+    srv = RunningServer(BIN_ASAN, "--port", "0", "--max-jobs", "2", "--max-conns", "16")
+    try:
+        # Step 1: Tiny initial stream window (4096 bytes) on 65536-byte fixed producer (chunk=4096).
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s.settimeout(5.0)
+        # SETTINGS_INITIAL_WINDOW_SIZE (0x04) = 4096
+        s.sendall(H2_PREFACE + h2_frame(0x04, 0x00, 0, struct.pack("!HI", 0x04, 4096)))
+        ftype, _, _, _ = h2_recv_frame(s)
+        assert ftype == 0x04
+        s.sendall(h2_frame(0x04, 0x01, 0, b""))  # SETTINGS ACK
+
+        hb = (
+            hpack_lit_never(b":method", b"GET")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+            + hpack_lit_never(b":path", b"/stream-fixed?bytes=65536&chunk=4096")
+        )
+        s.sendall(h2_frame(0x01, 0x05, 1, hb))
+
+        received = bytearray()
+        ended = False
+        # Receive first 4096 bytes (exhausts stream 1's 4096-byte negotiated window!).
+        while len(received) < 4096 and not ended:
+            ft, fl, sid, pl = h2_recv_frame(s)
+            if sid == 1 and ft == 0x00:
+                received.extend(pl)
+            if sid == 1 and (fl & 0x01):
+                ended = True
+        assert len(received) == 4096 and not ended
+
+        # Give server a moment and verify it paused pulling (did NOT pull all 16 chunks!).
+        time.sleep(0.08)
+        code, _, _, st_body = curl_request(f"http://127.0.0.1:{srv.port}/stats", extra_args=["--http1.1"])
+        assert code == 200
+        st_map = {k: int(v) for k, v in (tok.split("=", 1) for tok in st_body.decode().strip().split())}
+        assert st_map["pulls"] <= 3, f"Expected flow-control backpressure to cap pulls, got {st_map}"
+
+        # Feed WINDOW_UPDATE in 8192-byte increments until all 65536 bytes + END_STREAM arrive!
+        while not ended:
+            if len(received) < 65536:
+                s.sendall(h2_frame(0x08, 0x00, 0, struct.pack("!I", 8192)))
+                s.sendall(h2_frame(0x08, 0x00, 1, struct.pack("!I", 8192)))
+                target = min(65536, len(received) + 8192)
+                while len(received) < target and not ended:
+                    ft, fl, sid, pl = h2_recv_frame(s)
+                    if sid == 1 and ft == 0x00:
+                        received.extend(pl)
+                    if sid == 1 and (fl & 0x01):
+                        ended = True
+            else:
+                ft, fl, sid, pl = h2_recv_frame(s)
+                if sid == 1 and ft == 0x00:
+                    received.extend(pl)
+                if sid == 1 and (fl & 0x01):
+                    ended = True
+        assert bytes(received) == deterministic_large(65536)
+
+        # Step 2: 4 concurrent parked SSE streams on the SAME H2 connection with max_jobs=2!
+        # Open streams 3 & 5 first and deterministically wait until both deliver event-0
+        # (proving they finished rf_handler and are parked in RF_WAIT with 0 worker slots),
+        # then open streams 7 & 9 while 3 & 5 remain open on the same H2 connection.
+        s.sendall(h2_frame(0x08, 0x00, 0, struct.pack("!I", 65536)))
+        sse_hb = (
+            hpack_lit_never(b":method", b"GET")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+            + hpack_lit_never(b":path", b"/stream-sse?events=3&wait=120")
+        )
+        stream_ids = [3, 5, 7, 9]
+        stream_bufs = {sid: bytearray() for sid in stream_ids}
+        stream_done = set()
+        s.sendall(h2_frame(0x01, 0x05, 3, sse_hb) + h2_frame(0x01, 0x05, 5, sse_hb))
+        while b"event-0" not in stream_bufs[3] or b"event-0" not in stream_bufs[5]:
+            ft, fl, sid, pl = h2_recv_frame(s)
+            if sid in stream_bufs and ft == 0x00:
+                stream_bufs[sid].extend(pl)
+            if sid in stream_bufs and (fl & 0x01):
+                stream_done.add(sid)
+        # Both 3 & 5 are now deterministically parked in RF_WAIT; open 7 & 9!
+        s.sendall(h2_frame(0x01, 0x05, 7, sse_hb) + h2_frame(0x01, 0x05, 9, sse_hb))
+        while len(stream_done) < len(stream_ids):
+            ft, fl, sid, pl = h2_recv_frame(s)
+            if sid in stream_bufs and ft == 0x00:
+                stream_bufs[sid].extend(pl)
+            if sid in stream_bufs and (fl & 0x01):
+                stream_done.add(sid)
+        expected_sse3 = b"data: event-0\n\ndata: event-1\n\ndata: event-2\n\n"
+        for sid in stream_ids:
+            assert bytes(stream_bufs[sid]) == expected_sse3, (sid, stream_bufs[sid])
+        s.close()
+    finally:
+        srv.stop(signal.SIGTERM)
+
+    # 12b. Connection / header / body / idle / write timeouts (and parked SSE exemption!).
+    short_env = {
+        "RF_HEADER_TIMEOUT_MS": "200",
+        "RF_BODY_TIMEOUT_MS": "200",
+        "RF_IDLE_TIMEOUT_MS": "250",
+        "RF_WRITE_TIMEOUT_MS": "250",
+    }
+    srv_to = RunningServer(
+        BIN_ASAN, "--port", "0", "--max-jobs", "8",
+        env_extra=short_env,
+    )
+    try:
+        # 1. H1 slowloris header drip -> 408 Request Timeout.
+        s = socket.create_connection(("127.0.0.1", srv_to.port), timeout=5)
+        s.settimeout(2.0)
+        s.sendall(b"GET / HTTP/1.1\r\nHost: s")
+        for _ in range(7):
+            time.sleep(0.04)
+            try:
+                s.sendall(b"x")
+            except OSError:
+                break
+        resp = b""
+        while True:
+            try:
+                d = s.recv(4096)
+                if not d:
+                    break
+                resp += d
+            except OSError:
+                break
+        s.close()
+        assert b"408 Request Timeout" in resp, resp
+
+        # 2. H1 stalled request body -> 408 Request Timeout.
+        s = socket.create_connection(("127.0.0.1", srv_to.port), timeout=5)
+        s.settimeout(2.0)
+        s.sendall(b"POST /echo HTTP/1.1\r\nHost: b\r\nContent-Length: 100\r\n\r\nhello")
+        resp = b""
+        while True:
+            d = s.recv(4096)
+            if not d:
+                break
+            resp += d
+        s.close()
+        assert b"408 Request Timeout" in resp, resp
+
+        # 3. H1 idle keep-alive connection -> silent close around 250ms (EOF, no 408).
+        s = socket.create_connection(("127.0.0.1", srv_to.port), timeout=5)
+        s.settimeout(2.0)
+        s.sendall(b"GET / HTTP/1.1\r\nHost: idle\r\n\r\n")
+        first = s.recv(4096)
+        assert b"200 OK" in first
+        t0 = time.monotonic()
+        eof = s.recv(4096)
+        dt = time.monotonic() - t0
+        s.close()
+        assert eof == b"" and 0.15 <= dt <= 1.5, (eof, dt)
+
+        # 4. Plaintext detect timeout (connect and send nothing).
+        s = socket.create_connection(("127.0.0.1", srv_to.port), timeout=5)
+        s.settimeout(2.0)
+        eof = s.recv(1024)
+        s.close()
+        assert eof == b""
+
+        # 5. H2 stalled request body -> 408 Request Timeout on that stream!
+        s = socket.create_connection(("127.0.0.1", srv_to.port), timeout=5)
+        s.settimeout(2.0)
+        s.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, b""))
+        ft, _, _, _ = h2_recv_frame(s)
+        assert ft == 0x04
+        s.sendall(h2_frame(0x04, 0x01, 0, b""))
+        # Send POST HEADERS *without* END_STREAM (flags=0x04 END_HEADERS only), then stall.
+        hb_post = (
+            hpack_lit_never(b":method", b"POST")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+            + hpack_lit_never(b":path", b"/echo")
+        )
+        s.sendall(h2_frame(0x01, 0x04, 1, hb_post))
+        got_timeout_body = b""
+        got_end_or_rst = False
+        while not got_end_or_rst:
+            ft, fl, sid, pl = h2_recv_frame(s)
+            if sid == 1 and ft == 0x00:
+                got_timeout_body += pl
+            if sid == 1 and ((fl & 0x01) or ft == 0x03):
+                got_end_or_rst = True
+        assert b"Request Timeout" in got_timeout_body, got_timeout_body
+
+        # 6. Idle H2 connection (0 active streams) receives GOAWAY and closes around 250ms!
+        got_goaway = False
+        while True:
+            try:
+                ft, _, _, _ = h2_recv_frame(s)
+                if ft == 0x07:  # GOAWAY
+                    got_goaway = True
+            except EOFError:
+                break
+        s.close()
+        assert got_goaway, "Expected GOAWAY on idle H2 connection"
+
+        # 7. H2 flow-control wedged slow reader -> server resets stream around 250ms!
+        s = socket.create_connection(("127.0.0.1", srv_to.port), timeout=5)
+        s.settimeout(2.0)
+        s.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, struct.pack("!HI", 0x04, 4096)))
+        ft, _, _, _ = h2_recv_frame(s)
+        assert ft == 0x04
+        s.sendall(h2_frame(0x04, 0x01, 0, b""))
+        hb_big = (
+            hpack_lit_never(b":method", b"GET")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+            + hpack_lit_never(b":path", b"/stream-fixed?bytes=65536&chunk=4096")
+        )
+        s.sendall(h2_frame(0x01, 0x05, 1, hb_big))
+        got_rst = False
+        while not got_rst:
+            ft, _, sid, _ = h2_recv_frame(s)
+            if sid == 1 and ft == 0x03:  # RST_STREAM
+                got_rst = True
+        s.close()
+        assert got_rst
+
+        # 8. Parked SSE EXEMPTION: 5 events x 110ms wait (~440ms > all 200ms/250ms timeouts!) completes!
+        expected_sse5 = b"".join(f"data: event-{i}\n\n".encode() for i in range(5))
+        for extra in (["--http1.1"], ["--http2-prior-knowledge"]):
+            code, _, _, body = curl_request(
+                f"http://127.0.0.1:{srv_to.port}/stream-sse?events=5&wait=110",
+                extra_args=extra,
+            )
+            assert code == 200 and body == expected_sse5, (extra, code, body)
+    finally:
+        srv_to.stop(signal.SIGTERM)
+
+    # 12c. TLS handshake timeout + bounded active stream count (RF_MAX_STREAMS=2).
+    srv_tls_to = RunningServer(
+        BIN_ASAN, "--port", "0",
+        "--cert", str(CERT_FILE), "--key", str(KEY_FILE),
+        "--max-jobs", "4",
+        env_extra={"RF_HEADER_TIMEOUT_MS": "200", "RF_MAX_STREAMS": "2"},
+    )
+    try:
+        # TLS handshake stall -> closed cleanly around 200ms.
+        s = socket.create_connection(("127.0.0.1", srv_tls_to.port), timeout=5)
+        s.settimeout(2.0)
+        s.sendall(b"\x16\x03\x01\x00\x80\x01\x00\x00")
+        eof = s.recv(1024)
+        s.close()
+        assert eof == b""
+
+        # Bounded active streams (RF_MAX_STREAMS=2): 4 concurrent 200ms SSE streams -> 2 succeed, 2 get 503!
+        def hit_sse(_: int) -> int:
+            c, _, _, _ = curl_request(
+                f"https://127.0.0.1:{srv_tls_to.port}/stream-sse?events=3&wait=120",
+                extra_args=["-k", "--http1.1"],
+            )
+            return c
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            codes = list(ex.map(hit_sse, range(4)))
+        assert codes.count(200) >= 2 and codes.count(503) >= 1, codes
+    finally:
+        srv_tls_to.stop(signal.SIGTERM)
+
+
+def test_wake_on_publication_suite() -> None:
+    log("Suite 13: Wake-on-publication (RF_WAIT_REVISION, lost-wake race, timer isolation, slow reader, cancel)")
+    srv = RunningServer(BIN_ASAN, "--port", "0", "--max-jobs", "4", "--max-conns", "64")
+    try:
+        def get_stats() -> dict[str, int]:
+            c, _, _, b = curl_request(f"http://127.0.0.1:{srv.port}/stats", extra_args=["--http1.1"])
+            assert c == 200
+            return {k: int(v) for k, v in (tok.split("=", 1) for tok in b.decode().strip().split())}
+
+        def publish(n: int = 1) -> int:
+            c, _, _, b = curl_request(
+                f"http://127.0.0.1:{srv.port}/publish?n={n}",
+                method="POST",
+                extra_args=["--http1.1"],
+            )
+            assert c == 200, (c, b)
+            return int(b.decode().strip().split("=")[1])
+
+        def read_h1_until(sock: socket.socket, needle: bytes, timeout: float = 3.0) -> bytes:
+            sock.settimeout(timeout)
+            buf = bytearray()
+            while needle not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            return bytes(buf)
+
+        # 13a. Instant wake on commit for H1 + H2 revision waiters parked with a 30s heartbeat!
+        s_h1 = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s_h1.sendall(b"GET /stream-rev?target=2&hb=30000 HTTP/1.1\r\nHost: pub\r\n\r\n")
+        init_h1 = read_h1_until(s_h1, b"data: ready\n\n")
+        assert b"200 OK" in init_h1 and b"data: ready\n\n" in init_h1
+
+        s_h2 = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s_h2.settimeout(3.0)
+        s_h2.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, b""))
+        ft, _, _, _ = h2_recv_frame(s_h2)
+        assert ft == 0x04
+        s_h2.sendall(h2_frame(0x04, 0x01, 0, b""))
+        hb_rev2 = (
+            hpack_lit_never(b":method", b"GET")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+            + hpack_lit_never(b":path", b"/stream-rev?target=2&hb=30000")
+        )
+        s_h2.sendall(h2_frame(0x01, 0x05, 1, hb_rev2))
+        h2_buf = bytearray()
+        while b"data: ready\n\n" not in h2_buf:
+            ft, _, sid, pl = h2_recv_frame(s_h2)
+            if sid == 1 and ft == 0x00:
+                h2_buf.extend(pl)
+
+        # Allow both streams to register as RF_WAIT_REVISION waiters, then publish twice.
+        time.sleep(0.03)
+        t0 = time.monotonic()
+        r1 = publish(1)
+        got1_h1 = read_h1_until(s_h1, f"data: rev-{r1}\n\n".encode())
+        assert f"data: rev-{r1}\n\n".encode() in got1_h1
+        while f"data: rev-{r1}\n\n".encode() not in h2_buf:
+            ft, _, sid, pl = h2_recv_frame(s_h2)
+            if sid == 1 and ft == 0x00:
+                h2_buf.extend(pl)
+        r2 = publish(1)
+        got2_h1 = read_h1_until(s_h1, b"0\r\n\r\n")
+        assert f"data: rev-{r2}\n\n".encode() in got2_h1
+        h2_done = False
+        while not h2_done:
+            ft, fl, sid, pl = h2_recv_frame(s_h2)
+            if sid == 1 and ft == 0x00:
+                h2_buf.extend(pl)
+            if sid == 1 and (fl & 0x01):
+                h2_done = True
+        dt = time.monotonic() - t0
+        assert f"data: rev-{r2}\n\n".encode() in h2_buf
+        assert dt < 1.0, f"Commit wake took too long ({dt:.3f}s)"
+        s_h1.close()
+        s_h2.close()
+
+        # 13b. Lost-wake race test (commit fires AFTER worker snapshots epoch, BEFORE RF_WAIT_REVISION registers!).
+        s_race_h1 = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s_race_h1.sendall(b"GET /stream-rev?target=1&hb=30000&race_ms=120 HTTP/1.1\r\nHost: race\r\n\r\n")
+        assert b"data: ready\n\n" in read_h1_until(s_race_h1, b"data: ready\n\n")
+
+        s_race_h2 = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s_race_h2.settimeout(3.0)
+        s_race_h2.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, b""))
+        ft, _, _, _ = h2_recv_frame(s_race_h2)
+        assert ft == 0x04
+        s_race_h2.sendall(h2_frame(0x04, 0x01, 0, b""))
+        hb_race = (
+            hpack_lit_never(b":method", b"GET")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+            + hpack_lit_never(b":path", b"/stream-rev?target=1&hb=30000&race_ms=120")
+        )
+        s_race_h2.sendall(h2_frame(0x01, 0x05, 1, hb_race))
+        race_h2_buf = bytearray()
+        while b"data: ready\n\n" not in race_h2_buf:
+            ft, _, sid, pl = h2_recv_frame(s_race_h2)
+            if sid == 1 and ft == 0x00:
+                race_h2_buf.extend(pl)
+
+        # Wait 35ms so both workers have snapshotted epoch & entered the 120ms pre-register sleep, then commit!
+        time.sleep(0.035)
+        t_race = time.monotonic()
+        r_race = publish(1)
+        got_race_h1 = read_h1_until(s_race_h1, b"0\r\n\r\n", timeout=3.0)
+        assert f"data: rev-{r_race}\n\n".encode() in got_race_h1, got_race_h1
+        race_h2_done = False
+        while not race_h2_done:
+            ft, fl, sid, pl = h2_recv_frame(s_race_h2)
+            if sid == 1 and ft == 0x00:
+                race_h2_buf.extend(pl)
+            if sid == 1 and (fl & 0x01):
+                race_h2_done = True
+        assert f"data: rev-{r_race}\n\n".encode() in race_h2_buf, race_h2_buf
+        assert (time.monotonic() - t_race) < 1.5, "Lost wake occurred (fell back to 30s heartbeat)!"
+        s_race_h1.close()
+        s_race_h2.close()
+
+        # 13c. Unrelated RF_WAIT timer streams are NOT woken early by rf_notify_commit()!
+        s_timer = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s_timer.sendall(b"GET /stream-timer-only?events=2&wait=600 HTTP/1.1\r\nHost: t\r\n\r\n")
+        assert b"data: event-0\n\n" in read_h1_until(s_timer, b"data: event-0\n\n")
+        time.sleep(0.03)  # Timer stream has now executed pull 2 -> RF_WAIT(600ms).
+        tp_before = get_stats()["timer_pulls"]
+        for _ in range(5):
+            publish(1)
+        time.sleep(0.05)
+        tp_after_pub = get_stats()["timer_pulls"]
+        assert tp_after_pub == tp_before, (
+            f"rf_notify_commit woke unrelated RF_WAIT timer stream! before={tp_before} after={tp_after_pub}"
+        )
+        # Verify the timer stream still finishes naturally after its 600ms wait.
+        rest_timer = read_h1_until(s_timer, b"0\r\n\r\n", timeout=3.0)
+        assert b"data: event-1\n\n" in rest_timer
+        s_timer.close()
+
+        # 13d. Slow reader + healthy broadcast + handler fairness + cancellation!
+        # Slow H2 reader with tiny 32-byte stream window stops reading after 'ready'.
+        s_slow = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s_slow.settimeout(3.0)
+        s_slow.sendall(H2_PREFACE + h2_frame(0x04, 0, 0, struct.pack("!HI", 0x04, 32)))
+        ft, _, _, _ = h2_recv_frame(s_slow)
+        assert ft == 0x04
+        s_slow.sendall(h2_frame(0x04, 0x01, 0, b""))
+        hb_slow = (
+            hpack_lit_never(b":method", b"GET")
+            + hpack_lit_never(b":scheme", b"http")
+            + hpack_lit_never(b":authority", b"localhost")
+            + hpack_lit_never(b":path", b"/stream-rev?target=5&hb=30000&pad=4096")
+        )
+        s_slow.sendall(h2_frame(0x01, 0x05, 1, hb_slow))
+        slow_buf = bytearray()
+        while b"data: ready\n\n" not in slow_buf:
+            ft, _, sid, pl = h2_recv_frame(s_slow)
+            if sid == 1 and ft == 0x00:
+                slow_buf.extend(pl)
+
+        # Open 6 healthy H1 revision waiters and 2 extra waiters we will cancel before commit!
+        healthy = []
+        for _ in range(6):
+            hs = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+            hs.sendall(b"GET /stream-rev?target=1&hb=30000 HTTP/1.1\r\nHost: h\r\n\r\n")
+            assert b"data: ready\n\n" in read_h1_until(hs, b"data: ready\n\n")
+            healthy.append(hs)
+
+        canceled = []
+        for _ in range(2):
+            cs = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+            set_rst_linger(cs)
+            cs.sendall(b"GET /stream-rev?target=1&hb=30000 HTTP/1.1\r\nHost: c\r\n\r\n")
+            assert b"data: ready\n\n" in read_h1_until(cs, b"data: ready\n\n")
+            canceled.append(cs)
+
+        time.sleep(0.03)
+        for cs in canceled:
+            cs.close()
+        time.sleep(0.02)
+
+        # Publish: all 6 healthy readers complete rapidly while slow reader stays backpressured,
+        # and fresh GET / requests succeed concurrently (handler slots reserved!).
+        r_broad = publish(1)
+        code_probe, _, _, body_probe = curl_request(f"http://127.0.0.1:{srv.port}/", extra_args=["--http1.1"])
+        assert code_probe == 200 and body_probe == b"ok\n"
+        for hs in healthy:
+            got = read_h1_until(hs, b"0\r\n\r\n", timeout=3.0)
+            assert f"data: rev-{r_broad}\n\n".encode() in got
+            hs.close()
+
+        # Cancel slow H2 reader cleanly with RST_STREAM and publish again to confirm no stale waiter.
+        s_slow.sendall(h2_frame(0x03, 0, 1, struct.pack("!I", 0x08)))
+        time.sleep(0.03)
+        publish(1)
+        s_slow.close()
+
+        # 13e. Bounded heartbeat fallback fires when no commit arrives.
+        s_hb = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s_hb.sendall(b"GET /stream-rev?target=1&hb=80 HTTP/1.1\r\nHost: hb\r\n\r\n")
+        assert b"data: ready\n\n" in read_h1_until(s_hb, b"data: ready\n\n")
+        time.sleep(0.02)
+        pulls_before_hb = get_stats()["pulls"]
+        time.sleep(0.22)
+        pulls_after_hb = get_stats()["pulls"]
+        assert pulls_after_hb > pulls_before_hb, (pulls_before_hb, pulls_after_hb)
+        r_hb = publish(1)
+        assert f"data: rev-{r_hb}\n\n".encode() in read_h1_until(s_hb, b"0\r\n\r\n", timeout=3.0)
+        s_hb.close()
+
+        time.sleep(0.08)
+        st = get_stats()
+        assert st["prod_open"] == 0, st
+    finally:
+        srv.stop(signal.SIGTERM)
 
 
 def main() -> int:
@@ -1032,7 +1661,10 @@ def main() -> int:
     test_optimized_smoke()
     test_tsan_concurrency_and_disconnects()
     test_macos_leaks()
-    log(f"ALL 10 E2E SUITES PASSED in {time.monotonic() - t_start:.2f}s!")
+    test_producers_and_observer_suite()
+    test_backpressure_and_timeouts_suite()
+    test_wake_on_publication_suite()
+    log(f"ALL 13 E2E SUITES PASSED in {time.monotonic() - t_start:.2f}s!")
     return 0
 
 

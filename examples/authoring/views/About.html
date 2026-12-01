@@ -1,0 +1,14 @@
+<article>
+<h1>{{ heading }}</h1>
+{{?open}}
+<p>Open now: {{ hours }}</p>
+{{/open}}
+{{^open}}
+<p>Currently closed.</p>
+{{/open}}
+<ul>
+{{#highlights |item|}}
+  <li>{{ item }}</li>
+{{/highlights}}
+</ul>
+</article>

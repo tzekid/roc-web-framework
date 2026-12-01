@@ -1,0 +1,16 @@
+{
+  "routes": [
+    {
+      "name": "dashboard",
+      "method": "GET",
+      "path": "/",
+      "description": "Admin overview page."
+    },
+    {
+      "name": "dish_delete",
+      "method": "DELETE",
+      "path": "/dishes/{id:U64}",
+      "description": "Delete a dish by numeric id."
+    }
+  ]
+}

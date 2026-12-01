@@ -8,3 +8,8 @@ __pycache__/
 *.pyc
 .DS_Store
 platform/targets/
+node_modules/
+*.o
+*.obj
+*.dSYM/
+examples/authoring/generated/*.json

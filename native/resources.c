@@ -175,6 +175,57 @@ static int read_method(const rf_request *req) {
 int rf_public_request(const rf_request *req, rf_response *r) {
   const uint8_t *q = memchr(req->target.ptr, '?', req->target.len);
   size_t n = q ? (size_t)(q - req->target.ptr) : req->target.len;
+#ifdef RF_DEV_HOST
+  const rf_slice path = {req->target.ptr, n};
+  if (rf_name_is(path, "/_dev") || rf_name_is(path, "/_dev/status") ||
+      rf_name_is(path, "/_dev/metrics")) {
+    memset(r, 0, sizeof(*r));
+    r->status = 200;
+    if (!read_method(req)) {
+      r->status = 405;
+      rf_set_header(r, "allow", "GET, HEAD");
+      return 1;
+    }
+    if (rf_name_is(path, "/_dev/metrics")) {
+      metrics(r);
+      return 1;
+    }
+    if (rf_name_is(path, "/_dev/status")) {
+      const char *name = getenv("ROC_WEB_DEV_INFO");
+      FILE *f = name ? fopen(name, "rb") : NULL;
+      if (!f) {
+        rf_error_response(r, 503);
+        return 1;
+      }
+      size_t limit = 1024 * 1024;
+      uint8_t *bytes = malloc(limit);
+      if (!bytes) {
+        fclose(f);
+        rf_error_response(r, 500);
+        return 1;
+      }
+      size_t used = fread(bytes, 1, limit, f);
+      int failed = ferror(f) || used == limit;
+      fclose(f);
+      if (failed) {
+        free(bytes);
+        rf_error_response(r, 500);
+        return 1;
+      }
+      r->body = (rf_slice){bytes, used};
+      rf_set_header(r, "content-type", "application/json");
+    } else {
+      r->body = dup_string(
+          "<!doctype html><meta charset=utf-8><title>Development "
+          "inspector</title><h1>Development inspector</h1><p><a "
+          "href=/_dev/status>Build status, routes and templates</a></p><p><a "
+          "href=/_dev/metrics>Runtime counters</a></p>");
+      rf_set_header(r, "content-type", "text/html; charset=utf-8");
+    }
+    rf_set_header(r, "cache-control", "no-store");
+    return 1;
+  }
+#endif
   const char *m = getenv("ROC_WEB_METRICS");
   if (m && *m && strlen(m) == n && !memcmp(req->target.ptr, m, n)) {
     memset(r, 0, sizeof(*r));

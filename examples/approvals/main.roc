@@ -4,7 +4,8 @@ import pf.Host
 import pf.Html
 import pf.Security
 import pf.MultipartFormData
-import pf.Sse
+import pf.Live
+import generated/Database
 import "screen.css" as stylesheet : Str
 import "live.js" as live_js : Str
 
@@ -45,10 +46,7 @@ init! = || {
 	if Security.matches!(editor, reader) {
 		return Err(InitFailed("Use separate editor and reader credentials."))
 	}
-	schema = Host.perform!("db.migrate", Json.to_str({ migrations: [{ version: 1.I64, name: "approval queue", sql: "CREATE TABLE approvals(id TEXT PRIMARY KEY,title TEXT NOT NULL,attachment BLOB NOT NULL) STRICT;" }] }))
-	if !schema.starts_with("{\"ok\":") {
-		return Err(InitFailed("Cannot migrate approvals database"))
-	}
+	Database.open!()?
 	Ok({ editor, reader, csrf: Security.token!() })
 }
 
@@ -201,20 +199,5 @@ changes! = |req| {
 		Ok({ before, after }) => { epoch: before, revision: I64.from_str(after) ?? 0 }
 		Err(NotFound) => { epoch: "", revision: 0.I64 }
 	}
-	Ok(Web.stream(Sse.unfold!(cur, next!)))
-}
-
-next! : Cursor => Try(Sse.Step(Cursor), [RequestFailed(Str)])
-next! = |cursor| {
-	raw = Host.perform!("db.events", Json.to_str({ cursor, stream: "approvals", limit: 32.I64 }))
-	batch : Try(Feed, _)
-	batch = Json.parse(raw)
-	data = batch ? |_| RequestFailed("Cannot resume feed")
-	next = data.ok.next_cursor
-	if data.ok.events.is_empty() and data.ok.status == "ok" {
-		return Ok(Wait({ state: next, wake: After(250) }))
-	}
-	id = Sse.event_id("${next.epoch}:${next.revision.to_str()}") ? |_| RequestFailed("Invalid revision")
-	event = Sse.Event.named_with("revision", [data.ok.status], { id, retry: Sse.retry_after(300) })
-	Ok(Emit({ state: next, event, wake: After(250) }))
+	Ok(Web.stream(Live.revisions!("approvals", cur, || Bool.True)))
 }

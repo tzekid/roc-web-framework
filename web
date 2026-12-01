@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 from tools.build_lock import locked
+from tools.project import generate
 
 ROOT = Path(__file__).resolve().parent
 
@@ -19,22 +20,29 @@ def run(argv):
     subprocess.run([str(x) for x in argv], check=True)
 
 
-def compiler_target():
+def compiler_target(baseline=False):
     cpu = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}.get(platform.machine().lower())
     os_name = {"Darwin": "mac", "Windows": "win", "Linux": "musl"}.get(platform.system())
     if not cpu or not os_name:
         raise SystemExit(f"Unsupported host: {platform.machine()} {platform.system()}")
+    if baseline:
+        if cpu!="x64" or os_name!="musl":
+            raise SystemExit("--baseline requires x86-64 Linux")
+        return "x64v1musl"
     return cpu + os_name
 
 
 def build(args):
     app = Path(args.app).resolve(strict=True)
-    target = compiler_target()
+    generate(app,ROOT)
+    target = compiler_target(args.baseline)
+    if args.static and (platform.system()!="Linux" or not list(Path("/lib").glob("ld-musl-*.so.1"))):
+        raise SystemExit("--static requires a native musl Linux toolchain")
     output = Path(args.output).resolve() if args.output else app.with_suffix(".exe" if os.name == "nt" else "")
     if output == app:
         raise SystemExit("Output would overwrite the Roc application")
     output.parent.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(os.fsencode(str(app)) + bytes([args.system_libs, args.action == "dev"])).hexdigest()[:16]
+    key = hashlib.sha256(os.fsencode(str(app)) + bytes([args.system_libs, args.action == "dev", args.static,args.baseline])).hexdigest()[:16]
     tmp = ROOT / ".build" / "apps" / f"{target}-{key}"
     tmp.mkdir(parents=True, exist_ok=True)
     with locked(tmp / "build.lock"):
@@ -43,7 +51,7 @@ def build(args):
         if not args.system_libs:
             run([sys.executable, ROOT / "tools/vendor.py"])
         run(["cmake", "-S", ROOT, "-B", tmp, "-DCMAKE_BUILD_TYPE=Release",
-             f"-DRF_APP_ARCHIVE={app_lib}", f"-DRF_DEV_HOST={'ON' if args.action=='dev' else 'OFF'}", f"-DRF_SYSTEM_LIBS={'ON' if args.system_libs else 'OFF'}"])
+             f"-DRF_STATIC={'ON' if args.static else 'OFF'}", f"-DRF_BASELINE={'ON' if args.baseline else 'OFF'}", f"-DRF_APP_ARCHIVE={app_lib}", f"-DRF_DEV_HOST={'ON' if args.action=='dev' else 'OFF'}", f"-DRF_SYSTEM_LIBS={'ON' if args.system_libs else 'OFF'}"])
         run(["cmake", "--build", tmp, "--config", "Release", "--target", "roc-web-app", "--parallel", min(8, os.cpu_count() or 1)])
         filename = "roc-web-app.exe" if os.name == "nt" else "roc-web-app"
         product = tmp / filename
@@ -61,16 +69,29 @@ def build(args):
 
 
 def main():
+    if sys.argv[1:] == ["lsp"]:
+        os.execv(sys.executable,[sys.executable,str(ROOT/"tools/lsp.py")])
+    if len(sys.argv)>1 and sys.argv[1] in {"db","views","routes"}:
+        run([sys.executable,ROOT/"tools"/(sys.argv[1]+".py"),*sys.argv[2:]])
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="action", required=True)
     for command in ["build", "run", "dev"]:
         sub = subs.add_parser(command)
         sub.add_argument("app", nargs="?", default="main.roc")
         sub.add_argument("-o", "--output")
+        sub.add_argument("--baseline",action="store_true",help="target the baseline x86-64 Linux instruction set")
+        sub.add_argument("--static",action="store_true",help="link a standalone native musl Linux executable")
         sub.add_argument("--system-libs", action="store_true", help="use installed development libraries in place of locked sources")
+    sub = subs.add_parser("check")
+    sub.add_argument("app",nargs="?",default="main.roc")
     sub = subs.add_parser("new")
     sub.add_argument("directory")
     opts = parser.parse_args()
+    if opts.action == "check":
+        generate(Path(opts.app),ROOT)
+        run(["roc","check",opts.app])
+        return
     if opts.action == "new":
         dest = Path(opts.directory).resolve()
         dest.mkdir(parents=True, exist_ok=True)
@@ -83,7 +104,7 @@ def main():
     exe = build(opts)
     if opts.action == "dev":
         from tools.hot import serve
-        sys.exit(serve(ROOT,Path(opts.app).resolve(),exe,compiler_target(),lambda: None,exe.with_suffix(".lib")))
+        sys.exit(serve(ROOT,Path(opts.app).resolve(),exe,compiler_target(opts.baseline),lambda: generate(Path(opts.app),ROOT),exe.with_suffix(".lib")))
     if opts.action == "run":
         os.execv(exe, [str(exe)])
 

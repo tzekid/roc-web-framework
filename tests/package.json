@@ -1,0 +1,6 @@
+{
+  "name": "roc-web-browser-tests",
+  "private": true,
+  "scripts": {"test": "node browser.cjs"},
+  "devDependencies": {"playwright": "1.65.1"}
+}

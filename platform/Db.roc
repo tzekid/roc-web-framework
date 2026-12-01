@@ -1,0 +1,1080 @@
+import Host
+
+## Durable SQLite storage, migrations, atomic commands, and event cursors.
+##
+## Every effectful function dispatches to the private platform host bridge
+## `Host.perform! : Str, Str => Str` using an operation name prefixed with
+## `"db."` and a JSON payload, unwrapping the `{"ok": ...}` / `{"error": ...}`
+## response envelope from `native/storage.c`.
+Db :: [].{
+    DbError : [
+        StorageError(Str),
+        Conflict(Str),
+        RevisionConflict(Str),
+        AuthorizerDenied(Str),
+        Timeout(Str),
+        QueueFull(Str),
+        LimitExceeded(Str),
+        DecodeError(Str),
+        EncodeError(Str),
+    ]
+
+    Cursor : {
+        epoch : Str,
+        revision : I64,
+    }
+
+    CursorInfo : {
+        epoch : Str,
+        revision : I64,
+        min_available_revision : I64,
+    }
+
+    ## SQLite stores booleans as INTEGER (0/1). `SqlBool` parses both JSON
+    ## booleans (`true`/`false`) and SQLite integers (`0`/`1`).
+    SqlBool := [False, True].{
+        to_bool : SqlBool -> Bool
+        to_bool = |b|
+            match b {
+                True => Bool.True
+                False => Bool.False
+            }
+
+        from_bool : Bool -> SqlBool
+        from_bool = |b| if b SqlBool.True else SqlBool.False
+
+        to_param : SqlBool -> Param
+        to_param = |b| Param.Bool(b.to_bool())
+
+        is_eq : SqlBool, SqlBool -> Bool
+        is_eq = |a, b| a.to_bool() == b.to_bool()
+
+        parser_for = |enc| |state| {
+            match enc.parse_bool(state) {
+                Ok(r) => Ok({ value: SqlBool.from_bool(r.value), rest: r.rest })
+                Err(_) => {
+                    r = enc.parse_i64(state)?
+                    Ok({ value: if r.value == 0 SqlBool.False else SqlBool.True, rest: r.rest })
+                }
+            }
+        }
+    }
+
+    ## Binary blob encoded as lowercase hex. Wire format in `storage.c` emits
+    ## `{"$type":"blob","hex":"...","blob_hex":"..."}` and accepts `{"blob_hex":"..."}`
+    ## or `{"$type":"blob","hex":"..."}`.
+    Blob : { blob_hex : Str }
+
+    blob_from_hex : Str -> Blob
+    blob_from_hex = |hex| { blob_hex: hex }
+
+    NullStr := [Null, Value(Str)].{
+        is_null : NullStr -> Bool
+        is_null = |v|
+            match v {
+                Null => Bool.True
+                Value(_) => Bool.False
+            }
+
+        to_try : NullStr -> Try(Str, [WasNull])
+        to_try = |v|
+            match v {
+                Null => Err(WasNull)
+                Value(s) => Ok(s)
+            }
+
+        with_default : NullStr, Str -> Str
+        with_default = |v, fallback|
+            match v {
+                Null => fallback
+                Value(s) => s
+            }
+
+        to_param : NullStr -> Param
+        to_param = |v|
+            match v {
+                Null => Param.Null
+                Value(s) => Param.Text(s)
+            }
+
+        to_json_param : NullStr -> Param
+        to_json_param = |v|
+            match v {
+                Null => Param.Null
+                Value(s) => Param.Json(s)
+            }
+
+        is_eq : NullStr, NullStr -> Bool
+        is_eq = |a, b|
+            match (a, b) {
+                (Null, Null) => Bool.True
+                (Value(x), Value(y)) => x == y
+                _ => Bool.False
+            }
+
+        parser_for = |enc| |state| {
+            match enc.parse_null(state) {
+                Ok(rest) => Ok({ value: NullStr.Null, rest })
+                Err(_) => {
+                    r = enc.parse_str(state)?
+                    Ok({ value: NullStr.Value(r.value), rest: r.rest })
+                }
+            }
+        }
+    }
+
+    NullI64 := [Null, Value(I64)].{
+        is_null : NullI64 -> Bool
+        is_null = |v|
+            match v {
+                Null => Bool.True
+                Value(_) => Bool.False
+            }
+
+        to_try : NullI64 -> Try(I64, [WasNull])
+        to_try = |v|
+            match v {
+                Null => Err(WasNull)
+                Value(n) => Ok(n)
+            }
+
+        with_default : NullI64, I64 -> I64
+        with_default = |v, fallback|
+            match v {
+                Null => fallback
+                Value(n) => n
+            }
+
+        to_param : NullI64 -> Param
+        to_param = |v|
+            match v {
+                Null => Param.Null
+                Value(n) => Param.Int(n)
+            }
+
+        is_eq : NullI64, NullI64 -> Bool
+        is_eq = |a, b|
+            match (a, b) {
+                (Null, Null) => Bool.True
+                (Value(x), Value(y)) => x == y
+                _ => Bool.False
+            }
+
+        parser_for = |enc| |state| {
+            match enc.parse_null(state) {
+                Ok(rest) => Ok({ value: NullI64.Null, rest })
+                Err(_) => {
+                    r = enc.parse_i64(state)?
+                    Ok({ value: NullI64.Value(r.value), rest: r.rest })
+                }
+            }
+        }
+    }
+
+    NullF64 := [Null, Value(F64)].{
+        is_null : NullF64 -> Bool
+        is_null = |v|
+            match v {
+                Null => Bool.True
+                Value(_) => Bool.False
+            }
+
+        to_try : NullF64 -> Try(F64, [WasNull])
+        to_try = |v|
+            match v {
+                Null => Err(WasNull)
+                Value(x) => Ok(x)
+            }
+
+        with_default : NullF64, F64 -> F64
+        with_default = |v, fallback|
+            match v {
+                Null => fallback
+                Value(x) => x
+            }
+
+        to_param : NullF64 -> Param
+        to_param = |v|
+            match v {
+                Null => Param.Null
+                Value(x) => Param.Real(x)
+            }
+
+        is_eq : NullF64, NullF64 -> Bool
+        is_eq = |a, b|
+            match (a, b) {
+                (Null, Null) => Bool.True
+                (Value(x), Value(y)) => x == y
+                _ => Bool.False
+            }
+
+        parser_for = |enc| |state| {
+            match enc.parse_null(state) {
+                Ok(rest) => Ok({ value: NullF64.Null, rest })
+                Err(_) => {
+                    r = enc.parse_f64(state)?
+                    Ok({ value: NullF64.Value(r.value), rest: r.rest })
+                }
+            }
+        }
+    }
+
+    NullBool := [Null, Value(Bool)].{
+        is_null : NullBool -> Bool
+        is_null = |v|
+            match v {
+                Null => Bool.True
+                Value(_) => Bool.False
+            }
+
+        to_try : NullBool -> Try(Bool, [WasNull])
+        to_try = |v|
+            match v {
+                Null => Err(WasNull)
+                Value(b) => Ok(b)
+            }
+
+        with_default : NullBool, Bool -> Bool
+        with_default = |v, fallback|
+            match v {
+                Null => fallback
+                Value(b) => b
+            }
+
+        to_param : NullBool -> Param
+        to_param = |v|
+            match v {
+                Null => Param.Null
+                Value(b) => Param.Bool(b)
+            }
+
+        is_eq : NullBool, NullBool -> Bool
+        is_eq = |a, b|
+            match (a, b) {
+                (Null, Null) => Bool.True
+                (Value(x), Value(y)) => x == y
+                _ => Bool.False
+            }
+
+        parser_for = |enc| |state| {
+            match enc.parse_null(state) {
+                Ok(rest) => Ok({ value: NullBool.Null, rest })
+                Err(_) => {
+                    match enc.parse_bool(state) {
+                        Ok(r) => Ok({ value: NullBool.Value(r.value), rest: r.rest })
+                        Err(_) => {
+                            r = enc.parse_i64(state)?
+                            Ok({ value: NullBool.Value(r.value != 0), rest: r.rest })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    NullBlob := [Null, Value(Blob)].{
+        is_null : NullBlob -> Bool
+        is_null = |v|
+            match v {
+                Null => Bool.True
+                Value(_) => Bool.False
+            }
+
+        to_try : NullBlob -> Try(Blob, [WasNull])
+        to_try = |v|
+            match v {
+                Null => Err(WasNull)
+                Value(b) => Ok(b)
+            }
+
+        to_param : NullBlob -> Param
+        to_param = |v|
+            match v {
+                Null => Param.Null
+                Value(b) => Param.Blob(b.blob_hex)
+            }
+
+        is_eq : NullBlob, NullBlob -> Bool
+        is_eq = |a, b|
+            match (a, b) {
+                (Null, Null) => Bool.True
+                (Value(x), Value(y)) => x.blob_hex == y.blob_hex
+                _ => Bool.False
+            }
+
+        parser_for = |enc| |state| {
+            match enc.parse_null(state) {
+                Ok(rest) => Ok({ value: NullBlob.Null, rest })
+                Err(_) => {
+                    res = (Dict.parser_for(enc))(state)?
+                    d : Dict(Str, Str)
+                    d = res.value
+                    hex = d.get("hex").ok_or(d.get("blob_hex").ok_or(""))
+                    Ok({ value: NullBlob.Value({ blob_hex: hex }), rest: res.rest })
+                }
+            }
+        }
+    }
+
+    Param := [
+        Null,
+        Int(I64),
+        Real(F64),
+        Text(Str),
+        Bool(Bool),
+        Blob(Str),
+        Json(Str),
+    ].{
+        is_eq : Param, Param -> Bool
+        is_eq = |a, b|
+            match (a, b) {
+                (Null, Null) => Bool.True
+                (Int(x), Int(y)) => x == y
+                (Real(x), Real(y)) => x == y
+                (Text(x), Text(y)) => x == y
+                (Bool(x), Bool(y)) => x == y
+                (Blob(x), Blob(y)) => x == y
+                (Json(x), Json(y)) => x == y
+                _ => Bool.False
+            }
+    }
+
+    Params := [
+        Named(Dict(Str, Param)),
+        Positional(List(Param)),
+    ]
+
+    Statement : {
+        sql : Str,
+        params : Params,
+    }
+
+    EventInput : {
+        stream : Str,
+        type : Str,
+        entity_id : NullStr,
+        payload_json : Str,
+    }
+
+    StoredEvent : {
+        revision : I64,
+        epoch : Str,
+        stream : Str,
+        type : Str,
+        entity_id : NullStr,
+        payload_json : Str,
+        created_at : Str,
+    }
+
+    Idempotency : {
+        scope : Str,
+        key : Str,
+        digest : NullStr,
+        ttl_seconds : NullI64,
+    }
+
+    CommandRequest : {
+        statements : List(Statement),
+        events : List(EventInput),
+        idempotency : [None, Scoped(Idempotency)],
+        expected_revision : NullI64,
+    }
+
+    StatementResult : {
+        changes : I64,
+        last_insert_rowid : I64,
+    }
+
+    CommandResult : {
+        replayed : Bool,
+        epoch : Str,
+        revision : I64,
+        digest : Str,
+        results : List(StatementResult),
+        events : List(StoredEvent),
+    }
+
+    QueryResult(row) : {
+        rows : List(row),
+        row_count : I64,
+        cursor : Cursor,
+    }
+
+    OneResult(row) : {
+        row : [Found(row), NotFound],
+        cursor : Cursor,
+    }
+
+    ExecResult : {
+        changes : I64,
+        last_insert_rowid : I64,
+        revision : I64,
+        epoch : Str,
+        events : List(StoredEvent),
+    }
+
+    ExecManyResult(row) : {
+        changes : I64,
+        last_insert_rowid : I64,
+        rows : List(row),
+        revision : I64,
+        epoch : Str,
+        events : List(StoredEvent),
+    }
+
+    ExecOneResult(row) : {
+        changes : I64,
+        last_insert_rowid : I64,
+        row : [Found(row), NotFound],
+        revision : I64,
+        epoch : Str,
+        events : List(StoredEvent),
+    }
+
+    EventsRequest : {
+        cursor : [Start, At(Cursor)],
+        stream : NullStr,
+        event_type : NullStr,
+        limit : I64,
+    }
+
+    EventsResponse := [
+        Ok({
+            epoch : Str,
+            head_revision : I64,
+            min_available_revision : I64,
+            has_more : Bool,
+            next_cursor : Cursor,
+            events : List(StoredEvent),
+        }),
+        Gap({
+            reason : Str,
+            epoch : Str,
+            head_revision : I64,
+            min_available_revision : I64,
+            gap_from : I64,
+            gap_to : I64,
+            next_cursor : Cursor,
+        }),
+        Reset({
+            reason : Str,
+            epoch : Str,
+            head_revision : I64,
+            min_available_revision : I64,
+            next_cursor : Cursor,
+        }),
+    ]
+
+    PruneEventsRequest : [
+        BeforeRevision(I64),
+        KeepLast(I64),
+    ]
+
+    PruneEventsResult : {
+        deleted : I64,
+        min_available_revision : I64,
+        head_revision : I64,
+        epoch : Str,
+    }
+
+    MigrationSpec : {
+        version : I64,
+        name : Str,
+        checksum : Str,
+        statements : List(Str),
+    }
+
+    MigrationRecord : {
+        version : I64,
+        name : Str,
+        checksum : Str,
+        applied_at : Str,
+    }
+
+    MigrateResult : {
+        applied : List(I64),
+        already_applied : List(I64),
+        schema_version : I64,
+        epoch : Str,
+    }
+
+    MigrationsResult : {
+        schema_version : I64,
+        migrations : List(MigrationRecord),
+    }
+
+    BackupRequest : {
+        path : Str,
+        verify : Bool,
+    }
+
+    BackupResult : {
+        path : Str,
+        bytes : I64,
+        sha256 : Str,
+        epoch : Str,
+        head_revision : I64,
+        schema_version : I64,
+        verified : Bool,
+    }
+
+    RestoreRequest : {
+        path : Str,
+        verify : Bool,
+        rotate_epoch : Bool,
+    }
+
+    RestoreResult : {
+        restored_from : Str,
+        previous_epoch : Str,
+        epoch : Str,
+        head_revision : I64,
+        schema_version : I64,
+        verified : Bool,
+    }
+
+    VerifyResult : {
+        integrity : Str,
+        foreign_key_violations : List(Str),
+    }
+
+    InfoResult : {
+        path : Str,
+        sqlite_version : Str,
+        journal_mode : Str,
+        epoch : Str,
+        head_revision : I64,
+        min_available_revision : I64,
+        schema_version : I64,
+        max_readers : I64,
+        open_readers : I64,
+        active_readers : I64,
+        reader_waiters : I64,
+        max_read_waiters : I64,
+        read_wait_ms : I64,
+        writer_busy : Bool,
+        writer_waiters : I64,
+        max_write_waiters : I64,
+        write_wait_ms : I64,
+        max_stmt_ms : I64,
+        max_rows : I64,
+        max_result_bytes : I64,
+    }
+
+    # Internal JSON envelope shapes
+    ErrorEnvelope : { error : Str }
+    OkEnvelope(a) : { ok : a }
+    OneProbeBody : { found : Bool, cursor : Cursor }
+    EventsStatusProbe : { status : Str }
+    EventsOkWire : {
+        epoch : Str,
+        head_revision : I64,
+        min_available_revision : I64,
+        has_more : Bool,
+        next_cursor : Cursor,
+        events : List(StoredEvent),
+    }
+    EventsGapWire : {
+        reason : Str,
+        epoch : Str,
+        head_revision : I64,
+        min_available_revision : I64,
+        gap_from : I64,
+        gap_to : I64,
+        next_cursor : Cursor,
+    }
+    EventsResetWire : {
+        reason : Str,
+        epoch : Str,
+        head_revision : I64,
+        min_available_revision : I64,
+        next_cursor : Cursor,
+    }
+
+    # ------------------------------------------------------------------------
+    # Builders
+    # ------------------------------------------------------------------------
+
+    named : List((Str, Param)) -> Params
+    named = |pairs| Params.Named(Dict.from_list(pairs))
+
+    positional : List(Param) -> Params
+    positional = |values| Params.Positional(values)
+
+    stmt : Str, List((Str, Param)) -> Statement
+    stmt = |sql, pairs| { sql, params: named(pairs) }
+
+    stmt_positional : Str, List(Param) -> Statement
+    stmt_positional = |sql, values| { sql, params: positional(values) }
+
+    event : { stream : Str, type : Str, entity_id : NullStr, payload_json : Str } -> EventInput
+    event = |e| e
+
+    idempotent : { scope : Str, key : Str } -> [None, Scoped(Idempotency)]
+    idempotent = |cfg|
+        Scoped({
+            scope: cfg.scope,
+            key: cfg.key,
+            digest: NullStr.Null,
+            ttl_seconds: NullI64.Null,
+        })
+
+    idempotent_with_digest : { scope : Str, key : Str, digest : Str, ttl_seconds : NullI64 } -> [None, Scoped(Idempotency)]
+    idempotent_with_digest = |cfg|
+        Scoped({
+            scope: cfg.scope,
+            key: cfg.key,
+            digest: NullStr.Value(cfg.digest),
+            ttl_seconds: cfg.ttl_seconds,
+        })
+
+    # ------------------------------------------------------------------------
+    # Pure JSON Encoding Helpers
+    # ------------------------------------------------------------------------
+
+    join_comma : List(Str) -> Str
+    join_comma = |items| {
+        items.fold(
+            "",
+            |acc, item| if acc.is_empty() item else "${acc},${item}",
+        )
+    }
+
+    encode_null_str : NullStr -> Str
+    encode_null_str = |v|
+        match v {
+            Null => "null"
+            Value(s) => Encoding.Json.to_str(s)
+        }
+
+    encode_null_i64 : NullI64 -> Str
+    encode_null_i64 = |v|
+        match v {
+            Null => "null"
+            Value(n) => Encoding.Json.to_str(n)
+        }
+
+    encode_param_json : Param -> Try(Str, DbError)
+    encode_param_json = |p|
+        match p {
+            Null => Ok("null")
+            Int(n) => Ok(Encoding.Json.to_str(n))
+            Real(x) =>
+                match Encoding.Json.to_str_try(x) {
+                    Ok(s) => Ok(s)
+                    Err(Infinity) => Err(EncodeError("non-finite F64 parameter: Infinity"))
+                    Err(NegativeInfinity) => Err(EncodeError("non-finite F64 parameter: -Infinity"))
+                    Err(NaN) => Err(EncodeError("non-finite F64 parameter: NaN"))
+                }
+            Text(s) => Ok(Encoding.Json.to_str(s))
+            Bool(b) => Ok(Encoding.Json.to_str(b))
+            Blob(hex) => {
+                hex_json = Encoding.Json.to_str(hex)
+                Ok("{\"$type\":\"blob\",\"hex\":${hex_json}}")
+            }
+            Json(raw) => {
+                raw_json = Encoding.Json.to_str(raw)
+                Ok("{\"$type\":\"json\",\"value\":${raw_json}}")
+            }
+        }
+
+    encode_params_json : Params -> Try(Str, DbError)
+    encode_params_json = |params|
+        match params {
+            Positional(items) => {
+                init : Try(List(Str), DbError)
+                init = Ok([])
+                encoded = items.fold(
+                    init,
+                    |acc, p|
+                        match acc {
+                            Err(e) => Err(e)
+                            Ok(list) =>
+                                match encode_param_json(p) {
+                                    Ok(s) => Ok(list.append(s))
+                                    Err(e) => Err(e)
+                                }
+                        },
+                )?
+                Ok("[${join_comma(encoded)}]")
+            }
+            Named(dict) => {
+                entries = dict.to_list()
+                init : Try(List(Str), DbError)
+                init = Ok([])
+                encoded = entries.fold(
+                    init,
+                    |acc, pair|
+                        match acc {
+                            Err(e) => Err(e)
+                            Ok(list) =>
+                                match encode_param_json(pair.1) {
+                                    Ok(v_json) => {
+                                        k_json = Encoding.Json.to_str(pair.0)
+                                        Ok(list.append("${k_json}:${v_json}"))
+                                    }
+                                    Err(e) => Err(e)
+                                }
+                        },
+                )?
+                Ok("{${join_comma(encoded)}}")
+            }
+        }
+
+    encode_statement_json : Statement -> Try(Str, DbError)
+    encode_statement_json = |st| {
+        sql_json = Encoding.Json.to_str(st.sql)
+        params_json = encode_params_json(st.params)?
+        Ok("{\"sql\":${sql_json},\"params\":${params_json}}")
+    }
+
+    encode_event_input_json : EventInput -> Str
+    encode_event_input_json = |ev| {
+        stream_json = Encoding.Json.to_str(ev.stream)
+        type_json = Encoding.Json.to_str(ev.type)
+        eid_json = encode_null_str(ev.entity_id)
+        pj_json = Encoding.Json.to_str(ev.payload_json)
+        "{\"stream\":${stream_json},\"type\":${type_json},\"entity_id\":${eid_json},\"payload_json\":${pj_json}}"
+    }
+
+    encode_command_json : CommandRequest -> Try(Str, DbError)
+    encode_command_json = |req| {
+        init : Try(List(Str), DbError)
+        init = Ok([])
+        stmts = req.statements.fold(
+            init,
+            |acc, st|
+                match acc {
+                    Err(e) => Err(e)
+                    Ok(list) =>
+                        match encode_statement_json(st) {
+                            Ok(s) => Ok(list.append(s))
+                            Err(e) => Err(e)
+                        }
+                },
+        )?
+        events_parts = req.events.map(encode_event_input_json)
+        idem_json =
+            match req.idempotency {
+                None => "null"
+                Scoped(cfg) => {
+                    s_json = Encoding.Json.to_str(cfg.scope)
+                    k_json = Encoding.Json.to_str(cfg.key)
+                    d_json = encode_null_str(cfg.digest)
+                    t_json = encode_null_i64(cfg.ttl_seconds)
+                    "{\"scope\":${s_json},\"key\":${k_json},\"digest\":${d_json},\"ttl_seconds\":${t_json}}"
+                }
+            }
+        exp_rev_json = encode_null_i64(req.expected_revision)
+        Ok("{\"statements\":[${join_comma(stmts)}],\"events\":[${join_comma(events_parts)}],\"idempotency\":${idem_json},\"expected_revision\":${exp_rev_json}}")
+    }
+
+    encode_events_request_json : EventsRequest -> Str
+    encode_events_request_json = |req| {
+        cursor_json =
+            match req.cursor {
+                Start => "null"
+                At(c) => {
+                    ep_json = Encoding.Json.to_str(c.epoch)
+                    rev_json = Encoding.Json.to_str(c.revision)
+                    "{\"epoch\":${ep_json},\"revision\":${rev_json}}"
+                }
+            }
+        stream_json = encode_null_str(req.stream)
+        type_json = encode_null_str(req.event_type)
+        limit_json = Encoding.Json.to_str(req.limit)
+        "{\"cursor\":${cursor_json},\"stream\":${stream_json},\"event_type\":${type_json},\"limit\":${limit_json}}"
+    }
+
+    encode_migrations_json : List(MigrationSpec) -> Str
+    encode_migrations_json = |specs| {
+        parts = specs.map(|m| {
+            ver_json = Encoding.Json.to_str(m.version)
+            name_json = Encoding.Json.to_str(m.name)
+            chk_json = Encoding.Json.to_str(m.checksum)
+            stmts_json = Encoding.Json.to_str(m.statements)
+            "{\"version\":${ver_json},\"name\":${name_json},\"checksum\":${chk_json},\"statements\":${stmts_json}}"
+        })
+        "{\"migrations\":[${join_comma(parts)}]}"
+    }
+
+    # ------------------------------------------------------------------------
+    # Pure Response Envelope Decoding Helpers
+    # ------------------------------------------------------------------------
+
+    classify_error : Str -> DbError
+    classify_error = |msg|
+        if msg.starts_with("idempotency_conflict:")
+            Conflict(msg)
+        else if msg.starts_with("revision_conflict:")
+            RevisionConflict(msg)
+        else if msg.starts_with("authorizer_denied:")
+            AuthorizerDenied(msg)
+        else if msg.starts_with("statement_timeout:")
+            or msg.starts_with("read_queue_timeout:")
+            or msg.starts_with("write_queue_timeout:")
+            Timeout(msg)
+        else if msg.starts_with("read_queue_full:")
+            or msg.starts_with("write_queue_full:")
+            QueueFull(msg)
+        else if msg.starts_with("result_rows_limit:")
+            or msg.starts_with("result_bytes_limit:")
+            LimitExceeded(msg)
+        else
+            StorageError(msg)
+
+    check_error_envelope : Str -> Try(Str, DbError)
+    check_error_envelope = |raw| {
+        parsed : Try(ErrorEnvelope, [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(raw)
+        match parsed {
+            Ok(env) => Err(classify_error(env.error))
+            Err(_) => Ok(raw)
+        }
+    }
+
+    decode_one_probe : Str -> Try(OneProbeBody, DbError)
+    decode_one_probe = |raw| {
+        parsed : Try(OkEnvelope(OneProbeBody), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    decode_events_response : Str -> Try(EventsResponse, DbError)
+    decode_events_response = |raw| {
+        ok_raw = check_error_envelope(raw)?
+        probe : Try(OkEnvelope(EventsStatusProbe), [InvalidJson(Str)])
+        probe = Encoding.Json.parse(ok_raw)
+        status =
+            match probe {
+                Ok(env) => env.ok.status
+                Err(InvalidJson(msg)) => return Err(DecodeError(msg))
+            }
+        if status == "ok" {
+            parsed : Try(OkEnvelope(EventsOkWire), [InvalidJson(Str)])
+            parsed = Encoding.Json.parse(ok_raw)
+            match parsed {
+                Ok(env) => Ok(EventsResponse.Ok(env.ok))
+                Err(InvalidJson(msg)) => Err(DecodeError(msg))
+            }
+        } else if status == "gap" {
+            parsed : Try(OkEnvelope(EventsGapWire), [InvalidJson(Str)])
+            parsed = Encoding.Json.parse(ok_raw)
+            match parsed {
+                Ok(env) => Ok(EventsResponse.Gap(env.ok))
+                Err(InvalidJson(msg)) => Err(DecodeError(msg))
+            }
+        } else if status == "reset" {
+            parsed : Try(OkEnvelope(EventsResetWire), [InvalidJson(Str)])
+            parsed = Encoding.Json.parse(ok_raw)
+            match parsed {
+                Ok(env) => Ok(EventsResponse.Reset(env.ok))
+                Err(InvalidJson(msg)) => Err(DecodeError(msg))
+            }
+        } else {
+            Err(DecodeError("unexpected db.events status: ${status}"))
+        }
+    }
+
+    # ------------------------------------------------------------------------
+    # Host Bridge Calls (`Host.perform! : Str, Str => Str`)
+    # ------------------------------------------------------------------------
+
+    perform_db! : Str, Str => Try(Str, DbError)
+    perform_db! = |operation, payload_json| {
+        if !operation.starts_with("db.") {
+            return Err(StorageError("storage operation must start with \"db.\": ${operation}"))
+        }
+        raw = Host.perform!(operation, payload_json)
+        check_error_envelope(raw)
+    }
+
+    info! : () => Try(InfoResult, DbError)
+    info! = || {
+        ok_raw = perform_db!("db.info", "{}")?
+        parsed : Try(OkEnvelope(InfoResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    ping! : () => Try(InfoResult, DbError)
+    ping! = || info!()
+
+    cursor! : () => Try(CursorInfo, DbError)
+    cursor! = || {
+        ok_raw = perform_db!("db.cursor", "{}")?
+        parsed : Try(OkEnvelope(CursorInfo), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    query_raw! : Statement => Try(Str, DbError)
+    query_raw! = |statement| {
+        req_json = encode_statement_json(statement)?
+        perform_db!("db.query", req_json)
+    }
+
+    query_with! : Statement, (Str -> Try(QueryResult(row), DbError)) => Try(QueryResult(row), DbError)
+    query_with! = |statement, decode| {
+        ok_raw = query_raw!(statement)?
+        decode(ok_raw)
+    }
+
+    query_one_raw! : Statement => Try(Str, DbError)
+    query_one_raw! = |statement| {
+        req_json = encode_statement_json(statement)?
+        perform_db!("db.query_one", req_json)
+    }
+
+    query_one_with! : Statement, (Str -> Try(OneResult(row), DbError)) => Try(OneResult(row), DbError)
+    query_one_with! = |statement, decode| {
+        ok_raw = query_one_raw!(statement)?
+        decode(ok_raw)
+    }
+
+    exec_raw! : Statement => Try(Str, DbError)
+    exec_raw! = |statement| {
+        req_json = encode_statement_json(statement)?
+        perform_db!("db.exec", req_json)
+    }
+
+    exec! : Statement => Try(ExecResult, DbError)
+    exec! = |statement| {
+        ok_raw = exec_raw!(statement)?
+        parsed : Try(OkEnvelope(ExecResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    exec_with_event! : Statement, EventInput => Try(ExecResult, DbError)
+    exec_with_event! = |statement, ev| {
+        sql_json = Encoding.Json.to_str(statement.sql)
+        params_json = encode_params_json(statement.params)?
+        ev_json = encode_event_input_json(ev)
+        req_json = "{\"sql\":${sql_json},\"params\":${params_json},\"event\":${ev_json}}"
+        ok_raw = perform_db!("db.exec", req_json)?
+        parsed : Try(OkEnvelope(ExecResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    exec_returning_with! : Statement, (Str -> Try(ExecManyResult(row), DbError)) => Try(ExecManyResult(row), DbError)
+    exec_returning_with! = |statement, decode| {
+        ok_raw = exec_raw!(statement)?
+        decode(ok_raw)
+    }
+
+    exec_returning_one_with! : Statement, (Str -> Try(ExecOneResult(row), DbError)) => Try(ExecOneResult(row), DbError)
+    exec_returning_one_with! = |statement, decode| {
+        ok_raw = exec_raw!(statement)?
+        decode(ok_raw)
+    }
+
+    command! : CommandRequest => Try(CommandResult, DbError)
+    command! = |req| {
+        req_json = encode_command_json(req)?
+        ok_raw = perform_db!("db.command", req_json)?
+        parsed : Try(OkEnvelope(CommandResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    events! : EventsRequest => Try(EventsResponse, DbError)
+    events! = |req| {
+        req_json = encode_events_request_json(req)
+        raw = Host.perform!("db.events", req_json)
+        decode_events_response(raw)
+    }
+
+    prune_events! : PruneEventsRequest => Try(PruneEventsResult, DbError)
+    prune_events! = |req| {
+        req_json =
+            match req {
+                BeforeRevision(rev) => "{\"before_revision\":${Encoding.Json.to_str(rev)}}"
+                KeepLast(n) => "{\"keep_last\":${Encoding.Json.to_str(n)}}"
+            }
+        ok_raw = perform_db!("db.prune_events", req_json)?
+        parsed : Try(OkEnvelope(PruneEventsResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    migrate! : List(MigrationSpec) => Try(MigrateResult, DbError)
+    migrate! = |specs| {
+        req_json = encode_migrations_json(specs)
+        ok_raw = perform_db!("db.migrate", req_json)?
+        parsed : Try(OkEnvelope(MigrateResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    migrations! : () => Try(MigrationsResult, DbError)
+    migrations! = || {
+        ok_raw = perform_db!("db.migrations", "{}")?
+        parsed : Try(OkEnvelope(MigrationsResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    backup! : BackupRequest => Try(BackupResult, DbError)
+    backup! = |req| {
+        req_json = Encoding.Json.to_str(req)
+        ok_raw = perform_db!("db.backup", req_json)?
+        parsed : Try(OkEnvelope(BackupResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    restore! : RestoreRequest => Try(RestoreResult, DbError)
+    restore! = |req| {
+        req_json = Encoding.Json.to_str(req)
+        ok_raw = perform_db!("db.restore", req_json)?
+        parsed : Try(OkEnvelope(RestoreResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+
+    verify! : () => Try(VerifyResult, DbError)
+    verify! = || {
+        ok_raw = perform_db!("db.verify", "{}")?
+        parsed : Try(OkEnvelope(VerifyResult), [InvalidJson(Str)])
+        parsed = Encoding.Json.parse(ok_raw)
+        match parsed {
+            Ok(env) => Ok(env.ok)
+            Err(InvalidJson(msg)) => Err(DecodeError(msg))
+        }
+    }
+}

@@ -1,0 +1,60 @@
+{
+  "module": "Routes",
+  "routes": [
+    {
+      "name": "home",
+      "method": "GET",
+      "path": "/",
+      "description": "Daily menu home page."
+    },
+    {
+      "name": "about",
+      "method": "GET",
+      "path": "/about",
+      "description": "About page rendered from an inferred template contract."
+    },
+    {
+      "name": "dish_new",
+      "method": "GET",
+      "path": "/dishes/new",
+      "description": "Static route taking precedence over /dishes/{id:U64}."
+    },
+    {
+      "name": "dish_show",
+      "method": "GET",
+      "path": "/dishes/{id:U64}",
+      "description": "Single dish detail page."
+    },
+    {
+      "name": "dish_update",
+      "method": "POST",
+      "path": "/dishes/{id:U64}",
+      "description": "Update an existing dish (coexists with GET for 405 Allow)."
+    },
+    {
+      "name": "dish_row",
+      "method": "GET",
+      "path": "/dishes/{id:U64}/row",
+      "description": "Standalone Menu.Row HTML fragment endpoint."
+    },
+    {
+      "name": "archive",
+      "method": "GET",
+      "path": "/archive/{year:I64}/{month:U32}/{published:Bool}",
+      "description": "Typed multi-parameter archive endpoint."
+    },
+    {
+      "name": "static_asset",
+      "method": "GET",
+      "path": "/static/{*path}",
+      "description": "Catch-all static asset route."
+    }
+  ],
+  "mount": [
+    {
+      "prefix": "/admin",
+      "name_prefix": "admin_",
+      "file": "routes/admin.routes.json"
+    }
+  ]
+}

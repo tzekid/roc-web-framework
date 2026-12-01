@@ -15,6 +15,35 @@ static atomic_uint_fast64_t g_total_requests = 0;
 static atomic_uint_fast64_t g_in_flight = 0;
 static atomic_uint_fast64_t g_peak_in_flight = 0;
 
+static atomic_uint_fast64_t g_obs_complete = 0;
+static atomic_uint_fast64_t g_obs_disconnect = 0;
+static atomic_uint_fast64_t g_obs_error = 0;
+static atomic_uint_fast64_t g_obs_bytes = 0;
+
+static atomic_int_fast64_t g_producers_open = 0;
+static atomic_uint_fast64_t g_total_pulls = 0;
+static atomic_uint_fast64_t g_timer_pulls = 0;
+static atomic_uint_fast64_t g_pub_revision = 0;
+static atomic_uint_fast64_t g_tls_cfg_calls = 0;
+
+static void test_observe(unsigned status, uint64_t bytes, unsigned terminal) {
+    (void)status;
+    atomic_fetch_add(&g_obs_bytes, bytes);
+    if (terminal == 0) {
+        atomic_fetch_add(&g_obs_complete, 1);
+    } else if (terminal == 1) {
+        atomic_fetch_add(&g_obs_disconnect, 1);
+    } else {
+        atomic_fetch_add(&g_obs_error, 1);
+    }
+}
+
+static void test_configure_tls(void *ssl_ctx) {
+    if (ssl_ctx != NULL) {
+        atomic_fetch_add(&g_tls_cfg_calls, 1);
+    }
+}
+
 static uint8_t *dup_bytes(const void *src, size_t len) {
     uint8_t *p = (uint8_t *)malloc(len ? len : 1u);
     if (!p) {
@@ -127,8 +156,208 @@ static void sleep_ms(uint64_t ms) {
     ts.tv_sec = (time_t)(ms / 1000u);
     ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
     while (nanosleep(&ts, &ts) == -1) {
-        /* continue sleeping if interrupted by signal */
     }
+}
+
+/* ---- Test Producers ---- */
+
+typedef struct {
+    size_t total;
+    size_t offset;
+    size_t chunk_max;
+    atomic_bool in_pull;
+} fixed_stream_ctx;
+
+static rf_pull_result fixed_stream_pull(void *raw, uint8_t *out, size_t cap,
+                                        size_t *written, unsigned *wait) {
+    fixed_stream_ctx *ctx = (fixed_stream_ctx *)raw;
+    if (atomic_exchange(&ctx->in_pull, true)) {
+        abort(); /* Violated single-reader invariant! */
+    }
+    atomic_fetch_add(&g_total_pulls, 1);
+    *written = 0;
+    *wait = 0;
+    if (ctx->offset >= ctx->total) {
+        atomic_store(&ctx->in_pull, false);
+        return RF_END;
+    }
+    size_t rem = ctx->total - ctx->offset;
+    size_t want = rem < cap ? rem : cap;
+    if (ctx->chunk_max > 0 && want > ctx->chunk_max) {
+        want = ctx->chunk_max;
+    }
+    for (size_t i = 0; i < want; i++) {
+        out[i] = (uint8_t)(((ctx->offset + i) * 131u + 17u) & 0xffu);
+    }
+    ctx->offset += want;
+    *written = want;
+    atomic_store(&ctx->in_pull, false);
+    return RF_DATA;
+}
+
+static void fixed_stream_close(void *raw) {
+    fixed_stream_ctx *ctx = (fixed_stream_ctx *)raw;
+    if (atomic_load(&ctx->in_pull)) {
+        abort();
+    }
+    atomic_fetch_sub(&g_producers_open, 1);
+    free(ctx);
+}
+
+typedef struct {
+    unsigned total_events;
+    unsigned emitted;
+    unsigned wait_ms;
+    bool need_wait;
+    unsigned slow_pull_ms;
+    bool fail_after_first;
+    bool track_timer;
+    atomic_bool in_pull;
+} sse_stream_ctx;
+
+static rf_pull_result sse_stream_pull(void *raw, uint8_t *out, size_t cap,
+                                      size_t *written, unsigned *wait) {
+    sse_stream_ctx *ctx = (sse_stream_ctx *)raw;
+    if (atomic_exchange(&ctx->in_pull, true)) {
+        abort();
+    }
+    atomic_fetch_add(&g_total_pulls, 1);
+    if (ctx->track_timer) {
+        atomic_fetch_add(&g_timer_pulls, 1);
+    }
+    *written = 0;
+    *wait = 0;
+
+    if (ctx->slow_pull_ms > 0) {
+        sleep_ms(ctx->slow_pull_ms);
+    }
+    if (ctx->fail_after_first && ctx->emitted >= 1) {
+        atomic_store(&ctx->in_pull, false);
+        return RF_ERROR;
+    }
+    if (ctx->emitted >= ctx->total_events) {
+        atomic_store(&ctx->in_pull, false);
+        return RF_END;
+    }
+    if (ctx->need_wait) {
+        ctx->need_wait = false;
+        *wait = ctx->wait_ms;
+        atomic_store(&ctx->in_pull, false);
+        return RF_WAIT;
+    }
+
+    char msg[64];
+    int n = snprintf(msg, sizeof(msg), "data: event-%u\n\n", ctx->emitted);
+    if (n <= 0 || (size_t)n > cap) {
+        atomic_store(&ctx->in_pull, false);
+        return RF_ERROR;
+    }
+    memcpy(out, msg, (size_t)n);
+    *written = (size_t)n;
+    ctx->emitted++;
+    if (ctx->wait_ms > 0 && ctx->emitted < ctx->total_events) {
+        ctx->need_wait = true;
+    }
+    atomic_store(&ctx->in_pull, false);
+    return RF_DATA;
+}
+
+static void sse_stream_close(void *raw) {
+    sse_stream_ctx *ctx = (sse_stream_ctx *)raw;
+    if (atomic_load(&ctx->in_pull)) {
+        abort();
+    }
+    atomic_fetch_sub(&g_producers_open, 1);
+    free(ctx);
+}
+
+typedef struct {
+    rf_producer *prod;
+    uint64_t seen_rev;
+    uint64_t target_delta;
+    uint64_t emitted_revs;
+    unsigned hb_ms;
+    unsigned race_ms;
+    bool sent_ready;
+    bool raced_once;
+    size_t pad_bytes;
+    atomic_bool in_pull;
+} rev_stream_ctx;
+
+static rf_pull_result rev_stream_pull(void *raw, uint8_t *out, size_t cap,
+                                      size_t *written, unsigned *wait) {
+    rev_stream_ctx *ctx = (rev_stream_ctx *)raw;
+    if (atomic_exchange(&ctx->in_pull, true)) {
+        abort();
+    }
+    atomic_fetch_add(&g_total_pulls, 1);
+    *written = 0;
+    *wait = 0;
+
+    if (!ctx->sent_ready) {
+        ctx->sent_ready = true;
+        static const char ready[] = "data: ready\n\n";
+        size_t len = sizeof(ready) - 1;
+        if (len > cap) {
+            atomic_store(&ctx->in_pull, false);
+            return RF_ERROR;
+        }
+        memcpy(out, ready, len);
+        *written = len;
+        atomic_store(&ctx->in_pull, false);
+        return RF_DATA;
+    }
+
+    if (ctx->target_delta > 0 && ctx->emitted_revs >= ctx->target_delta) {
+        atomic_store(&ctx->in_pull, false);
+        return RF_END;
+    }
+
+    /* Snapshot wake epoch BEFORE reading durable state (matches Zig/SQLite contract). */
+    uint64_t snap = rf_wake_epoch();
+    uint64_t cur = atomic_load(&g_pub_revision);
+
+    if (cur > ctx->seen_rev) {
+        ctx->seen_rev = cur;
+        ctx->emitted_revs++;
+        int n = snprintf((char *)out, cap, "data: rev-%llu", (unsigned long long)cur);
+        if (n <= 0 || (size_t)n + 2u > cap) {
+            atomic_store(&ctx->in_pull, false);
+            return RF_ERROR;
+        }
+        size_t pos = (size_t)n;
+        if (ctx->pad_bytes > 0) {
+            size_t avail = cap - pos - 2u;
+            size_t pad = ctx->pad_bytes < avail ? ctx->pad_bytes : avail;
+            memset(out + pos, 'x', pad);
+            pos += pad;
+        }
+        out[pos++] = '\n';
+        out[pos++] = '\n';
+        *written = pos;
+        atomic_store(&ctx->in_pull, false);
+        return RF_DATA;
+    }
+
+    /* Optional race window between snapshot/read and returning RF_WAIT_REVISION. */
+    if (ctx->race_ms > 0 && !ctx->raced_once) {
+        ctx->raced_once = true;
+        sleep_ms(ctx->race_ms);
+    }
+
+    ctx->prod->wake_epoch = snap;
+    *wait = ctx->hb_ms;
+    atomic_store(&ctx->in_pull, false);
+    return RF_WAIT_REVISION;
+}
+
+static void rev_stream_close(void *raw) {
+    rev_stream_ctx *ctx = (rev_stream_ctx *)raw;
+    if (atomic_load(&ctx->in_pull)) {
+        abort();
+    }
+    atomic_fetch_sub(&g_producers_open, 1);
+    free(ctx);
 }
 
 static void test_handler(const rf_request *req, rf_response *res) {
@@ -164,6 +393,43 @@ static void test_handler(const rf_request *req, rf_response *res) {
 
         if (req->body.len > 0) {
             res->body = dup_raw_slice(req->body.ptr, req->body.len);
+        }
+    } else if (slice_eq(req->target, "/publish") || slice_starts_with(req->target, "/publish?")) {
+        uint64_t count = parse_query_u64(req->target, "n", 1);
+        if (count > 1000) {
+            count = 1000;
+        }
+        uint64_t rev = 0;
+        for (uint64_t i = 0; i < count; i++) {
+            rev = atomic_fetch_add(&g_pub_revision, 1) + 1;
+            rf_notify_commit();
+        }
+        res->status = 200;
+        add_header_str(res, &hcap, "Content-Type", "text/plain");
+        char body[64];
+        snprintf(body, sizeof(body), "rev=%llu\n", (unsigned long long)rev);
+        res->body = dup_str_slice(body);
+    } else if (slice_starts_with(req->target, "/stream-rev")) {
+        rev_stream_ctx *ctx = (rev_stream_ctx *)calloc(1, sizeof(*ctx));
+        rf_producer *prod = (rf_producer *)calloc(1, sizeof(*prod));
+        if (ctx && prod) {
+            ctx->prod = prod;
+            ctx->seen_rev = atomic_load(&g_pub_revision);
+            ctx->target_delta = parse_query_u64(req->target, "target", 1);
+            ctx->hb_ms = (unsigned)parse_query_u64(req->target, "hb", 30000);
+            ctx->race_ms = (unsigned)parse_query_u64(req->target, "race_ms", 0);
+            ctx->pad_bytes = (size_t)parse_query_u64(req->target, "pad", 0);
+            ctx->sent_ready = (parse_query_u64(req->target, "ready", 1) == 0);
+            atomic_init(&ctx->in_pull, false);
+            atomic_fetch_add(&g_producers_open, 1);
+            *prod = (rf_producer){ctx, -1, rev_stream_pull, rev_stream_close, 0};
+            res->status = 200;
+            add_header_str(res, &hcap, "Content-Type", "text/event-stream");
+            res->producer = prod;
+        } else {
+            free(ctx);
+            free(prod);
+            res->status = 500;
         }
     } else if (slice_starts_with(req->target, "/slow")) {
         uint64_t ms = parse_query_u64(req->target, "ms", 100);
@@ -206,6 +472,54 @@ static void test_handler(const rf_request *req, rf_response *res) {
         } else {
             res->status = 500;
         }
+    } else if (slice_starts_with(req->target, "/stream-fixed")) {
+        uint64_t nbytes = parse_query_u64(req->target, "bytes", 131072);
+        uint64_t chunk = parse_query_u64(req->target, "chunk", 4096);
+        fixed_stream_ctx *ctx = (fixed_stream_ctx *)calloc(1, sizeof(*ctx));
+        rf_producer *prod = (rf_producer *)calloc(1, sizeof(*prod));
+        if (ctx && prod) {
+            ctx->total = (size_t)nbytes;
+            ctx->chunk_max = (size_t)chunk;
+            atomic_init(&ctx->in_pull, false);
+            atomic_fetch_add(&g_producers_open, 1);
+            *prod = (rf_producer){ctx, (int64_t)nbytes, fixed_stream_pull, fixed_stream_close, 0};
+            res->status = 200;
+            add_header_str(res, &hcap, "Content-Type", "application/octet-stream");
+            res->producer = prod;
+        } else {
+            free(ctx);
+            free(prod);
+            res->status = 500;
+        }
+    } else if (slice_starts_with(req->target, "/stream-sse") ||
+               slice_starts_with(req->target, "/stream-timer-only") ||
+               slice_starts_with(req->target, "/stream-err") ||
+               slice_starts_with(req->target, "/stream-slow-pull")) {
+        sse_stream_ctx *ctx = (sse_stream_ctx *)calloc(1, sizeof(*ctx));
+        rf_producer *prod = (rf_producer *)calloc(1, sizeof(*prod));
+        if (ctx && prod) {
+            ctx->total_events = (unsigned)parse_query_u64(req->target, "events", 4);
+            ctx->wait_ms = (unsigned)parse_query_u64(req->target, "wait", 25);
+            ctx->track_timer = slice_starts_with(req->target, "/stream-timer-only");
+            if (slice_starts_with(req->target, "/stream-err")) {
+                ctx->fail_after_first = true;
+                ctx->wait_ms = 0;
+            }
+            if (slice_starts_with(req->target, "/stream-slow-pull")) {
+                ctx->slow_pull_ms = (unsigned)parse_query_u64(req->target, "ms", 120);
+                ctx->wait_ms = 0;
+            }
+            atomic_init(&ctx->in_pull, false);
+            atomic_fetch_add(&g_producers_open, 1);
+            *prod = (rf_producer){ctx, -1, sse_stream_pull, sse_stream_close, 0};
+            res->status = 200;
+            add_header_str(res, &hcap, "Content-Type", "text/event-stream");
+            res->producer = prod;
+        } else {
+            free(ctx);
+            free(prod);
+            res->status = 500;
+        }
     } else if (slice_starts_with(req->target, "/status/")) {
         unsigned code = 200;
         if (req->target.len >= 11) {
@@ -240,11 +554,22 @@ static void test_handler(const rf_request *req, rf_response *res) {
     } else if (slice_eq(req->target, "/stats")) {
         res->status = 200;
         add_header_str(res, &hcap, "Content-Type", "text/plain");
-        char body[160];
-        snprintf(body, sizeof(body), "requests=%llu peak=%llu active=%llu\n",
+        char body[384];
+        snprintf(body, sizeof(body),
+                 "requests=%llu peak=%llu active=%llu obs_ok=%llu obs_disc=%llu obs_err=%llu "
+                 "obs_bytes=%llu prod_open=%lld pulls=%llu timer_pulls=%llu tls_cfg=%llu epoch=%llu\n",
                  (unsigned long long)req_num,
                  (unsigned long long)atomic_load(&g_peak_in_flight),
-                 (unsigned long long)cur);
+                 (unsigned long long)cur,
+                 (unsigned long long)atomic_load(&g_obs_complete),
+                 (unsigned long long)atomic_load(&g_obs_disconnect),
+                 (unsigned long long)atomic_load(&g_obs_error),
+                 (unsigned long long)atomic_load(&g_obs_bytes),
+                 (long long)atomic_load(&g_producers_open),
+                 (unsigned long long)atomic_load(&g_total_pulls),
+                 (unsigned long long)atomic_load(&g_timer_pulls),
+                 (unsigned long long)atomic_load(&g_tls_cfg_calls),
+                 (unsigned long long)rf_wake_epoch());
         res->body = dup_str_slice(body);
     } else {
         res->status = 200;
@@ -255,9 +580,21 @@ static void test_handler(const rf_request *req, rf_response *res) {
     atomic_fetch_sub(&g_in_flight, 1);
 }
 
+static int g_self_test_closed = 0;
+static void dummy_close(void *p) {
+    free(p);
+    g_self_test_closed++;
+}
+
 static int run_self_test(void) {
-    /* Verify rf_response_free NULL safety and idempotency. */
     rf_response_free(NULL);
+
+    uint64_t e0 = rf_wake_epoch();
+    rf_notify_commit();
+    uint64_t e1 = rf_wake_epoch();
+    if (e1 != e0 + 1u) {
+        return 1;
+    }
 
     rf_response r;
     memset(&r, 0, sizeof(r));
@@ -268,15 +605,28 @@ static int run_self_test(void) {
         rf_response_free(&r);
         return 1;
     }
-    rf_response_free(&r);
-    if (r.status != 0 || r.body.ptr != NULL || r.body.len != 0 ||
-        r.headers != NULL || r.header_count != 0) {
+    rf_producer *p = (rf_producer *)calloc(1, sizeof(*p));
+    void *ctx = malloc(16);
+    if (!p || !ctx) {
+        free(p);
+        free(ctx);
+        rf_response_free(&r);
         return 1;
     }
-    /* Double-free must be a safe no-op. */
-    rf_response_free(&r);
+    *p = (rf_producer){ctx, -1, NULL, dummy_close, 0};
+    r.producer = p;
 
-    /* Verify rf_serve rejects invalid arguments cleanly. */
+    rf_response_free(&r);
+    if (r.status != 0 || r.body.ptr != NULL || r.body.len != 0 ||
+        r.headers != NULL || r.header_count != 0 || r.producer != NULL ||
+        g_self_test_closed != 1) {
+        return 1;
+    }
+    rf_response_free(&r);
+    if (g_self_test_closed != 1) {
+        return 1;
+    }
+
     rf_config bad;
     memset(&bad, 0, sizeof(bad));
     if (rf_serve(NULL, test_handler) == 0) {
@@ -292,11 +642,29 @@ static int run_self_test(void) {
     return 0;
 }
 
+static unsigned env_uint(const char *k, unsigned def_val) {
+    const char *v = getenv(k);
+    return (v && v[0]) ? (unsigned)strtoul(v, NULL, 10) : def_val;
+}
+
+static size_t env_size(const char *k, size_t def_val) {
+    const char *v = getenv(k);
+    return (v && v[0]) ? (size_t)strtoull(v, NULL, 10) : def_val;
+}
+
 int main(int argc, char **argv) {
     rf_config cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.address = "127.0.0.1";
-    cfg.port = 0;
+    const char *env_addr = getenv("ROC_WEB_ADDRESS");
+    cfg.address = (env_addr && env_addr[0]) ? env_addr : "127.0.0.1";
+    cfg.port = env_uint("ROC_WEB_PORT", 0);
+    cfg.certificate = getenv("ROC_WEB_CERT");
+    cfg.private_key = getenv("ROC_WEB_KEY");
+    cfg.max_body_bytes = env_size("ROC_WEB_BODY_BYTES", 0);
+    cfg.max_connections = env_uint("ROC_WEB_CONNECTIONS", 0);
+    cfg.max_jobs = env_uint("ROC_WEB_JOBS", 0);
+    cfg.observe = test_observe;
+    cfg.configure_tls = test_configure_tls;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--self-test") == 0) {
@@ -322,5 +690,9 @@ int main(int argc, char **argv) {
     }
 
     int rc = rf_serve(&cfg, test_handler);
+    if (atomic_load(&g_producers_open) != 0) {
+        fprintf(stderr, "LEAKED PRODUCERS: %lld\n", (long long)atomic_load(&g_producers_open));
+        return 3;
+    }
     return rc == 0 ? 0 : 1;
 }

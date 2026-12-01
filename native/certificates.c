@@ -63,6 +63,7 @@ static void watch(void *ignored) {
     stamp = now;
     uv_mutex_unlock(&mutex);
     SSL_CTX_free(old);
+    fputs("TLS certificate pair reloaded\n",stderr);
   }
   uv_mutex_lock(&mutex);
   finished = 1;
@@ -77,6 +78,7 @@ static int select_pair(SSL *ssl, void *unused) {
   uv_mutex_unlock(&mutex);
   STACK_OF(X509) *chain = NULL;
   SSL_CTX_get0_chain_certs(ctx, &chain);
+  SSL_certs_clear(ssl);
   int ok = SSL_use_cert_and_key(ssl, SSL_CTX_get0_certificate(ctx),
                                 SSL_CTX_get0_privatekey(ctx), chain, 1);
   SSL_CTX_free(ctx);

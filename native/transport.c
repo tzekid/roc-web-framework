@@ -15,6 +15,199 @@ static void on_conn_tcp_closed(uv_handle_t *handle);
 static void on_conn_alloc(uv_handle_t *handle, size_t suggested_size, uv_buf_t *buf);
 static void on_conn_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf);
 
+/* ---- Process-wide commit wake epoch & coalesced loop notification ---- */
+
+static uv_once_t g_wake_once = UV_ONCE_INIT;
+static uv_mutex_t g_wake_lock;
+static uint64_t g_wake_epoch = 0;
+static rf_server *g_active_servers_head = NULL;
+
+static void rf_wake_global_init(void) {
+    if (uv_mutex_init(&g_wake_lock) != 0) {
+        abort();
+    }
+}
+
+uint64_t rf_wake_epoch(void) {
+    uv_once(&g_wake_once, rf_wake_global_init);
+    uv_mutex_lock(&g_wake_lock);
+    uint64_t epoch = g_wake_epoch;
+    uv_mutex_unlock(&g_wake_lock);
+    return epoch;
+}
+
+void rf_notify_commit(void) {
+    uv_once(&g_wake_once, rf_wake_global_init);
+    uv_mutex_lock(&g_wake_lock);
+    g_wake_epoch++;
+    for (rf_server *s = g_active_servers_head; s != NULL; s = s->global_next) {
+        if (s->wake_async_open && !s->wake_pending) {
+            s->wake_pending = true;
+            uv_async_send(&s->wake_async);
+        }
+    }
+    uv_mutex_unlock(&g_wake_lock);
+}
+
+static void rf_server_register_global(rf_server *server) {
+    uv_once(&g_wake_once, rf_wake_global_init);
+    uv_mutex_lock(&g_wake_lock);
+    server->wake_async_open = true;
+    server->wake_pending = false;
+    server->global_next = g_active_servers_head;
+    g_active_servers_head = server;
+    uv_mutex_unlock(&g_wake_lock);
+}
+
+static void rf_server_unregister_global(rf_server *server) {
+    uv_once(&g_wake_once, rf_wake_global_init);
+    uv_mutex_lock(&g_wake_lock);
+    server->wake_async_open = false;
+    server->wake_pending = false;
+    rf_server **pp = &g_active_servers_head;
+    while (*pp) {
+        if (*pp == server) {
+            *pp = server->global_next;
+            server->global_next = NULL;
+            break;
+        }
+        pp = &(*pp)->global_next;
+    }
+    uv_mutex_unlock(&g_wake_lock);
+}
+
+/* ---- Revision waiter list & FIFO fair pull-ready queue (loop thread only) ---- */
+
+void rf_rev_waiter_register(rf_server *server, rf_rev_waiter *w, rf_conn *conn,
+                            int32_t stream_id, uint64_t epoch) {
+    if (w->linked) {
+        w->wake_epoch = epoch;
+        return;
+    }
+    w->conn = conn;
+    w->stream_id = stream_id;
+    w->wake_epoch = epoch;
+    w->prev = server->rev_tail;
+    w->next = NULL;
+    if (server->rev_tail) {
+        server->rev_tail->next = w;
+    } else {
+        server->rev_head = w;
+    }
+    server->rev_tail = w;
+    w->linked = true;
+}
+
+void rf_rev_waiter_unlink(rf_server *server, rf_rev_waiter *w) {
+    if (!w || !w->linked) {
+        return;
+    }
+    if (w->prev) {
+        w->prev->next = w->next;
+    } else {
+        server->rev_head = w->next;
+    }
+    if (w->next) {
+        w->next->prev = w->prev;
+    } else {
+        server->rev_tail = w->prev;
+    }
+    w->prev = NULL;
+    w->next = NULL;
+    w->conn = NULL;
+    w->linked = false;
+}
+
+void rf_pull_queue_push(rf_server *server, rf_pull_node *node, rf_conn *conn, int32_t stream_id) {
+    if (node->queued) {
+        return;
+    }
+    node->conn = conn;
+    node->stream_id = stream_id;
+    node->prev = server->pull_ready_tail;
+    node->next = NULL;
+    if (server->pull_ready_tail) {
+        server->pull_ready_tail->next = node;
+    } else {
+        server->pull_ready_head = node;
+    }
+    server->pull_ready_tail = node;
+    node->queued = true;
+}
+
+void rf_pull_queue_remove(rf_server *server, rf_pull_node *node) {
+    if (!node || !node->queued) {
+        return;
+    }
+    if (node->prev) {
+        node->prev->next = node->next;
+    } else {
+        server->pull_ready_head = node->next;
+    }
+    if (node->next) {
+        node->next->prev = node->prev;
+    } else {
+        server->pull_ready_tail = node->prev;
+    }
+    node->prev = NULL;
+    node->next = NULL;
+    node->conn = NULL;
+    node->queued = false;
+}
+
+void rf_server_drain_pull_ready(rf_server *server) {
+    while (server->pull_ready_head != NULL &&
+           server->active_jobs < server->max_jobs &&
+           server->active_pull_jobs < server->max_pull_jobs &&
+           !server->pool_stopped) {
+        rf_pull_node *node = server->pull_ready_head;
+        rf_conn *conn = node->conn;
+        int32_t sid = node->stream_id;
+        rf_pull_queue_remove(server, node);
+
+        if (!conn || conn->closing) {
+            continue;
+        }
+        if (conn->proto == RF_PROTO_H1) {
+            (void)rf_h1_try_submit_pull(conn);
+        } else if (conn->proto == RF_PROTO_H2) {
+            (void)rf_h2_try_submit_pull(conn, sid);
+        }
+    }
+}
+
+static void on_commit_wake(uv_async_t *handle) {
+    rf_server *server = (rf_server *)handle->data;
+
+    uv_mutex_lock(&g_wake_lock);
+    server->wake_pending = false;
+    uint64_t cur_epoch = g_wake_epoch;
+    uv_mutex_unlock(&g_wake_lock);
+
+    /* Wake ONLY revision waiters whose snapshot epoch differs; ignore RF_WAIT timer streams. */
+    rf_rev_waiter *w = server->rev_head;
+    while (w) {
+        rf_rev_waiter *next = w->next;
+        if (w->wake_epoch != cur_epoch) {
+            rf_conn *conn = w->conn;
+            int32_t sid = w->stream_id;
+            rf_rev_waiter_unlink(server, w);
+            if (conn && !conn->closing) {
+                if (conn->proto == RF_PROTO_H1) {
+                    rf_h1_on_revision_wake(conn);
+                } else if (conn->proto == RF_PROTO_H2) {
+                    rf_h2_on_revision_wake(conn, sid);
+                }
+            }
+        }
+        w = next;
+    }
+
+    rf_server_drain_pull_ready(server);
+}
+
+/* ---- Helpers & Connection Reactor ---- */
+
 static void on_drop_tcp_closed(uv_handle_t *handle) {
     free(handle);
 }
@@ -514,7 +707,6 @@ static void on_sweep_timer(uv_timer_t *timer) {
         rf_conn *next = c->next;
         if (!c->closing) {
             if (c->write_in_flight && (now - c->write_start_ms) >= server->write_timeout_ms) {
-                /* Outbound TCP write stalled (slow reader). */
                 rf_conn_close(c);
             } else if (c->proto == RF_PROTO_DETECT || c->proto == RF_PROTO_TLS_HANDSHAKE) {
                 if ((now - c->header_start_ms) >= server->header_timeout_ms) {
@@ -540,6 +732,9 @@ static void on_jobs_done(uv_async_t *handle) {
 
         if (server->active_jobs > 0) {
             server->active_jobs--;
+        }
+        if (job->kind == RF_JOB_PULL && server->active_pull_jobs > 0) {
+            server->active_pull_jobs--;
         }
 
         rf_conn *conn = job->conn;
@@ -589,6 +784,7 @@ static void on_jobs_done(uv_async_t *handle) {
         job = next;
     }
 
+    rf_server_drain_pull_ready(server);
     rf_server_check_shutdown(server);
 }
 
@@ -607,6 +803,11 @@ void rf_server_check_shutdown(rf_server *server) {
     }
 
     rf_job_pool_stop(server);
+
+    if (server->wake_async_open) {
+        rf_server_unregister_global(server);
+        uv_close((uv_handle_t *)&server->wake_async, NULL);
+    }
 
     if (server->async_open) {
         server->async_open = false;
@@ -707,6 +908,10 @@ static void rf_server_cleanup_partial(rf_server *server) {
         uv_close((uv_handle_t *)&server->shutdown_timer, NULL);
     }
     rf_job_pool_stop(server);
+    if (server->wake_async_open) {
+        rf_server_unregister_global(server);
+        uv_close((uv_handle_t *)&server->wake_async, NULL);
+    }
     if (server->async_open) {
         server->async_open = false;
         uv_close((uv_handle_t *)&server->job_done_async, NULL);
@@ -757,6 +962,15 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
     server.max_connections = cfg->max_connections > 0 ? cfg->max_connections : RF_DEFAULT_MAX_CONNECTIONS;
     server.max_jobs = cfg->max_jobs > 0 ? cfg->max_jobs : RF_DEFAULT_MAX_JOBS;
 
+    /* Reserve handler slots so commit-wake broadcast waves never starve fresh HTTP requests. */
+    if (server.max_jobs <= 1u) {
+        server.max_pull_jobs = 1u;
+    } else if (server.max_jobs <= 4u) {
+        server.max_pull_jobs = server.max_jobs - 1u;
+    } else {
+        server.max_pull_jobs = server.max_jobs - (server.max_jobs / 4u);
+    }
+
     uint64_t def_streams = server.max_connections >= 64u
                                ? (uint64_t)server.max_connections
                                : (uint64_t)server.max_connections * 4u;
@@ -773,6 +987,9 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
         if (!server.tls_ctx) {
             return -1;
         }
+        if (cfg->configure_tls) {
+            cfg->configure_tls(server.tls_ctx);
+        }
     }
 
     if (uv_loop_init(&server.loop) != 0) {
@@ -787,6 +1004,13 @@ int rf_serve(const rf_config *cfg, rf_handler handler) {
     }
     server.job_done_async.data = &server;
     server.async_open = true;
+
+    if (uv_async_init(&server.loop, &server.wake_async, on_commit_wake) != 0) {
+        rf_server_cleanup_partial(&server);
+        return -1;
+    }
+    server.wake_async.data = &server;
+    rf_server_register_global(&server);
 
     unsigned hw = uv_available_parallelism();
     if (hw < 2u) {

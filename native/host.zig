@@ -33,12 +33,13 @@ const Response = extern struct {
     header_count: usize = 0,
     producer: ?*Producer = null,
 };
-const Pull = enum(c_int) { data, wait, end, fail };
+const Pull = enum(c_int) { data, wait, end, fail, revision };
 const Producer = extern struct {
     context: *anyopaque,
     length: i64,
     pull: *const fn (*anyopaque, [*]u8, usize, *usize, *c_uint) callconv(.c) Pull,
     close: *const fn (*anyopaque) callconv(.c) void,
+    wake_epoch: u64 = 0,
 };
 const Config = extern struct {
     address: [*:0]const u8,
@@ -71,6 +72,8 @@ extern fn rf_generation_unref(*Generation) void;
 extern fn rf_generation_state(*Generation) *App;
 extern fn rf_generation_start() c_int;
 extern fn rf_generation_stop() void;
+threadlocal var initializing = false;
+var rehearsing = false;
 threadlocal var active: ?*Generation = null;
 
 export fn rf_create_app(symbols: ?[*]*anyopaque) callconv(.c) ?*App {
@@ -82,6 +85,8 @@ export fn rf_create_app(symbols: ?[*]*anyopaque) callconv(.c) ?*App {
         .drop = @ptrCast(@alignCast(v[4])),
     } else .{};
     const state = std.heap.c_allocator.create(App) catch return null;
+    initializing = true;
+    defer initializing = false;
     const init = api.init();
     if (init.tag == .Err) {
         const message = init.payload_err();
@@ -134,6 +139,9 @@ export fn rf_roc_log(message: abi.RocStr) callconv(.c) void {
 fn perform(operation: []const u8, argument: []const u8) !abi.RocStr {
     if (std.mem.indexOfScalar(u8, operation, 0) != null or std.mem.indexOfScalar(u8, argument, 0) != null)
         return error.InvalidArgument;
+    if (rehearsing and !std.mem.eql(u8, operation, "env.get") and
+        (!std.mem.startsWith(u8, operation, "db.") or std.mem.eql(u8, operation, "db.backup") or std.mem.eql(u8, operation, "db.restore")))
+        return abi.RocStr.fromSlice("{\"error\":\"effect unavailable during migration rehearsal\"}", &host);
     const allocator = std.heap.c_allocator;
     const op = try allocator.dupeSentinel(u8, operation, 0);
     defer allocator.free(op);
@@ -141,7 +149,11 @@ fn perform(operation: []const u8, argument: []const u8) !abi.RocStr {
     defer allocator.free(json);
     const reply = (if (std.mem.startsWith(u8, op, "db.")) rf_storage(op.ptr, json.ptr) else rf_effect(op.ptr, json.ptr)) orelse return error.OutOfMemory;
     defer free(reply);
-    return abi.RocStr.fromSlice(std.mem.span(reply), &host);
+    const result = std.mem.span(reply);
+    if (std.mem.startsWith(u8, result, "{\"ok\":") and
+        (std.mem.eql(u8, op, "db.command") or std.mem.eql(u8, op, "db.restore") or std.mem.eql(u8, op, "db.prune_events")))
+        rf_notify_commit();
+    return abi.RocStr.fromSlice(result, &host);
 }
 
 export fn rf_roc_perform(operation: abi.RocStr, argument: abi.RocStr) callconv(.c) abi.RocStr {
@@ -197,8 +209,12 @@ const EventStream = struct {
     offset: usize = 0,
     delay: c_uint = 0,
     generation: u64 = 0,
+    epoch: u64 = 0,
+    revision_wait: bool = false,
+    producer: ?*Producer = null,
 
     fn advance(self: *EventStream) !void {
+        self.epoch = rf_wake_epoch();
         self.has_source = false;
         self.generation +%= 1;
         const step = rf_generation_state(self.owner).api.advance(self.source, self.generation);
@@ -215,6 +231,7 @@ const EventStream = struct {
                 self.event = payload.item;
                 self.offset = 0;
                 self.source = payload.source;
+                self.revision_wait = payload.on_revision;
                 self.has_source = true;
                 if (self.event.len() > 1024 * 1024 or payload.wait_millis > 86_400_000) return error.StreamLimit;
                 self.delay = @intCast(payload.wait_millis);
@@ -222,6 +239,7 @@ const EventStream = struct {
             .WaitToHost => {
                 const payload = step.payload_wait_to_host();
                 self.source = payload.source;
+                self.revision_wait = payload.on_revision;
                 self.has_source = true;
                 if (payload.wait_millis > 86_400_000) return error.StreamLimit;
                 self.delay = @intCast(@max(1, payload.wait_millis));
@@ -250,6 +268,10 @@ const EventStream = struct {
             if (self.delay != 0) {
                 wait.* = self.delay;
                 self.delay = 0;
+                if (self.revision_wait) {
+                    self.producer.?.wake_epoch = self.epoch;
+                    return .revision;
+                }
                 return .wait;
             }
             if (!self.has_source) return .end;
@@ -276,6 +298,7 @@ const EventStream = struct {
         try self.advance();
         const prod: *Producer = @ptrCast(@alignCast(malloc(@sizeOf(Producer)) orelse return error.OutOfMemory));
         prod.* = .{ .context = self, .length = -1, .pull = pull, .close = close };
+        self.producer = prod;
         return prod;
     }
 };
@@ -301,6 +324,8 @@ export fn rf_roc_file(path: abi.RocStr) callconv(.c) void {
     response_plan = .{ .file = path };
 }
 
+extern fn rf_wake_epoch() u64;
+extern fn rf_notify_commit() void;
 extern fn rf_public_request(*const Request, *Response) c_int;
 extern fn rf_private_file(*const Request, *Response, [*]const u8, usize) void;
 extern fn rf_prepare_response(*const Request, *Response) void;
@@ -374,7 +399,40 @@ export fn rf_acme_refresh() callconv(.c) c_int {
     return 0;
 }
 
+extern fn rf_schema_apply([*:0]const u8, [*:0]const u8) ?[*:0]u8;
+extern fn sqlite3_free(?*anyopaque) void;
+extern fn rf_rehearse_prepare() ?[*:0]u8;
+extern fn rf_rehearse_end([*:0]u8) void;
+extern fn rf_storage_shutdown() void;
+export fn rf_roc_schema(ddl: abi.RocStr, ledger: abi.RocStr) callconv(.c) abi.RocStr {
+    defer ddl.decref(&host);
+    defer ledger.decref(&host);
+    if (!initializing) return .fromSlice("schema migrations must run in init!", &host);
+    const alloc = std.heap.c_allocator;
+    if (std.mem.indexOfScalar(u8, ddl.asSlice(), 0) != null or std.mem.indexOfScalar(u8, ledger.asSlice(), 0) != null) return .fromSlice("NUL in schema", &host);
+    const d = alloc.dupeSentinel(u8, ddl.asSlice(), 0) catch return .fromSlice("out of memory", &host);
+    defer alloc.free(d);
+    const l = alloc.dupeSentinel(u8, ledger.asSlice(), 0) catch return .fromSlice("out of memory", &host);
+    defer alloc.free(l);
+    const err = rf_schema_apply(d.ptr, l.ptr) orelse return .empty();
+    defer sqlite3_free(err);
+    return .fromSlice(std.mem.span(err), &host);
+}
 fn run() !c_int {
+    host = abi.makeRocHost(&env);
+    if (getenv("ROC_WEB_REHEARSE")) |value| {
+        if (std.mem.eql(u8, std.mem.span(value), "1")) {
+            const temp = rf_rehearse_prepare() orelse return error.CannotCopyDatabase;
+            defer rf_rehearse_end(temp);
+            defer rf_storage_shutdown();
+            rehearsing = true;
+            defer rehearsing = false;
+            if (rf_generation_start() != 0) return 1;
+            rf_generation_stop();
+            std.debug.print("Migration rehearsal passed on a database copy.\n", .{});
+            return 0;
+        }
+    }
     var cfg: Config = .{
         .observe = rf_observe,
         .address = getenv("ROC_WEB_ADDRESS") orelse "127.0.0.1",
@@ -404,7 +462,6 @@ fn run() !c_int {
         cfg.configure_tls = &rf_cert_attach;
     }
     defer if (cfg.certificate != null) rf_cert_stop();
-    host = abi.makeRocHost(&env);
     if (rf_generation_start() != 0) return 1;
     defer rf_generation_stop();
     return rf_serve(&cfg, dispatch);

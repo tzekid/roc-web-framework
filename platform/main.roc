@@ -6,7 +6,7 @@ platform "roc-web-framework"
 			shutdown! : context => {},
 		}
 	}
-	exposes [Host, Html, MultipartFormData, Security, Sse, Url, Web]
+	exposes [Db, Effects, Host, Html, Live, MultipartFormData, Schema, Security, Sse, Url, Web]
 	packages {}
 	provides {
 		"rf_roc_advance": advance!,
@@ -22,6 +22,7 @@ platform "roc-web-framework"
 		"rf_roc_hex": Host.hex!,
 		"rf_roc_log": Host.log!,
 		"rf_roc_perform": Host.perform!,
+		"rf_roc_schema": Host.schema!,
 		"rf_roc_stream": Host.stream!,
 		"rf_roc_token": Host.token!,
 		"rf_roc_unhex": Host.unhex!,
@@ -67,6 +68,10 @@ import Sse
 import Url
 import MultipartFormData
 import Html
+import Db
+import Effects
+import Live
+import Schema
 import Web
 import Host
 

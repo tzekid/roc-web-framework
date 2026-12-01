@@ -131,13 +131,20 @@ Sse :: [].{
 		}
 	}
 
-	Wake := [Immediately, After(U64)].{
+	Wake := [Immediately, After(U64), OnRevision(U64)].{
 		to_host : Wake -> U64
 		to_host = |wake|
 			match wake {
 				Immediately => 0
 				After(milliseconds) => milliseconds
+				OnRevision(milliseconds) => milliseconds
 			}
+		on_revision : Wake -> Bool
+		on_revision = |wake| match wake {
+			OnRevision(_) => Bool.True
+			_ => Bool.False
+		}
+
 	}
 
 	Step(state) := [
@@ -162,11 +169,13 @@ Sse :: [].{
 									item,
 									source: from_state(next_state),
 									wait_millis: Wake.to_host(wake),
+									on_revision: Wake.on_revision(wake),
 								})
 							Ok(Wait({ state: next_state, wake })) =>
 								WaitToHost({
 									source: from_state(next_state),
 									wait_millis: Wake.to_host(wake),
+									on_revision: Wake.on_revision(wake),
 								})
 							Ok(End) => EndToHost
 							Err(err) => ErrorToHost(Str.inspect(err))
@@ -193,8 +202,8 @@ Sse :: [].{
 	drop_step_for_host! = |_step| {}
 
 	StepToHost := [
-		EmitToHost({ item : List(U8), source : Source, wait_millis : U64 }),
-		WaitToHost({ source : Source, wait_millis : U64 }),
+		EmitToHost({ item : List(U8), source : Source, wait_millis : U64, on_revision : Bool }),
+		WaitToHost({ source : Source, wait_millis : U64, on_revision : Bool }),
 		EndToHost,
 		ErrorToHost(Str),
 	]

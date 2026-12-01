@@ -34,6 +34,26 @@
  *   - time.sleep         Bounded monotonic sleep
  */
 
+#ifdef _WIN32
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS 1
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN 1
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX 1
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <bcrypt.h>
+#include <wchar.h>
+#include <uv.h>
+#ifndef SIGKILL
+#define SIGKILL 9
+#endif
+#else
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
 #undef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -44,17 +64,27 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE 1
 #endif
+#endif
 
 #include "effects.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <curl/curl.h>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -62,19 +92,15 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
-#include <stdarg.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#ifdef RF_EFFECTS_USE_UV_CMD
+#include <uv.h>
+#endif
 
 #if defined(__APPLE__)
 #include <crt_externs.h>
@@ -82,6 +108,7 @@
 #else
 extern char **environ;
 #define RF_ENVIRON environ
+#endif
 #endif
 
 #ifndef PATH_MAX
@@ -265,21 +292,109 @@ static char *rf_buf_take(rf_buf *b) {
 }
 
 /* =========================================================================
- * Time & random utilities
+ * Portable string, time & random utilities
  * ========================================================================= */
 
+static int rf_strcasecmp(const char *a, const char *b) {
+    for (;;) {
+        unsigned char ca = (unsigned char)tolower((unsigned char)*a);
+        unsigned char cb = (unsigned char)tolower((unsigned char)*b);
+        if (ca != cb || ca == 0) return (int)ca - (int)cb;
+        a++; b++;
+    }
+}
+
+static int rf_strncasecmp(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)tolower((unsigned char)a[i]);
+        unsigned char cb = (unsigned char)tolower((unsigned char)b[i]);
+        if (ca != cb || ca == 0) return (int)ca - (int)cb;
+    }
+    return 0;
+}
+
+static char *rf_strdup(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *copy = (char *)malloc(n);
+    if (!copy) return NULL;
+    memcpy(copy, s, n);
+    return copy;
+}
+
 static int64_t rf_monotonic_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER freq, counter;
+    if (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&counter) || freq.QuadPart == 0) return 0;
+    int64_t sec = counter.QuadPart / freq.QuadPart;
+    int64_t rem = counter.QuadPart % freq.QuadPart;
+    return sec * 1000000000LL + (rem * 1000000000LL) / freq.QuadPart;
+#else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#endif
 }
 
 static int64_t rf_realtime_ms(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t epoch_diff = 116444736000000000ULL;
+    return (ticks >= epoch_diff) ? (int64_t)((ticks - epoch_diff) / 10000ULL) : 0;
+#else
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+#endif
 }
 
+#ifdef _WIN32
+static void rf_win_filetime_to_unix(FILETIME ft, int64_t *sec_out, int64_t *nsec_out) {
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t epoch_diff = 116444736000000000ULL;
+    if (ticks < epoch_diff) {
+        *sec_out = 0;
+        *nsec_out = 0;
+        return;
+    }
+    uint64_t rel = ticks - epoch_diff;
+    *sec_out = (int64_t)(rel / 10000000ULL);
+    *nsec_out = (int64_t)((rel % 10000000ULL) * 100ULL);
+}
+
+static int64_t rf_win_filetime_ms(FILETIME ft) {
+    int64_t sec = 0, nsec = 0;
+    rf_win_filetime_to_unix(ft, &sec, &nsec);
+    return sec * 1000LL + nsec / 1000000LL;
+}
+
+static wchar_t *rf_utf8_to_wide(const char *s) {
+    if (!s) return NULL;
+    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
+    if (needed <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc((size_t)needed * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, w, needed) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+static char *rf_wide_to_utf8(const wchar_t *ws) {
+    if (!ws) return NULL;
+    int needed = WideCharToMultiByte(CP_UTF8, 0, ws, -1, NULL, 0, NULL, NULL);
+    if (needed <= 0) return NULL;
+    char *s = (char *)malloc((size_t)needed);
+    if (!s) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, ws, -1, s, needed, NULL, NULL) <= 0) {
+        free(s);
+        return NULL;
+    }
+    return s;
+}
+#else
 static int64_t rf_stat_mtime_sec(const struct stat *st) {
 #if defined(__APPLE__)
     return (int64_t)st->st_mtimespec.tv_sec;
@@ -299,9 +414,12 @@ static int64_t rf_stat_mtime_nsec(const struct stat *st) {
 static int64_t rf_stat_mtime_ms(const struct stat *st) {
     return rf_stat_mtime_sec(st) * 1000LL + rf_stat_mtime_nsec(st) / 1000000LL;
 }
+#endif
 
 static bool rf_random_bytes(uint8_t *out, size_t len) {
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#if defined(_WIN32)
+    return BCryptGenRandom(NULL, (PUCHAR)out, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
     arc4random_buf(out, len);
     return true;
 #else
@@ -719,15 +837,40 @@ static char *rf_ok_from_buf(rf_buf *payload) {
     return rf_buf_take(&out);
 }
 
+#ifdef _WIN32
+static char *rf_err_win32(const char *ctx, DWORD err_code) {
+    const char *code = "io_error";
+    if (err_code == ERROR_FILE_NOT_FOUND || err_code == ERROR_PATH_NOT_FOUND) code = "not_found";
+    else if (err_code == ERROR_FILE_EXISTS || err_code == ERROR_ALREADY_EXISTS) code = "already_exists";
+    else if (err_code == ERROR_ACCESS_DENIED || err_code == ERROR_SHARING_VIOLATION) code = "permission_denied";
+    else if (err_code == WAIT_TIMEOUT || err_code == ERROR_SEM_TIMEOUT) code = "timeout";
+    else if (err_code == ERROR_CANT_RESOLVE_FILENAME) code = "path_escape";
+
+    char msg[256];
+    DWORD n = FormatMessageA(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, err_code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+        msg, (DWORD)sizeof(msg), NULL
+    );
+    while (n > 0 && (msg[n - 1] == '\r' || msg[n - 1] == '\n' || msg[n - 1] == ' ')) msg[--n] = '\0';
+    if (n == 0) snprintf(msg, sizeof(msg), "win32 error %lu", (unsigned long)err_code);
+    return rf_err_fmt(code, "%s: %s", ctx, msg);
+}
+#else
 static char *rf_err_errno(const char *ctx, int err_num) {
     const char *code = "io_error";
     if (err_num == ENOENT) code = "not_found";
     else if (err_num == EEXIST) code = "already_exists";
     else if (err_num == EACCES || err_num == EPERM) code = "permission_denied";
+#ifdef ETIMEDOUT
     else if (err_num == ETIMEDOUT) code = "timeout";
+#endif
+#ifdef ELOOP
     else if (err_num == ELOOP) code = "path_escape";
+#endif
     return rf_err_fmt(code, "%s: %s", ctx, strerror(err_num));
 }
+#endif
 
 /* =========================================================================
  * Bounded RFC 8259 JSON Parser
@@ -1454,6 +1597,7 @@ static bool rf_extract_bytes_payload(
     return true;
 }
 
+#ifndef _WIN32
 /* =========================================================================
  * Rooted filesystem path validation and TOCTOU-free openat traversal
  * ========================================================================= */
@@ -1758,17 +1902,32 @@ static bool rf_atomic_write_in_dir(
     }
     return true;
 }
+#endif /* !_WIN32 */
 
 /* =========================================================================
  * Domain 1: Outgoing HTTP(S) via libcurl
  * ========================================================================= */
 
-static pthread_once_t rf_curl_once = PTHREAD_ONCE_INIT;
 static CURLcode rf_curl_init_rc = CURLE_OK;
-
+#ifdef _WIN32
+static INIT_ONCE rf_curl_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK rf_curl_global_setup_win(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    rf_curl_init_rc = curl_global_init(CURL_GLOBAL_DEFAULT);
+    return TRUE;
+}
+static void rf_curl_ensure_init(void) {
+    InitOnceExecuteOnce(&rf_curl_once, rf_curl_global_setup_win, NULL, NULL);
+}
+#else
+static pthread_once_t rf_curl_once = PTHREAD_ONCE_INIT;
 static void rf_curl_global_setup(void) {
     rf_curl_init_rc = curl_global_init(CURL_GLOBAL_DEFAULT);
 }
+static void rf_curl_ensure_init(void) {
+    pthread_once(&rf_curl_once, rf_curl_global_setup);
+}
+#endif
 
 typedef struct {
     char *name;
@@ -1915,7 +2074,7 @@ static bool rf_valid_header_value(const char *s, size_t len) {
 }
 
 static char *rf_op_http_request(const rf_json *req) {
-    pthread_once(&rf_curl_once, rf_curl_global_setup);
+    rf_curl_ensure_init();
     if (rf_curl_init_rc != CURLE_OK) {
         return rf_err_fmt("network_error", "libcurl global init failed");
     }
@@ -1940,7 +2099,7 @@ static char *rf_op_http_request(const rf_json *req) {
             return rf_err_fmt("invalid_argument", "URL contains control characters or whitespace");
         }
     }
-    if (!(strncasecmp(url, "http://", 7) == 0 || strncasecmp(url, "https://", 8) == 0)) {
+    if (!(rf_strncasecmp(url, "http://", 7) == 0 || rf_strncasecmp(url, "https://", 8) == 0)) {
         return rf_err_fmt("protocol_error", "only http:// and https:// URLs are permitted");
     }
     bool resp_base64 = false;
@@ -1974,7 +2133,7 @@ static char *rf_op_http_request(const rf_json *req) {
                                   &req_body, &req_body_len, &has_body, &err)) {
         return err;
     }
-    if (has_body && req_body_len > 0 && strcasecmp(method, "HEAD") == 0) {
+    if (has_body && req_body_len > 0 && rf_strcasecmp(method, "HEAD") == 0) {
         free(req_body);
         return rf_err_fmt("invalid_argument", "HEAD requests must not include a request body");
     }
@@ -2011,7 +2170,7 @@ static char *rf_op_http_request(const rf_json *req) {
                 free(req_body);
                 return rf_err_fmt("invalid_argument", "invalid HTTP header name or value");
             }
-            if (strcasecmp(hn, "Expect") == 0) has_expect = true;
+            if (rf_strcasecmp(hn, "Expect") == 0) has_expect = true;
             rf_buf line;
             rf_buf_init_bounded(&line, 16384);
             rf_buf_append(&line, hn, hn_len);
@@ -2087,7 +2246,7 @@ static char *rf_op_http_request(const rf_json *req) {
     if (req_headers) {
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, req_headers);
     }
-    if (strcasecmp(method, "HEAD") == 0) {
+    if (rf_strcasecmp(method, "HEAD") == 0) {
         curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
     } else {
         curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
@@ -2112,7 +2271,7 @@ static char *rf_op_http_request(const rf_json *req) {
     curl_easy_getinfo(curl, CURLINFO_REDIRECT_COUNT, &redirects);
     curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff_url);
 
-    char *eff_url_copy = eff_url ? strdup(eff_url) : strdup(url);
+    char *eff_url_copy = eff_url ? rf_strdup(eff_url) : rf_strdup(url);
 
     curl_easy_cleanup(curl);
     curl_slist_free_all(req_headers);
@@ -2217,6 +2376,97 @@ static char *rf_op_http_request(const rf_json *req) {
 /* =========================================================================
  * Domain 2: Rooted Filesystem, Upload Staging & Range Download Helpers
  * ========================================================================= */
+
+typedef struct {
+    char *name;
+    const char *kind;
+    uint64_t size;
+    int64_t mtime_ms;
+} rf_dir_entry;
+
+static int rf_cmp_dir_entry(const void *a, const void *b) {
+    const rf_dir_entry *da = (const rf_dir_entry *)a;
+    const rf_dir_entry *db = (const rf_dir_entry *)b;
+    return strcmp(da->name, db->name);
+}
+
+static void rf_sanitize_filename(const char *raw, char out[129]) {
+    if (!raw || raw[0] == '\0') {
+        strcpy(out, "upload");
+        return;
+    }
+    const char *base = raw;
+    for (const char *p = raw; *p; p++) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    size_t j = 0;
+    for (const char *p = base; *p && j < 128; p++) {
+        unsigned char c = (unsigned char)*p;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+            if (j == 0 && c == '.') continue;
+            out[j++] = (char)c;
+        } else {
+            if (j > 0 && out[j - 1] != '_') out[j++] = '_';
+        }
+    }
+    out[j] = '\0';
+    if (j == 0 || strcmp(out, ".") == 0 || strcmp(out, "..") == 0) {
+        strcpy(out, "upload");
+    }
+}
+
+static bool rf_valid_upload_id(const char *id) {
+    if (!id || strlen(id) != 32) return false;
+    for (int i = 0; i < 32; i++) {
+        char c = id[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+static bool rf_valid_sha256_hex(const char *h) {
+    if (!h || strlen(h) != 64) return false;
+    for (int i = 0; i < 64; i++) {
+        char c = h[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+    }
+    return true;
+}
+
+static bool rf_parse_u64_strict(const char *s, size_t len, uint64_t *out) {
+    if (len == 0) return false;
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        uint64_t d = (uint64_t)(s[i] - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return false;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return true;
+}
+
+static bool rf_etag_matches_if_none_match(const char *inm, const char *etag) {
+    if (!inm || inm[0] == '\0') return false;
+    const char *p = inm;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strcmp(p, "*") == 0) return true;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p && *p != ',') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if (end - start >= 2 && start[0] == 'W' && start[1] == '/') start += 2;
+        size_t len = (size_t)(end - start);
+        if (len == strlen(etag) && memcmp(start, etag, len) == 0) return true;
+    }
+    return false;
+}
+
+#ifndef _WIN32
 
 static char *rf_op_fs_read(const rf_json *req) {
     char *err = NULL;
@@ -2414,19 +2664,6 @@ static char *rf_op_fs_stat(const rf_json *req) {
     return rf_ok_from_buf(&out);
 }
 
-typedef struct {
-    char *name;
-    const char *kind;
-    uint64_t size;
-    int64_t mtime_ms;
-} rf_dir_entry;
-
-static int rf_cmp_dir_entry(const void *a, const void *b) {
-    const rf_dir_entry *da = (const rf_dir_entry *)a;
-    const rf_dir_entry *db = (const rf_dir_entry *)b;
-    return strcmp(da->name, db->name);
-}
-
 static char *rf_op_fs_list(const rf_json *req) {
     char *err = NULL;
     const char *root = NULL, *path = NULL;
@@ -2501,7 +2738,7 @@ static char *rf_op_fs_list(const rf_json *req) {
             entries = ne;
             cap = ncap;
         }
-        entries[count].name = strdup(de->d_name);
+        entries[count].name = rf_strdup(de->d_name);
         if (!entries[count].name) { oom = true; break; }
         entries[count].kind = rf_mode_kind(st.st_mode);
         entries[count].size = S_ISREG(st.st_mode) ? (uint64_t)st.st_size : 0;
@@ -2599,51 +2836,6 @@ static char *rf_op_fs_delete(const rf_json *req) {
 
 /* Upload staging helpers */
 
-static void rf_sanitize_filename(const char *raw, char out[129]) {
-    if (!raw || raw[0] == '\0') {
-        strcpy(out, "upload");
-        return;
-    }
-    /* Take basename after any '/' or '\\' */
-    const char *base = raw;
-    for (const char *p = raw; *p; p++) {
-        if (*p == '/' || *p == '\\') base = p + 1;
-    }
-    size_t j = 0;
-    for (const char *p = base; *p && j < 128; p++) {
-        unsigned char c = (unsigned char)*p;
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-            (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
-            if (j == 0 && c == '.') continue; /* strip leading dots */
-            out[j++] = (char)c;
-        } else {
-            if (j > 0 && out[j - 1] != '_') out[j++] = '_';
-        }
-    }
-    out[j] = '\0';
-    if (j == 0 || strcmp(out, ".") == 0 || strcmp(out, "..") == 0) {
-        strcpy(out, "upload");
-    }
-}
-
-static bool rf_valid_upload_id(const char *id) {
-    if (!id || strlen(id) != 32) return false;
-    for (int i = 0; i < 32; i++) {
-        char c = id[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    return true;
-}
-
-static bool rf_valid_sha256_hex(const char *h) {
-    if (!h || strlen(h) != 64) return false;
-    for (int i = 0; i < 64; i++) {
-        char c = h[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
-    }
-    return true;
-}
-
 static char *rf_op_fs_stage_upload(const rf_json *req) {
     char *err = NULL;
     const char *staging_root = NULL, *orig_name = NULL, *content_type = NULL;
@@ -2677,7 +2869,7 @@ static char *rf_op_fs_stage_upload(const rf_json *req) {
                 }
                 const char *cand = e->u.s.ptr;
                 if (cand[0] == '.') cand++;
-                if (ext[0] != '\0' && strcasecmp(ext, cand) == 0) {
+                if (ext[0] != '\0' && rf_strcasecmp(ext, cand) == 0) {
                     matched = true;
                     break;
                 }
@@ -2838,7 +3030,7 @@ static char *rf_op_fs_commit_upload(const rf_json *req) {
     char sha_hex[65];
     rf_sha256_final_hex(&sha, sha_hex);
 
-    if (expected_sha && expected_sha[0] != '\0' && strcasecmp(expected_sha, sha_hex) != 0) {
+    if (expected_sha && expected_sha[0] != '\0' && rf_strcasecmp(expected_sha, sha_hex) != 0) {
         close(sfd);
         close(stage_dir_fd);
         return rf_err_fmt("io_error", "staged upload sha256 mismatch");
@@ -3084,38 +3276,6 @@ static char *rf_op_fs_cleanup_uploads(const rf_json *req) {
 
 /* Authorized RFC 9110 Range Download Helper */
 
-static bool rf_parse_u64_strict(const char *s, size_t len, uint64_t *out) {
-    if (len == 0) return false;
-    uint64_t v = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (s[i] < '0' || s[i] > '9') return false;
-        uint64_t d = (uint64_t)(s[i] - '0');
-        if (v > (UINT64_MAX - d) / 10ULL) return false;
-        v = v * 10ULL + d;
-    }
-    *out = v;
-    return true;
-}
-
-static bool rf_etag_matches_if_none_match(const char *inm, const char *etag) {
-    if (!inm || inm[0] == '\0') return false;
-    const char *p = inm;
-    while (*p == ' ' || *p == '\t') p++;
-    if (strcmp(p, "*") == 0) return true;
-    while (*p) {
-        while (*p == ' ' || *p == '\t' || *p == ',') p++;
-        if (*p == '\0') break;
-        const char *start = p;
-        while (*p && *p != ',') p++;
-        const char *end = p;
-        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
-        if (end - start >= 2 && start[0] == 'W' && start[1] == '/') start += 2;
-        size_t len = (size_t)(end - start);
-        if (len == strlen(etag) && memcmp(start, etag, len) == 0) return true;
-    }
-    return false;
-}
-
 static char *rf_op_fs_range_download(const rf_json *req) {
     char *err = NULL;
     const char *root = NULL, *path = NULL, *range_hdr = NULL, *if_range = NULL;
@@ -3205,7 +3365,7 @@ static char *rf_op_fs_range_download(const rf_json *req) {
     if (use_range) {
         const char *p = range_hdr;
         while (*p == ' ' || *p == '\t') p++;
-        if (strncasecmp(p, "bytes=", 6) != 0) {
+        if (rf_strncasecmp(p, "bytes=", 6) != 0) {
             close(fd);
             return rf_err_fmt("invalid_argument", "Range header must use the 'bytes=' unit");
         }
@@ -3367,6 +3527,1427 @@ static char *rf_op_fs_range_download(const rf_json *req) {
     free(buf);
     return rf_ok_from_buf(&out);
 }
+#else /* _WIN32 */
+
+typedef struct {
+    wchar_t *wcanon_root;
+    char canon_root[PATH_MAX];
+    char norm_rel[PATH_MAX];
+    char leaf[NAME_MAX + 1];
+    char **dirs;
+    size_t dir_count;
+    bool is_root_itself;
+} rf_win_rooted_path;
+
+static void rf_win_rooted_path_free(rf_win_rooted_path *rp) {
+    free(rp->wcanon_root);
+    rp->wcanon_root = NULL;
+    for (size_t i = 0; i < rp->dir_count; i++) free(rp->dirs[i]);
+    free(rp->dirs);
+    rp->dirs = NULL;
+    rp->dir_count = 0;
+}
+
+static bool rf_win_is_abs_path(const char *p) {
+    if (!p || p[0] == '\0') return false;
+    if (isalpha((unsigned char)p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/')) return true;
+    if ((p[0] == '\\' && p[1] == '\\') || (p[0] == '/' && p[1] == '/')) return true;
+    return false;
+}
+
+static bool rf_win_is_reserved_segment(const char *seg, size_t len) {
+    size_t base_len = len;
+    for (size_t i = 0; i < len; i++) {
+        if (seg[i] == '.') { base_len = i; break; }
+    }
+    if (base_len == 3) {
+        if (rf_strncasecmp(seg, "CON", 3) == 0 ||
+            rf_strncasecmp(seg, "PRN", 3) == 0 ||
+            rf_strncasecmp(seg, "AUX", 3) == 0 ||
+            rf_strncasecmp(seg, "NUL", 3) == 0) return true;
+    } else if (base_len == 4) {
+        if ((rf_strncasecmp(seg, "COM", 3) == 0 || rf_strncasecmp(seg, "LPT", 3) == 0) &&
+            seg[3] >= '1' && seg[3] <= '9') return true;
+    }
+    return false;
+}
+
+static wchar_t *rf_win_strip_extended_prefix(const wchar_t *raw) {
+    if (wcsncmp(raw, L"\\\\?\\UNC\\", 8) == 0) {
+        size_t rem = wcslen(raw + 8);
+        wchar_t *out = (wchar_t *)malloc((rem + 3) * sizeof(wchar_t));
+        if (!out) return NULL;
+        out[0] = L'\\';
+        out[1] = L'\\';
+        memcpy(out + 2, raw + 8, (rem + 1) * sizeof(wchar_t));
+        return out;
+    }
+    if (wcsncmp(raw, L"\\\\?\\", 4) == 0) {
+        size_t rem = wcslen(raw + 4);
+        wchar_t *out = (wchar_t *)malloc((rem + 1) * sizeof(wchar_t));
+        if (!out) return NULL;
+        memcpy(out, raw + 4, (rem + 1) * sizeof(wchar_t));
+        return out;
+    }
+    size_t n = wcslen(raw);
+    wchar_t *out = (wchar_t *)malloc((n + 1) * sizeof(wchar_t));
+    if (!out) return NULL;
+    memcpy(out, raw, (n + 1) * sizeof(wchar_t));
+    return out;
+}
+
+static wchar_t *rf_win_join_wide(const wchar_t *base, const char *utf8_seg) {
+    wchar_t *wseg = rf_utf8_to_wide(utf8_seg);
+    if (!wseg) return NULL;
+    size_t bl = wcslen(base);
+    size_t sl = wcslen(wseg);
+    bool has_sep = (bl > 0 && base[bl - 1] == L'\\');
+    wchar_t *out = (wchar_t *)malloc((bl + (has_sep ? 0 : 1) + sl + 1) * sizeof(wchar_t));
+    if (!out) { free(wseg); return NULL; }
+    memcpy(out, base, bl * sizeof(wchar_t));
+    size_t pos = bl;
+    if (!has_sep) out[pos++] = L'\\';
+    memcpy(out + pos, wseg, (sl + 1) * sizeof(wchar_t));
+    free(wseg);
+    return out;
+}
+
+static bool rf_win_canonicalize_dir(const char *root, wchar_t **wcanon_out, char canon_utf8_out[PATH_MAX], char **err) {
+    if (!rf_win_is_abs_path(root)) {
+        *err = rf_err_fmt("invalid_argument", "root must be an absolute path");
+        return false;
+    }
+    wchar_t *wroot = rf_utf8_to_wide(root);
+    if (!wroot) {
+        *err = rf_err_fmt("utf8_error", "root is not valid UTF-8");
+        return false;
+    }
+    HANDLE h = CreateFileW(
+        wroot, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL
+    );
+    free(wroot);
+    if (h == INVALID_HANDLE_VALUE) {
+        *err = rf_err_win32("open root directory", GetLastError());
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h, &info)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        *err = rf_err_win32("stat root directory", e);
+        return false;
+    }
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        CloseHandle(h);
+        *err = rf_err_fmt("invalid_argument", "root is not a directory");
+        return false;
+    }
+    wchar_t wbuf[PATH_MAX];
+    DWORD n = GetFinalPathNameByHandleW(h, wbuf, (DWORD)PATH_MAX, VOLUME_NAME_DOS);
+    DWORD e = GetLastError();
+    CloseHandle(h);
+    if (n == 0 || n >= PATH_MAX) {
+        *err = (n >= PATH_MAX) ? rf_err_fmt("invalid_argument", "canonical root exceeds PATH_MAX")
+                               : rf_err_win32("canonicalize root", e);
+        return false;
+    }
+    wchar_t *clean = rf_win_strip_extended_prefix(wbuf);
+    if (!clean) { *err = NULL; return false; }
+    size_t cl = wcslen(clean);
+    while (cl > 3 && clean[cl - 1] == L'\\') clean[--cl] = L'\0';
+    char *u8 = rf_wide_to_utf8(clean);
+    if (!u8) { free(clean); *err = NULL; return false; }
+    if (strlen(u8) >= PATH_MAX) {
+        free(u8); free(clean);
+        *err = rf_err_fmt("invalid_argument", "canonical root exceeds PATH_MAX");
+        return false;
+    }
+    strcpy(canon_utf8_out, u8);
+    free(u8);
+    *wcanon_out = clean;
+    return true;
+}
+
+static bool rf_win_parse_rooted_path(
+    const char *root, const char *rel, bool allow_root_itself,
+    rf_win_rooted_path *out, char **err
+) {
+    memset(out, 0, sizeof(*out));
+    if (!rf_win_canonicalize_dir(root, &out->wcanon_root, out->canon_root, err)) return false;
+
+    if (!rel) rel = "";
+    if (rel[0] == '/' || rel[0] == '\\') {
+        rf_win_rooted_path_free(out);
+        *err = rf_err_fmt("path_escape", "rooted path must be relative, not absolute");
+        return false;
+    }
+    if (strchr(rel, '\\') != NULL) {
+        rf_win_rooted_path_free(out);
+        *err = rf_err_fmt("path_escape", "backslashes are not permitted in rooted paths");
+        return false;
+    }
+    if (strchr(rel, ':') != NULL) {
+        rf_win_rooted_path_free(out);
+        *err = rf_err_fmt("path_escape", "colons are not permitted in rooted paths");
+        return false;
+    }
+
+    char **parts = NULL;
+    size_t count = 0, cap = 0;
+    const char *p = rel;
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *seg = p;
+        while (*p != '\0' && *p != '/') p++;
+        size_t sl = (size_t)(p - seg);
+        if (sl == 1 && seg[0] == '.') continue;
+        if (sl == 2 && seg[0] == '.' && seg[1] == '.') {
+            for (size_t i = 0; i < count; i++) free(parts[i]);
+            free(parts);
+            rf_win_rooted_path_free(out);
+            *err = rf_err_fmt("path_escape", "parent directory traversal ('..') is forbidden");
+            return false;
+        }
+        if (sl > NAME_MAX || seg[sl - 1] == ' ' || seg[sl - 1] == '.' || rf_win_is_reserved_segment(seg, sl)) {
+            for (size_t i = 0; i < count; i++) free(parts[i]);
+            free(parts);
+            rf_win_rooted_path_free(out);
+            *err = rf_err_fmt("invalid_argument", "invalid or reserved Windows path segment");
+            return false;
+        }
+        for (size_t i = 0; i < sl; i++) {
+            unsigned char c = (unsigned char)seg[i];
+            if (c < 0x20 || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*') {
+                for (size_t j = 0; j < count; j++) free(parts[j]);
+                free(parts);
+                rf_win_rooted_path_free(out);
+                *err = rf_err_fmt("invalid_argument", "illegal character in Windows path segment");
+                return false;
+            }
+        }
+        if (count == cap) {
+            size_t ncap = cap == 0 ? 8 : cap * 2;
+            char **np = (char **)realloc(parts, ncap * sizeof(char *));
+            if (!np) {
+                for (size_t i = 0; i < count; i++) free(parts[i]);
+                free(parts);
+                rf_win_rooted_path_free(out);
+                *err = NULL;
+                return false;
+            }
+            parts = np; cap = ncap;
+        }
+        parts[count] = (char *)malloc(sl + 1);
+        if (!parts[count]) {
+            for (size_t i = 0; i < count; i++) free(parts[i]);
+            free(parts);
+            rf_win_rooted_path_free(out);
+            *err = NULL;
+            return false;
+        }
+        memcpy(parts[count], seg, sl);
+        parts[count][sl] = '\0';
+        count++;
+    }
+
+    if (count == 0) {
+        free(parts);
+        if (!allow_root_itself) {
+            rf_win_rooted_path_free(out);
+            *err = rf_err_fmt("invalid_argument", "relative path must name an entry inside root");
+            return false;
+        }
+        out->is_root_itself = true;
+        out->norm_rel[0] = '\0';
+        return true;
+    }
+
+    size_t pos = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t sl = strlen(parts[i]);
+        if (pos + sl + (i > 0 ? 1 : 0) >= sizeof(out->norm_rel)) {
+            for (size_t j = 0; j < count; j++) free(parts[j]);
+            free(parts);
+            rf_win_rooted_path_free(out);
+            *err = rf_err_fmt("invalid_argument", "normalized path exceeds PATH_MAX");
+            return false;
+        }
+        if (i > 0) out->norm_rel[pos++] = '/';
+        memcpy(out->norm_rel + pos, parts[i], sl);
+        pos += sl;
+    }
+    out->norm_rel[pos] = '\0';
+
+    size_t leaf_len = strlen(parts[count - 1]);
+    memcpy(out->leaf, parts[count - 1], leaf_len + 1);
+    free(parts[count - 1]);
+    count--;
+    out->dirs = parts;
+    out->dir_count = count;
+    return true;
+}
+
+static wchar_t *rf_win_walk_parent(const rf_win_rooted_path *rp, bool create_dirs, char **err) {
+    size_t rlen = wcslen(rp->wcanon_root);
+    wchar_t *cur = (wchar_t *)malloc((rlen + 1) * sizeof(wchar_t));
+    if (!cur) { *err = NULL; return NULL; }
+    memcpy(cur, rp->wcanon_root, (rlen + 1) * sizeof(wchar_t));
+
+    for (size_t i = 0; i < rp->dir_count; i++) {
+        wchar_t *next = rf_win_join_wide(cur, rp->dirs[i]);
+        free(cur);
+        if (!next) { *err = NULL; return NULL; }
+        cur = next;
+        DWORD attr = GetFileAttributesW(cur);
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            DWORD e = GetLastError();
+            if ((e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) && create_dirs) {
+                if (!CreateDirectoryW(cur, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+                    DWORD ce = GetLastError();
+                    free(cur);
+                    *err = rf_err_win32("CreateDirectoryW", ce);
+                    return NULL;
+                }
+                attr = GetFileAttributesW(cur);
+            }
+        }
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            DWORD e = GetLastError();
+            free(cur);
+            *err = rf_err_win32("intermediate directory", e);
+            return NULL;
+        }
+        if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+            free(cur);
+            *err = rf_err_fmt("path_escape", "symlinks and junctions are forbidden in rooted path traversal");
+            return NULL;
+        }
+        if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            free(cur);
+            *err = rf_err_fmt("invalid_argument", "intermediate path component is not a directory");
+            return NULL;
+        }
+    }
+    return cur;
+}
+
+static bool rf_win_verify_handle_within_root(HANDLE h, const wchar_t *wcanon_root, char **err) {
+    wchar_t wbuf[PATH_MAX];
+    DWORD n = GetFinalPathNameByHandleW(h, wbuf, (DWORD)PATH_MAX, VOLUME_NAME_DOS);
+    if (n == 0 || n >= PATH_MAX) {
+        *err = rf_err_fmt("path_escape", "failed verifying rooted containment");
+        return false;
+    }
+    wchar_t *clean = rf_win_strip_extended_prefix(wbuf);
+    if (!clean) { *err = NULL; return false; }
+    size_t rlen = wcslen(wcanon_root);
+    bool ok = (_wcsnicmp(clean, wcanon_root, rlen) == 0) &&
+              (clean[rlen] == L'\\' || clean[rlen] == L'\0');
+    free(clean);
+    if (!ok) {
+        *err = rf_err_fmt("path_escape", "resolved file escaped rooted directory");
+        return false;
+    }
+    return true;
+}
+
+static HANDLE rf_win_open_regfile_ro(
+    const rf_win_rooted_path *rp, BY_HANDLE_FILE_INFORMATION *info_out, char **err
+) {
+    wchar_t *parent = rf_win_walk_parent(rp, false, err);
+    if (!parent) return INVALID_HANDLE_VALUE;
+    wchar_t *full = rf_win_join_wide(parent, rp->leaf);
+    free(parent);
+    if (!full) { *err = NULL; return INVALID_HANDLE_VALUE; }
+
+    HANDLE h = CreateFileW(
+        full, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL
+    );
+    free(full);
+    if (h == INVALID_HANDLE_VALUE) {
+        *err = rf_err_win32("open file", GetLastError());
+        return INVALID_HANDLE_VALUE;
+    }
+    if (!GetFileInformationByHandle(h, info_out)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        *err = rf_err_win32("stat file", e);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (info_out->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        CloseHandle(h);
+        *err = rf_err_fmt("path_escape", "symlinks are forbidden inside rooted directories");
+        return INVALID_HANDLE_VALUE;
+    }
+    if (info_out->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        CloseHandle(h);
+        *err = rf_err_fmt("invalid_argument", "target is not a regular file");
+        return INVALID_HANDLE_VALUE;
+    }
+    if (GetFileType(h) != FILE_TYPE_DISK) {
+        CloseHandle(h);
+        *err = rf_err_fmt("invalid_argument", "target is not a regular file");
+        return INVALID_HANDLE_VALUE;
+    }
+    if (!rf_win_verify_handle_within_root(h, rp->wcanon_root, err)) {
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+static bool rf_win_write_all(HANDLE h, const uint8_t *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        DWORD chunk = (len - off > 65536u) ? 65536u : (DWORD)(len - off);
+        DWORD written = 0;
+        if (!WriteFile(h, data + off, chunk, &written, NULL)) return false;
+        off += (size_t)written;
+    }
+    return true;
+}
+
+static bool rf_win_atomic_write_in_dir(
+    const wchar_t *parent_w, const char *leaf, const uint8_t *data, size_t len,
+    bool overwrite, bool do_sync, char **err
+) {
+    wchar_t *dst_w = rf_win_join_wide(parent_w, leaf);
+    if (!dst_w) { *err = NULL; return false; }
+
+    DWORD attr = GetFileAttributesW(dst_w);
+    if (attr != INVALID_FILE_ATTRIBUTES) {
+        if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+            free(dst_w);
+            *err = rf_err_fmt("path_escape", "cannot write through a symlink");
+            return false;
+        }
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+            free(dst_w);
+            *err = rf_err_fmt("invalid_argument", "target path is a directory");
+            return false;
+        }
+        if (!overwrite) {
+            free(dst_w);
+            *err = rf_err_fmt("already_exists", "target file already exists");
+            return false;
+        }
+    }
+
+    uint8_t rnd[12];
+    if (!rf_random_bytes(rnd, sizeof(rnd))) {
+        free(dst_w);
+        *err = rf_err_fmt("io_error", "failed generating temporary filename entropy");
+        return false;
+    }
+    char rhex[25];
+    rf_hex_encode(rnd, sizeof(rnd), rhex);
+    char tmp_name[64];
+    snprintf(tmp_name, sizeof(tmp_name), ".rf_tmp_%s", rhex);
+    wchar_t *tmp_w = rf_win_join_wide(parent_w, tmp_name);
+    if (!tmp_w) { free(dst_w); *err = NULL; return false; }
+
+    HANDLE h = CreateFileW(
+        tmp_w, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL
+    );
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        free(tmp_w); free(dst_w);
+        *err = rf_err_win32("create temp file", e);
+        return false;
+    }
+    if (len > 0 && !rf_win_write_all(h, data, len)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        DeleteFileW(tmp_w);
+        free(tmp_w); free(dst_w);
+        *err = rf_err_win32("write temp file", e);
+        return false;
+    }
+    if (do_sync && !FlushFileBuffers(h)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        DeleteFileW(tmp_w);
+        free(tmp_w); free(dst_w);
+        *err = rf_err_win32("FlushFileBuffers", e);
+        return false;
+    }
+    CloseHandle(h);
+
+    DWORD flags = MOVEFILE_WRITE_THROUGH | (overwrite ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (!MoveFileExW(tmp_w, dst_w, flags)) {
+        DWORD e = GetLastError();
+        DeleteFileW(tmp_w);
+        free(tmp_w); free(dst_w);
+        *err = rf_err_win32("commit atomic write", e);
+        return false;
+    }
+    free(tmp_w);
+    free(dst_w);
+    return true;
+}
+
+static const char *rf_win_attr_kind(DWORD attr) {
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) return "symlink";
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) return "dir";
+    return "file";
+}
+
+static char *rf_op_fs_read(const rf_json *req) {
+    char *err = NULL;
+    const char *root = NULL, *path = NULL, *encoding = NULL;
+    uint64_t max_bytes = 0;
+    if (!rf_req_cstr(req, "root", &root, NULL, &err)) return err;
+    if (!rf_req_cstr(req, "path", &path, NULL, &err)) return err;
+    if (!rf_opt_u64(req, "max_bytes", RF_FS_DEFAULT_MAX_BYTES, 0, RF_FS_MAX_BYTES, &max_bytes, &err)) return err;
+    if (!rf_opt_cstr(req, "encoding", "utf8", &encoding, NULL, &err)) return err;
+
+    bool as_b64 = false;
+    if (strcmp(encoding, "base64") == 0) as_b64 = true;
+    else if (strcmp(encoding, "utf8") != 0) {
+        return rf_err_fmt("invalid_argument", "encoding must be 'utf8' or 'base64'");
+    }
+
+    rf_win_rooted_path rp;
+    if (!rf_win_parse_rooted_path(root, path, false, &rp, &err)) return err;
+
+    BY_HANDLE_FILE_INFORMATION info;
+    HANDLE h = rf_win_open_regfile_ro(&rp, &info, &err);
+    if (h == INVALID_HANDLE_VALUE) {
+        rf_win_rooted_path_free(&rp);
+        return err;
+    }
+    uint64_t fsize = ((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow;
+    if (fsize > max_bytes) {
+        CloseHandle(h);
+        rf_win_rooted_path_free(&rp);
+        return rf_err_fmt("limit_exceeded", "file size %" PRIu64 " exceeds max_bytes %" PRIu64, fsize, max_bytes);
+    }
+
+    rf_buf data;
+    rf_buf_init_bounded(&data, (size_t)max_bytes);
+    uint8_t chunk[16384];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(h, chunk, (DWORD)sizeof(chunk), &got, NULL)) {
+            DWORD e = GetLastError();
+            CloseHandle(h);
+            rf_buf_free(&data);
+            rf_win_rooted_path_free(&rp);
+            return rf_err_win32("read file", e);
+        }
+        if (got == 0) break;
+        if (!rf_buf_append(&data, chunk, (size_t)got)) {
+            bool ovf = data.overflow;
+            CloseHandle(h);
+            rf_buf_free(&data);
+            rf_win_rooted_path_free(&rp);
+            if (ovf) return rf_err_fmt("limit_exceeded", "file grew beyond max_bytes %" PRIu64, max_bytes);
+            return NULL;
+        }
+    }
+    CloseHandle(h);
+
+    if (!as_b64 && !rf_utf8_valid((const uint8_t *)data.data, data.len)) {
+        rf_buf_free(&data);
+        rf_win_rooted_path_free(&rp);
+        return rf_err_fmt("utf8_error", "file is not valid UTF-8; use encoding='base64'");
+    }
+
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_putc(&out, '{');
+    bool first = true;
+    rf_jw_key(&out, "path", &first); rf_jw_cstr(&out, rp.norm_rel);
+    rf_jw_key(&out, "content", &first);
+    if (as_b64) rf_jw_cstr(&out, "");
+    else rf_jw_str(&out, data.data ? data.data : "", data.len);
+    rf_jw_key(&out, "content_base64", &first);
+    if (as_b64) {
+        rf_buf_putc(&out, '"');
+        rf_base64_encode_buf((const uint8_t *)data.data, data.len, &out);
+        rf_buf_putc(&out, '"');
+    } else {
+        rf_buf_puts(&out, "null");
+    }
+    rf_jw_key(&out, "bytes", &first); rf_jw_u64(&out, (uint64_t)data.len);
+    rf_jw_key(&out, "mtime_ms", &first); rf_jw_i64(&out, rf_win_filetime_ms(info.ftLastWriteTime));
+    rf_buf_putc(&out, '}');
+    rf_buf_free(&data);
+    rf_win_rooted_path_free(&rp);
+    return rf_ok_from_buf(&out);
+}
+
+static char *rf_op_fs_write(const rf_json *req) {
+    char *err = NULL;
+    const char *root = NULL, *path = NULL;
+    uint64_t max_bytes = 0;
+    bool create_dirs = false, overwrite = true, do_sync = true;
+    if (!rf_req_cstr(req, "root", &root, NULL, &err)) return err;
+    if (!rf_req_cstr(req, "path", &path, NULL, &err)) return err;
+    if (!rf_opt_u64(req, "max_bytes", RF_FS_DEFAULT_MAX_BYTES, 0, RF_FS_MAX_BYTES, &max_bytes, &err)) return err;
+    if (!rf_opt_bool(req, "create_dirs", false, &create_dirs, &err)) return err;
+    if (!rf_opt_bool(req, "overwrite", true, &overwrite, &err)) return err;
+    if (!rf_opt_bool(req, "sync", true, &do_sync, &err)) return err;
+
+    uint8_t *payload = NULL;
+    size_t payload_len = 0;
+    if (!rf_extract_bytes_payload(req, "content", "content_base64", true, (size_t)max_bytes,
+                                  &payload, &payload_len, NULL, &err)) {
+        return err;
+    }
+
+    rf_win_rooted_path rp;
+    if (!rf_win_parse_rooted_path(root, path, false, &rp, &err)) {
+        free(payload);
+        return err;
+    }
+    wchar_t *parent_w = rf_win_walk_parent(&rp, create_dirs, &err);
+    if (!parent_w) {
+        free(payload);
+        rf_win_rooted_path_free(&rp);
+        return err;
+    }
+    bool ok = rf_win_atomic_write_in_dir(parent_w, rp.leaf, payload, payload_len, overwrite, do_sync, &err);
+    free(parent_w);
+    free(payload);
+    if (!ok) {
+        rf_win_rooted_path_free(&rp);
+        return err;
+    }
+
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_putc(&out, '{');
+    bool first = true;
+    rf_jw_key(&out, "path", &first); rf_jw_cstr(&out, rp.norm_rel);
+    rf_jw_key(&out, "bytes", &first); rf_jw_u64(&out, (uint64_t)payload_len);
+    rf_buf_putc(&out, '}');
+    rf_win_rooted_path_free(&rp);
+    return rf_ok_from_buf(&out);
+}
+
+static char *rf_op_fs_stat(const rf_json *req) {
+    char *err = NULL;
+    const char *root = NULL, *path = NULL;
+    if (!rf_req_cstr(req, "root", &root, NULL, &err)) return err;
+    if (!rf_opt_cstr(req, "path", "", &path, NULL, &err)) return err;
+
+    rf_win_rooted_path rp;
+    if (!rf_win_parse_rooted_path(root, path, true, &rp, &err)) return err;
+
+    wchar_t *target_w = NULL;
+    if (rp.is_root_itself) {
+        size_t n = wcslen(rp.wcanon_root);
+        target_w = (wchar_t *)malloc((n + 1) * sizeof(wchar_t));
+        if (!target_w) { rf_win_rooted_path_free(&rp); return NULL; }
+        memcpy(target_w, rp.wcanon_root, (n + 1) * sizeof(wchar_t));
+    } else {
+        wchar_t *parent_w = rf_win_walk_parent(&rp, false, &err);
+        if (!parent_w) {
+            rf_win_rooted_path_free(&rp);
+            if (err && strncmp(err, "{\"error\":\"not_found:", 20) == 0) {
+                free(err);
+                rf_buf out;
+                rf_buf_init_unbounded(&out);
+                rf_buf_puts(&out, "{\"exists\":false,\"kind\":\"none\",\"size\":0,\"mtime_ms\":0}");
+                return rf_ok_from_buf(&out);
+            }
+            return err;
+        }
+        target_w = rf_win_join_wide(parent_w, rp.leaf);
+        free(parent_w);
+        if (!target_w) { rf_win_rooted_path_free(&rp); return NULL; }
+    }
+
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    bool exists = false;
+    if (GetFileAttributesExW(target_w, GetFileExInfoStandard, &fad)) {
+        exists = true;
+    } else {
+        DWORD e = GetLastError();
+        if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) {
+            free(target_w);
+            rf_win_rooted_path_free(&rp);
+            return rf_err_win32("GetFileAttributesExW", e);
+        }
+    }
+    free(target_w);
+    rf_win_rooted_path_free(&rp);
+
+    uint64_t sz = 0;
+    int64_t mtime_ms = 0;
+    const char *kind = "none";
+    if (exists) {
+        kind = rf_win_attr_kind(fad.dwFileAttributes);
+        if (strcmp(kind, "file") == 0) {
+            sz = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+        }
+        mtime_ms = rf_win_filetime_ms(fad.ftLastWriteTime);
+    }
+
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_putc(&out, '{');
+    bool first = true;
+    rf_jw_key(&out, "exists", &first); rf_jw_bool(&out, exists);
+    rf_jw_key(&out, "kind", &first); rf_jw_cstr(&out, kind);
+    rf_jw_key(&out, "size", &first); rf_jw_u64(&out, sz);
+    rf_jw_key(&out, "mtime_ms", &first); rf_jw_i64(&out, mtime_ms);
+    rf_buf_putc(&out, '}');
+    return rf_ok_from_buf(&out);
+}
+
+static char *rf_op_fs_list(const rf_json *req) {
+    char *err = NULL;
+    const char *root = NULL, *path = NULL;
+    uint64_t max_entries = 0;
+    if (!rf_req_cstr(req, "root", &root, NULL, &err)) return err;
+    if (!rf_opt_cstr(req, "path", "", &path, NULL, &err)) return err;
+    if (!rf_opt_u64(req, "max_entries", RF_FS_DEFAULT_MAX_ENTRIES, 1, RF_FS_MAX_ENTRIES, &max_entries, &err)) return err;
+
+    rf_win_rooted_path rp;
+    if (!rf_win_parse_rooted_path(root, path, true, &rp, &err)) return err;
+
+    wchar_t *dir_w = NULL;
+    if (rp.is_root_itself) {
+        size_t n = wcslen(rp.wcanon_root);
+        dir_w = (wchar_t *)malloc((n + 1) * sizeof(wchar_t));
+        if (!dir_w) { rf_win_rooted_path_free(&rp); return NULL; }
+        memcpy(dir_w, rp.wcanon_root, (n + 1) * sizeof(wchar_t));
+    } else {
+        wchar_t *parent_w = rf_win_walk_parent(&rp, false, &err);
+        if (!parent_w) { rf_win_rooted_path_free(&rp); return err; }
+        dir_w = rf_win_join_wide(parent_w, rp.leaf);
+        free(parent_w);
+        if (!dir_w) { rf_win_rooted_path_free(&rp); return NULL; }
+        DWORD attr = GetFileAttributesW(dir_w);
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            DWORD e = GetLastError();
+            free(dir_w); rf_win_rooted_path_free(&rp);
+            return rf_err_win32("open directory", e);
+        }
+        if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+            free(dir_w); rf_win_rooted_path_free(&rp);
+            return rf_err_fmt("path_escape", "symlinks are forbidden inside rooted directories");
+        }
+        if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            free(dir_w); rf_win_rooted_path_free(&rp);
+            return rf_err_fmt("invalid_argument", "target is not a directory");
+        }
+    }
+    rf_win_rooted_path_free(&rp);
+
+    wchar_t *pattern = rf_win_join_wide(dir_w, "*");
+    free(dir_w);
+    if (!pattern) return NULL;
+
+    WIN32_FIND_DATAW ffd;
+    HANDLE hf = FindFirstFileW(pattern, &ffd);
+    free(pattern);
+    if (hf == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND) {
+            rf_buf out;
+            rf_buf_init_unbounded(&out);
+            rf_buf_puts(&out, "{\"entries\":[]}");
+            return rf_ok_from_buf(&out);
+        }
+        return rf_err_win32("FindFirstFileW", e);
+    }
+
+    rf_dir_entry *entries = NULL;
+    size_t count = 0, cap = 0;
+    bool overflow = false, oom = false;
+    do {
+        if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0) continue;
+        if (count >= max_entries) { overflow = true; break; }
+        char *name = rf_wide_to_utf8(ffd.cFileName);
+        if (!name) { oom = true; break; }
+        if (count == cap) {
+            size_t ncap = cap == 0 ? 16 : cap * 2;
+            rf_dir_entry *ne = (rf_dir_entry *)realloc(entries, ncap * sizeof(rf_dir_entry));
+            if (!ne) { free(name); oom = true; break; }
+            entries = ne; cap = ncap;
+        }
+        const char *kind = rf_win_attr_kind(ffd.dwFileAttributes);
+        entries[count].name = name;
+        entries[count].kind = kind;
+        entries[count].size = (strcmp(kind, "file") == 0)
+            ? (((uint64_t)ffd.nFileSizeHigh << 32) | (uint64_t)ffd.nFileSizeLow)
+            : 0;
+        entries[count].mtime_ms = rf_win_filetime_ms(ffd.ftLastWriteTime);
+        count++;
+    } while (FindNextFileW(hf, &ffd));
+    FindClose(hf);
+
+    if (oom || overflow) {
+        for (size_t i = 0; i < count; i++) free(entries[i].name);
+        free(entries);
+        if (overflow) return rf_err_fmt("limit_exceeded", "directory exceeds max_entries %" PRIu64, max_entries);
+        return NULL;
+    }
+
+    if (count > 1) qsort(entries, count, sizeof(rf_dir_entry), rf_cmp_dir_entry);
+
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_puts(&out, "{\"entries\":[");
+    for (size_t i = 0; i < count; i++) {
+        if (i > 0) rf_buf_putc(&out, ',');
+        rf_buf_putc(&out, '{');
+        bool first = true;
+        rf_jw_key(&out, "name", &first); rf_jw_cstr(&out, entries[i].name);
+        rf_jw_key(&out, "kind", &first); rf_jw_cstr(&out, entries[i].kind);
+        rf_jw_key(&out, "size", &first); rf_jw_u64(&out, entries[i].size);
+        rf_jw_key(&out, "mtime_ms", &first); rf_jw_i64(&out, entries[i].mtime_ms);
+        rf_buf_putc(&out, '}');
+        free(entries[i].name);
+    }
+    free(entries);
+    rf_buf_puts(&out, "]}");
+    return rf_ok_from_buf(&out);
+}
+
+static char *rf_op_fs_delete(const rf_json *req) {
+    char *err = NULL;
+    const char *root = NULL, *path = NULL;
+    bool remove_empty_dir = false;
+    if (!rf_req_cstr(req, "root", &root, NULL, &err)) return err;
+    if (!rf_req_cstr(req, "path", &path, NULL, &err)) return err;
+    if (!rf_opt_bool(req, "remove_empty_dir", false, &remove_empty_dir, &err)) return err;
+
+    rf_win_rooted_path rp;
+    if (!rf_win_parse_rooted_path(root, path, false, &rp, &err)) return err;
+    wchar_t *parent_w = rf_win_walk_parent(&rp, false, &err);
+    if (!parent_w) { rf_win_rooted_path_free(&rp); return err; }
+    wchar_t *target_w = rf_win_join_wide(parent_w, rp.leaf);
+    free(parent_w);
+    if (!target_w) { rf_win_rooted_path_free(&rp); return NULL; }
+
+    DWORD attr = GetFileAttributesW(target_w);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        DWORD e = GetLastError();
+        free(target_w); rf_win_rooted_path_free(&rp);
+        return rf_err_win32("stat target", e);
+    }
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+        free(target_w); rf_win_rooted_path_free(&rp);
+        return rf_err_fmt("path_escape", "cannot delete symlink through rooted file helper");
+    }
+    BOOL ok = FALSE;
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+        if (!remove_empty_dir) {
+            free(target_w); rf_win_rooted_path_free(&rp);
+            return rf_err_fmt("invalid_argument", "target is a directory; set remove_empty_dir: true to remove an empty directory");
+        }
+        ok = RemoveDirectoryW(target_w);
+    } else {
+        ok = DeleteFileW(target_w);
+    }
+    DWORD e = GetLastError();
+    free(target_w);
+    if (!ok) {
+        rf_win_rooted_path_free(&rp);
+        return rf_err_win32("delete target", e);
+    }
+
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_putc(&out, '{');
+    bool first = true;
+    rf_jw_key(&out, "deleted", &first); rf_jw_bool(&out, true);
+    rf_jw_key(&out, "path", &first); rf_jw_cstr(&out, rp.norm_rel);
+    rf_buf_putc(&out, '}');
+    rf_win_rooted_path_free(&rp);
+    return rf_ok_from_buf(&out);
+}
+
+static char *rf_op_fs_stage_upload(const rf_json *req) {
+    char *err = NULL;
+    const char *staging_root = NULL, *orig_name = NULL, *content_type = NULL;
+    uint64_t max_bytes = 0;
+    if (!rf_req_cstr(req, "staging_root", &staging_root, NULL, &err)) return err;
+    if (!rf_opt_cstr(req, "original_filename", "upload", &orig_name, NULL, &err)) return err;
+    if (!rf_opt_cstr(req, "content_type", "application/octet-stream", &content_type, NULL, &err)) return err;
+    if (!rf_opt_u64(req, "max_bytes", RF_FS_DEFAULT_MAX_BYTES, 0, RF_FS_MAX_BYTES, &max_bytes, &err)) return err;
+
+    if (!rf_valid_header_value(content_type, strlen(content_type))) {
+        return rf_err_fmt("invalid_argument", "invalid content_type header value");
+    }
+
+    char safe_name[129];
+    rf_sanitize_filename(orig_name, safe_name);
+
+    const rf_json *exts = rf_jobj_get(req, "allowed_extensions");
+    if (exts && exts->type != RF_J_NULL) {
+        if (exts->type != RF_J_ARRAY) {
+            return rf_err_fmt("invalid_argument", "allowed_extensions must be an array of strings");
+        }
+        if (exts->u.arr.len > 0) {
+            const char *dot = strrchr(safe_name, '.');
+            const char *ext = (dot && dot[1] != '\0') ? (dot + 1) : "";
+            bool matched = false;
+            for (size_t i = 0; i < exts->u.arr.len; i++) {
+                const rf_json *e = exts->u.arr.items[i];
+                if (e->type != RF_J_STRING || rf_jstr_has_nul(e)) {
+                    return rf_err_fmt("invalid_argument", "allowed_extensions items must be strings");
+                }
+                const char *cand = e->u.s.ptr;
+                if (cand[0] == '.') cand++;
+                if (ext[0] != '\0' && rf_strcasecmp(ext, cand) == 0) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                return rf_err_fmt("invalid_argument", "file extension is not in allowed_extensions");
+            }
+        }
+    }
+
+    uint8_t *payload = NULL;
+    size_t payload_len = 0;
+    if (!rf_extract_bytes_payload(req, "content", "content_base64", true, (size_t)max_bytes,
+                                  &payload, &payload_len, NULL, &err)) {
+        return err;
+    }
+
+    wchar_t *stage_w = NULL;
+    char stage_canon[PATH_MAX];
+    if (!rf_win_canonicalize_dir(staging_root, &stage_w, stage_canon, &err)) {
+        free(payload);
+        return err;
+    }
+
+    uint8_t rnd[16];
+    if (!rf_random_bytes(rnd, sizeof(rnd))) {
+        free(stage_w); free(payload);
+        return rf_err_fmt("io_error", "failed generating upload staging ID");
+    }
+    char id[33];
+    rf_hex_encode(rnd, sizeof(rnd), id);
+    char staged_name[48];
+    snprintf(staged_name, sizeof(staged_name), "%s.part", id);
+
+    rf_sha256_ctx sha;
+    rf_sha256_init(&sha);
+    if (payload_len > 0) rf_sha256_update(&sha, payload, payload_len);
+    char sha_hex[65];
+    rf_sha256_final_hex(&sha, sha_hex);
+
+    wchar_t *full_w = rf_win_join_wide(stage_w, staged_name);
+    free(stage_w);
+    if (!full_w) { free(payload); return NULL; }
+
+    HANDLE h = CreateFileW(
+        full_w, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL
+    );
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        free(full_w); free(payload);
+        return rf_err_win32("create staged upload", e);
+    }
+    if ((payload_len > 0 && !rf_win_write_all(h, payload, payload_len)) || !FlushFileBuffers(h)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        DeleteFileW(full_w);
+        free(full_w); free(payload);
+        return rf_err_win32("write staged upload", e);
+    }
+    CloseHandle(h);
+    free(full_w);
+    free(payload);
+
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_putc(&out, '{');
+    bool first = true;
+    rf_jw_key(&out, "id", &first); rf_jw_cstr(&out, id);
+    rf_jw_key(&out, "staged_filename", &first); rf_jw_cstr(&out, staged_name);
+    rf_jw_key(&out, "safe_name", &first); rf_jw_cstr(&out, safe_name);
+    rf_jw_key(&out, "content_type", &first); rf_jw_cstr(&out, content_type);
+    rf_jw_key(&out, "bytes", &first); rf_jw_u64(&out, (uint64_t)payload_len);
+    rf_jw_key(&out, "sha256", &first); rf_jw_cstr(&out, sha_hex);
+    rf_buf_putc(&out, '}');
+    return rf_ok_from_buf(&out);
+}
+
+static char *rf_op_fs_commit_upload(const rf_json *req) {
+    char *err = NULL;
+    const char *staging_root = NULL, *id = NULL, *dest_root = NULL, *dest_path = NULL, *expected_sha = NULL;
+    bool overwrite = false, create_dirs = true;
+    if (!rf_req_cstr(req, "staging_root", &staging_root, NULL, &err)) return err;
+    if (!rf_req_cstr(req, "id", &id, NULL, &err)) return err;
+    if (!rf_req_cstr(req, "dest_root", &dest_root, NULL, &err)) return err;
+    if (!rf_req_cstr(req, "dest_path", &dest_path, NULL, &err)) return err;
+    if (!rf_opt_cstr(req, "expected_sha256", NULL, &expected_sha, NULL, &err)) return err;
+    if (!rf_opt_bool(req, "overwrite", false, &overwrite, &err)) return err;
+    if (!rf_opt_bool(req, "create_dirs", true, &create_dirs, &err)) return err;
+
+    if (!rf_valid_upload_id(id)) {
+        return rf_err_fmt("invalid_argument", "upload id must be 32 lowercase hex characters");
+    }
+    if (expected_sha && expected_sha[0] != '\0' && !rf_valid_sha256_hex(expected_sha)) {
+        return rf_err_fmt("invalid_argument", "expected_sha256 must be 64 hex characters");
+    }
+
+    wchar_t *stage_w = NULL;
+    char stage_canon[PATH_MAX];
+    if (!rf_win_canonicalize_dir(staging_root, &stage_w, stage_canon, &err)) return err;
+
+    char staged_name[48];
+    snprintf(staged_name, sizeof(staged_name), "%s.part", id);
+    wchar_t *src_w = rf_win_join_wide(stage_w, staged_name);
+    free(stage_w);
+    if (!src_w) return NULL;
+
+    HANDLE sh = CreateFileW(
+        src_w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, NULL
+    );
+    if (sh == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        free(src_w);
+        return rf_err_win32("open staged upload", e);
+    }
+    BY_HANDLE_FILE_INFORMATION sinfo;
+    if (!GetFileInformationByHandle(sh, &sinfo) ||
+        (sinfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        GetFileType(sh) != FILE_TYPE_DISK) {
+        CloseHandle(sh); free(src_w);
+        return rf_err_fmt("invalid_argument", "staged upload is not a regular file");
+    }
+    uint64_t fsize = ((uint64_t)sinfo.nFileSizeHigh << 32) | (uint64_t)sinfo.nFileSizeLow;
+    if (fsize > RF_FS_MAX_BYTES) {
+        CloseHandle(sh); free(src_w);
+        return rf_err_fmt("limit_exceeded", "staged upload exceeds maximum %u bytes", RF_FS_MAX_BYTES);
+    }
+
+    rf_sha256_ctx sha;
+    rf_sha256_init(&sha);
+    uint64_t total = 0;
+    uint8_t chunk[16384];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(sh, chunk, (DWORD)sizeof(chunk), &got, NULL)) {
+            DWORD e = GetLastError();
+            CloseHandle(sh); free(src_w);
+            return rf_err_win32("read staged upload", e);
+        }
+        if (got == 0) break;
+        total += (uint64_t)got;
+        if (total > RF_FS_MAX_BYTES) {
+            CloseHandle(sh); free(src_w);
+            return rf_err_fmt("limit_exceeded", "staged upload exceeds maximum %u bytes", RF_FS_MAX_BYTES);
+        }
+        rf_sha256_update(&sha, chunk, (size_t)got);
+    }
+    CloseHandle(sh);
+
+    char sha_hex[65];
+    rf_sha256_final_hex(&sha, sha_hex);
+    if (expected_sha && expected_sha[0] != '\0' && rf_strcasecmp(expected_sha, sha_hex) != 0) {
+        free(src_w);
+        return rf_err_fmt("io_error", "staged upload sha256 mismatch");
+    }
+
+    rf_win_rooted_path dest_rp;
+    if (!rf_win_parse_rooted_path(dest_root, dest_path, false, &dest_rp, &err)) {
+        free(src_w);
+        return err;
+    }
+    wchar_t *dest_parent_w = rf_win_walk_parent(&dest_rp, create_dirs, &err);
+    if (!dest_parent_w) {
+        free(src_w); rf_win_rooted_path_free(&dest_rp);
+        return err;
+    }
+    wchar_t *dst_w = rf_win_join_wide(dest_parent_w, dest_rp.leaf);
+    free(dest_parent_w);
+    if (!dst_w) { free(src_w); rf_win_rooted_path_free(&dest_rp); return NULL; }
+
+    DWORD dattr = GetFileAttributesW(dst_w);
+    if (dattr != INVALID_FILE_ATTRIBUTES) {
+        if (dattr & FILE_ATTRIBUTE_REPARSE_POINT) {
+            free(dst_w); free(src_w); rf_win_rooted_path_free(&dest_rp);
+            return rf_err_fmt("path_escape", "cannot commit upload onto a symlink");
+        }
+        if (dattr & FILE_ATTRIBUTE_DIRECTORY) {
+            free(dst_w); free(src_w); rf_win_rooted_path_free(&dest_rp);
+            return rf_err_fmt("invalid_argument", "destination path is a directory");
+        }
+        if (!overwrite) {
+            free(dst_w); free(src_w); rf_win_rooted_path_free(&dest_rp);
+            return rf_err_fmt("already_exists", "destination path already exists");
+        }
+    }
+
+    DWORD mflags = MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH | (overwrite ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (!MoveFileExW(src_w, dst_w, mflags)) {
+        DWORD e = GetLastError();
+        free(dst_w); free(src_w); rf_win_rooted_path_free(&dest_rp);
+        return rf_err_win32("commit upload", e);
+    }
+    free(dst_w);
+    free(src_w);
+
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_putc(&out, '{');
+    bool first = true;
+    rf_jw_key(&out, "path", &first); rf_jw_cstr(&out, dest_rp.norm_rel);
+    rf_jw_key(&out, "bytes", &first); rf_jw_u64(&out, total);
+    rf_jw_key(&out, "sha256", &first); rf_jw_cstr(&out, sha_hex);
+    rf_buf_putc(&out, '}');
+    rf_win_rooted_path_free(&dest_rp);
+    return rf_ok_from_buf(&out);
+}
+
+static char *rf_op_fs_discard_upload(const rf_json *req) {
+    char *err = NULL;
+    const char *staging_root = NULL, *id = NULL;
+    if (!rf_req_cstr(req, "staging_root", &staging_root, NULL, &err)) return err;
+    if (!rf_req_cstr(req, "id", &id, NULL, &err)) return err;
+    if (!rf_valid_upload_id(id)) {
+        return rf_err_fmt("invalid_argument", "upload id must be 32 lowercase hex characters");
+    }
+
+    wchar_t *stage_w = NULL;
+    char stage_canon[PATH_MAX];
+    if (!rf_win_canonicalize_dir(staging_root, &stage_w, stage_canon, &err)) return err;
+    char staged_name[48];
+    snprintf(staged_name, sizeof(staged_name), "%s.part", id);
+    wchar_t *target_w = rf_win_join_wide(stage_w, staged_name);
+    free(stage_w);
+    if (!target_w) return NULL;
+
+    DWORD attr = GetFileAttributesW(target_w);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        DWORD e = GetLastError();
+        free(target_w);
+        return rf_err_win32("stat staged upload", e);
+    }
+    if (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) {
+        free(target_w);
+        return rf_err_fmt("path_escape", "staged upload entry is not a regular file");
+    }
+    if (!DeleteFileW(target_w)) {
+        DWORD e = GetLastError();
+        free(target_w);
+        return rf_err_win32("delete staged upload", e);
+    }
+    free(target_w);
+
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_putc(&out, '{');
+    bool first = true;
+    rf_jw_key(&out, "discarded", &first); rf_jw_bool(&out, true);
+    rf_jw_key(&out, "id", &first); rf_jw_cstr(&out, id);
+    rf_buf_putc(&out, '}');
+    return rf_ok_from_buf(&out);
+}
+
+static char *rf_op_fs_cleanup_uploads(const rf_json *req) {
+    char *err = NULL;
+    const char *staging_root = NULL;
+    uint64_t max_age_ms = 0, max_delete = 0;
+    if (!rf_req_cstr(req, "staging_root", &staging_root, NULL, &err)) return err;
+    if (!rf_opt_u64(req, "max_age_ms", 3600000ULL, 0, 31536000000ULL, &max_age_ms, &err)) return err;
+    if (!rf_opt_u64(req, "max_delete", RF_FS_DEFAULT_CLEANUP_MAX, 1, RF_FS_MAX_CLEANUP_MAX, &max_delete, &err)) return err;
+
+    wchar_t *stage_w = NULL;
+    char stage_canon[PATH_MAX];
+    if (!rf_win_canonicalize_dir(staging_root, &stage_w, stage_canon, &err)) return err;
+    wchar_t *pattern = rf_win_join_wide(stage_w, "*.part");
+    if (!pattern) { free(stage_w); return NULL; }
+
+    WIN32_FIND_DATAW ffd;
+    HANDLE hf = FindFirstFileW(pattern, &ffd);
+    free(pattern);
+    int64_t now_ms = rf_realtime_ms();
+    uint64_t deleted = 0, scanned = 0;
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (ffd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            char *name = rf_wide_to_utf8(ffd.cFileName);
+            if (!name) continue;
+            if (strlen(name) == 37 && strcmp(name + 32, ".part") == 0) {
+                char prefix[33];
+                memcpy(prefix, name, 32);
+                prefix[32] = '\0';
+                if (rf_valid_upload_id(prefix)) {
+                    scanned++;
+                    int64_t age_ms = now_ms - rf_win_filetime_ms(ffd.ftLastWriteTime);
+                    if (age_ms >= (int64_t)max_age_ms) {
+                        wchar_t *full_w = rf_win_join_wide(stage_w, name);
+                        if (full_w) {
+                            if (DeleteFileW(full_w)) deleted++;
+                            free(full_w);
+                        }
+                    }
+                }
+            }
+            free(name);
+        } while (deleted < max_delete && FindNextFileW(hf, &ffd));
+        FindClose(hf);
+    }
+    free(stage_w);
+
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_putc(&out, '{');
+    bool first = true;
+    rf_jw_key(&out, "deleted", &first); rf_jw_u64(&out, deleted);
+    rf_jw_key(&out, "scanned", &first); rf_jw_u64(&out, scanned);
+    rf_buf_putc(&out, '}');
+    return rf_ok_from_buf(&out);
+}
+
+static char *rf_op_fs_range_download(const rf_json *req) {
+    char *err = NULL;
+    const char *root = NULL, *path = NULL, *range_hdr = NULL, *if_range = NULL;
+    const char *if_none_match = NULL, *content_type = NULL, *download_name = NULL;
+    uint64_t max_chunk = 0;
+    bool inline_disp = false, head_only = false, clamp_range = false;
+
+    if (!rf_req_cstr(req, "root", &root, NULL, &err)) return err;
+    if (!rf_req_cstr(req, "path", &path, NULL, &err)) return err;
+    if (!rf_opt_cstr(req, "range_header", NULL, &range_hdr, NULL, &err)) return err;
+    if (!rf_opt_cstr(req, "if_range", NULL, &if_range, NULL, &err)) return err;
+    if (!rf_opt_cstr(req, "if_none_match", NULL, &if_none_match, NULL, &err)) return err;
+    if (!rf_opt_cstr(req, "content_type", "application/octet-stream", &content_type, NULL, &err)) return err;
+    if (!rf_opt_cstr(req, "download_name", NULL, &download_name, NULL, &err)) return err;
+    if (!rf_opt_u64(req, "max_chunk_bytes", RF_FS_DEFAULT_RANGE_CHUNK, 1, RF_FS_MAX_RANGE_CHUNK, &max_chunk, &err)) return err;
+    if (!rf_opt_bool(req, "inline", false, &inline_disp, &err)) return err;
+    if (!rf_opt_bool(req, "head_only", false, &head_only, &err)) return err;
+    if (!rf_opt_bool(req, "clamp_range", false, &clamp_range, &err)) return err;
+
+    if (!rf_valid_header_value(content_type, strlen(content_type))) {
+        return rf_err_fmt("invalid_argument", "invalid content_type header value");
+    }
+
+    rf_win_rooted_path rp;
+    if (!rf_win_parse_rooted_path(root, path, false, &rp, &err)) return err;
+    BY_HANDLE_FILE_INFORMATION info;
+    HANDLE h = rf_win_open_regfile_ro(&rp, &info, &err);
+    rf_win_rooted_path_free(&rp);
+    if (h == INVALID_HANDLE_VALUE) return err;
+
+    uint64_t total_size = ((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow;
+    int64_t m_sec = 0, m_nsec = 0;
+    rf_win_filetime_to_unix(info.ftLastWriteTime, &m_sec, &m_nsec);
+    int64_t mtime_ms = m_sec * 1000LL + m_nsec / 1000000LL;
+
+    char etag[96];
+    snprintf(etag, sizeof(etag), "\"%" PRIu64 "-%" PRId64 "-%" PRId64 "\"", total_size, m_sec, m_nsec);
+
+    char disp[200];
+    disp[0] = '\0';
+    if (download_name && download_name[0] != '\0') {
+        char safe_dl[129];
+        rf_sanitize_filename(download_name, safe_dl);
+        snprintf(disp, sizeof(disp), "%s; filename=\"%s\"", inline_disp ? "inline" : "attachment", safe_dl);
+    }
+
+    if (if_none_match && if_none_match[0] != '\0' && rf_etag_matches_if_none_match(if_none_match, etag)) {
+        CloseHandle(h);
+        rf_buf out;
+        rf_buf_init_unbounded(&out);
+        rf_buf_putc(&out, '{');
+        bool first = true;
+        rf_jw_key(&out, "status", &first); rf_jw_u64(&out, 304);
+        rf_jw_key(&out, "start", &first); rf_jw_u64(&out, 0);
+        rf_jw_key(&out, "end", &first); rf_jw_u64(&out, 0);
+        rf_jw_key(&out, "bytes", &first); rf_jw_u64(&out, 0);
+        rf_jw_key(&out, "content_length", &first); rf_jw_u64(&out, 0);
+        rf_jw_key(&out, "total_size", &first); rf_jw_u64(&out, total_size);
+        rf_jw_key(&out, "content_range", &first); rf_buf_puts(&out, "null");
+        rf_jw_key(&out, "accept_ranges", &first); rf_jw_cstr(&out, "bytes");
+        rf_jw_key(&out, "etag", &first); rf_jw_cstr(&out, etag);
+        rf_jw_key(&out, "mtime_ms", &first); rf_jw_i64(&out, mtime_ms);
+        rf_jw_key(&out, "content_type", &first); rf_jw_cstr(&out, content_type);
+        rf_jw_key(&out, "content_disposition", &first); rf_jw_cstr(&out, disp[0] ? disp : NULL);
+        rf_jw_key(&out, "body_base64", &first); rf_jw_cstr(&out, "");
+        rf_buf_putc(&out, '}');
+        return rf_ok_from_buf(&out);
+    }
+
+    bool use_range = (range_hdr && range_hdr[0] != '\0');
+    if (use_range && if_range && if_range[0] != '\0' && strcmp(if_range, etag) != 0) {
+        use_range = false;
+    }
+
+    unsigned status = 200;
+    uint64_t r_start = 0, r_end = 0, r_len = 0;
+    char content_range[128];
+    content_range[0] = '\0';
+
+    if (use_range) {
+        const char *p = range_hdr;
+        while (*p == ' ' || *p == '\t') p++;
+        if (rf_strncasecmp(p, "bytes=", 6) != 0) {
+            CloseHandle(h);
+            return rf_err_fmt("invalid_argument", "Range header must use the 'bytes=' unit");
+        }
+        p += 6;
+        if (strchr(p, ',') != NULL) {
+            CloseHandle(h);
+            return rf_err_fmt("invalid_argument", "multi-range requests are not supported");
+        }
+        const char *dash = strchr(p, '-');
+        if (!dash) {
+            CloseHandle(h);
+            return rf_err_fmt("invalid_argument", "malformed byte range specification");
+        }
+        const char *left = p;
+        size_t left_len = (size_t)(dash - p);
+        const char *right = dash + 1;
+        size_t right_len = strlen(right);
+        while (right_len > 0 && (right[right_len - 1] == ' ' || right[right_len - 1] == '\t')) right_len--;
+        if (left_len == 0 && right_len == 0) {
+            CloseHandle(h);
+            return rf_err_fmt("invalid_argument", "empty byte range");
+        }
+
+        bool unsatisfiable = false;
+        if (left_len == 0) {
+            uint64_t suffix = 0;
+            if (!rf_parse_u64_strict(right, right_len, &suffix)) {
+                CloseHandle(h);
+                return rf_err_fmt("invalid_argument", "invalid suffix byte range");
+            }
+            if (suffix == 0 || total_size == 0) {
+                unsatisfiable = true;
+            } else {
+                r_start = (suffix >= total_size) ? 0 : (total_size - suffix);
+                r_end = total_size - 1;
+                r_len = r_end - r_start + 1;
+                if (!head_only && r_len > max_chunk) {
+                    CloseHandle(h);
+                    return rf_err_fmt("limit_exceeded", "suffix range length %" PRIu64 " exceeds max_chunk_bytes %" PRIu64,
+                                      r_len, max_chunk);
+                }
+            }
+        } else if (right_len == 0) {
+            if (!rf_parse_u64_strict(left, left_len, &r_start)) {
+                CloseHandle(h);
+                return rf_err_fmt("invalid_argument", "invalid range start offset");
+            }
+            if (total_size == 0 || r_start >= total_size) {
+                unsatisfiable = true;
+            } else {
+                r_end = total_size - 1;
+                if (!head_only && (r_end - r_start + 1) > max_chunk) r_end = r_start + max_chunk - 1;
+                r_len = r_end - r_start + 1;
+            }
+        } else {
+            if (!rf_parse_u64_strict(left, left_len, &r_start) ||
+                !rf_parse_u64_strict(right, right_len, &r_end) ||
+                r_start > r_end) {
+                CloseHandle(h);
+                return rf_err_fmt("invalid_argument", "invalid explicit byte range");
+            }
+            if (total_size == 0 || r_start >= total_size) {
+                unsatisfiable = true;
+            } else {
+                if (r_end >= total_size) r_end = total_size - 1;
+                r_len = r_end - r_start + 1;
+                if (!head_only && r_len > max_chunk) {
+                    if (clamp_range) {
+                        r_end = r_start + max_chunk - 1;
+                        r_len = max_chunk;
+                    } else {
+                        CloseHandle(h);
+                        return rf_err_fmt("limit_exceeded", "requested range length %" PRIu64 " exceeds max_chunk_bytes %" PRIu64,
+                                          r_len, max_chunk);
+                    }
+                }
+            }
+        }
+
+        if (unsatisfiable) {
+            status = 416; r_start = 0; r_end = 0; r_len = 0;
+            snprintf(content_range, sizeof(content_range), "bytes */%" PRIu64, total_size);
+        } else {
+            status = 206;
+            snprintf(content_range, sizeof(content_range), "bytes %" PRIu64 "-%" PRIu64 "/%" PRIu64,
+                     r_start, r_end, total_size);
+        }
+    } else {
+        status = 200;
+        r_start = 0;
+        r_end = total_size > 0 ? (total_size - 1) : 0;
+        r_len = total_size;
+        if (!head_only && r_len > max_chunk) {
+            CloseHandle(h);
+            return rf_err_fmt("limit_exceeded", "file size %" PRIu64 " exceeds max_chunk_bytes %" PRIu64 "; send a byte Range request",
+                              total_size, max_chunk);
+        }
+    }
+
+    uint8_t *buf = NULL;
+    size_t body_read = 0;
+    if (!head_only && status != 416 && r_len > 0) {
+        LARGE_INTEGER pos;
+        pos.QuadPart = (LONGLONG)r_start;
+        if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN)) {
+            DWORD e = GetLastError();
+            CloseHandle(h);
+            return rf_err_win32("seek file", e);
+        }
+        buf = (uint8_t *)malloc((size_t)r_len);
+        if (!buf) { CloseHandle(h); return NULL; }
+        size_t off = 0;
+        while (off < (size_t)r_len) {
+            DWORD want = ((size_t)r_len - off > 65536u) ? 65536u : (DWORD)((size_t)r_len - off);
+            DWORD got = 0;
+            if (!ReadFile(h, buf + off, want, &got, NULL)) {
+                DWORD e = GetLastError();
+                free(buf); CloseHandle(h);
+                return rf_err_win32("read range", e);
+            }
+            if (got == 0) {
+                free(buf); CloseHandle(h);
+                return rf_err_fmt("io_error", "file shrank concurrently during range read");
+            }
+            off += (size_t)got;
+        }
+        body_read = off;
+    }
+    CloseHandle(h);
+
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_putc(&out, '{');
+    bool first = true;
+    rf_jw_key(&out, "status", &first); rf_jw_u64(&out, status);
+    rf_jw_key(&out, "start", &first); rf_jw_u64(&out, r_start);
+    rf_jw_key(&out, "end", &first); rf_jw_u64(&out, r_end);
+    rf_jw_key(&out, "bytes", &first); rf_jw_u64(&out, (uint64_t)body_read);
+    rf_jw_key(&out, "content_length", &first); rf_jw_u64(&out, r_len);
+    rf_jw_key(&out, "total_size", &first); rf_jw_u64(&out, total_size);
+    rf_jw_key(&out, "content_range", &first); rf_jw_cstr(&out, content_range[0] ? content_range : NULL);
+    rf_jw_key(&out, "accept_ranges", &first); rf_jw_cstr(&out, "bytes");
+    rf_jw_key(&out, "etag", &first); rf_jw_cstr(&out, etag);
+    rf_jw_key(&out, "mtime_ms", &first); rf_jw_i64(&out, mtime_ms);
+    rf_jw_key(&out, "content_type", &first); rf_jw_cstr(&out, content_type);
+    rf_jw_key(&out, "content_disposition", &first); rf_jw_cstr(&out, disp[0] ? disp : NULL);
+    rf_jw_key(&out, "body_base64", &first);
+    rf_buf_putc(&out, '"');
+    if (body_read > 0) rf_base64_encode_buf(buf, body_read, &out);
+    rf_buf_putc(&out, '"');
+    rf_buf_putc(&out, '}');
+    free(buf);
+    return rf_ok_from_buf(&out);
+}
+#endif /* !_WIN32 */
 
 /* =========================================================================
  * Domain 3: Bounded RFC 7578 Multipart Form-Data Parser
@@ -3376,12 +4957,12 @@ static bool rf_extract_multipart_boundary(const char *ct, char out[72]) {
     if (!ct) return false;
     const char *p = ct;
     while (*p == ' ' || *p == '\t') p++;
-    if (strncasecmp(p, "multipart/", 10) != 0) return false;
+    if (rf_strncasecmp(p, "multipart/", 10) != 0) return false;
     const char *semi = strchr(p, ';');
     while (semi) {
         p = semi + 1;
         while (*p == ' ' || *p == '\t') p++;
-        if (strncasecmp(p, "boundary", 8) == 0) {
+        if (rf_strncasecmp(p, "boundary", 8) == 0) {
             p += 8;
             while (*p == ' ' || *p == '\t') p++;
             if (*p != '=') { semi = strchr(p, ';'); continue; }
@@ -3419,7 +5000,7 @@ static bool rf_parse_cd_param(const char *cd, const char *param, char **out_val)
         if (!semi) break;
         p = semi + 1;
         while (*p == ' ' || *p == '\t') p++;
-        if (strncasecmp(p, param, plen) == 0) {
+        if (rf_strncasecmp(p, param, plen) == 0) {
             const char *q = p + plen;
             while (*q == ' ' || *q == '\t') q++;
             if (*q == '=') {
@@ -3630,17 +5211,17 @@ static char *rf_op_multipart_parse(const rf_json *req) {
                 rf_buf_putc(&hdrs_json, '}');
                 h_idx++;
 
-                if (strcasecmp(kstr, "Content-Disposition") == 0) {
-                    if (strncasecmp(vstr, "form-data", 9) == 0) {
+                if (rf_strcasecmp(kstr, "Content-Disposition") == 0) {
+                    if (rf_strncasecmp(vstr, "form-data", 9) == 0) {
                         has_cd_form_data = true;
                         free(part_name); part_name = NULL;
                         free(part_filename); part_filename = NULL;
                         rf_parse_cd_param(vstr, "name", &part_name);
                         rf_parse_cd_param(vstr, "filename", &part_filename);
                     }
-                } else if (strcasecmp(kstr, "Content-Type") == 0) {
+                } else if (rf_strcasecmp(kstr, "Content-Type") == 0) {
                     free(part_ct);
-                    part_ct = strdup(vstr);
+                    part_ct = rf_strdup(vstr);
                 }
                 free(kstr);
                 free(vstr);
@@ -3744,10 +5325,7 @@ static char *rf_op_multipart_parse(const rf_json *req) {
     return rf_ok_from_buf(&out);
 }
 
-/* =========================================================================
- * Domain 4: Bounded Command Execution (argv-only, NO shell)
- * ========================================================================= */
-
+#ifndef _WIN32
 static void rf_set_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD);
     if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
@@ -3757,6 +5335,592 @@ static void rf_set_nonblock(int fd) {
     int flags = fcntl(fd, F_GETFL);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
+#endif
+
+/* =========================================================================
+ * Domain 4: Bounded Command Execution (argv-only, NO shell)
+ * ========================================================================= */
+
+#if defined(_WIN32) || defined(RF_EFFECTS_USE_UV_CMD)
+
+typedef struct {
+    uv_loop_t loop;
+    uv_process_t proc;
+    uv_pipe_t stdin_pipe;
+    uv_pipe_t stdout_pipe;
+    uv_pipe_t stderr_pipe;
+    uv_timer_t timer;
+    uv_write_t write_req;
+    rf_buf stdout_buf;
+    rf_buf stderr_buf;
+    uint64_t max_stdout;
+    uint64_t max_stderr;
+    bool truncate_output;
+    bool stdout_truncated;
+    bool stderr_truncated;
+    bool limit_hit;
+    const char *limit_stream;
+    bool timed_out;
+    bool exited;
+    bool stdout_closed;
+    bool stderr_closed;
+    bool kill_sent;
+    int64_t exit_code;
+    int term_signal;
+} rf_uv_cmd_ctx;
+
+static void rf_uv_close_if_open(uv_handle_t *h) {
+    if (h && !uv_is_closing(h)) {
+        uv_close(h, NULL);
+    }
+}
+
+static void rf_uv_walk_close(uv_handle_t *h, void *arg) {
+    (void)arg;
+    rf_uv_close_if_open(h);
+}
+
+static void rf_uv_cmd_maybe_stop_timer(rf_uv_cmd_ctx *ctx) {
+    if (ctx->exited && ctx->stdout_closed && ctx->stderr_closed) {
+        uv_timer_stop(&ctx->timer);
+        rf_uv_close_if_open((uv_handle_t *)&ctx->timer);
+        rf_uv_close_if_open((uv_handle_t *)&ctx->stdin_pipe);
+    }
+}
+
+static void rf_uv_cmd_terminate(rf_uv_cmd_ctx *ctx) {
+    uv_read_stop((uv_stream_t *)&ctx->stdout_pipe);
+    uv_read_stop((uv_stream_t *)&ctx->stderr_pipe);
+    ctx->stdout_closed = true;
+    ctx->stderr_closed = true;
+    rf_uv_close_if_open((uv_handle_t *)&ctx->stdin_pipe);
+    rf_uv_close_if_open((uv_handle_t *)&ctx->stdout_pipe);
+    rf_uv_close_if_open((uv_handle_t *)&ctx->stderr_pipe);
+    uv_timer_stop(&ctx->timer);
+    rf_uv_close_if_open((uv_handle_t *)&ctx->timer);
+    if (!ctx->exited && !ctx->kill_sent && !uv_is_closing((uv_handle_t *)&ctx->proc)) {
+        ctx->kill_sent = true;
+        uv_process_kill(&ctx->proc, SIGKILL);
+    }
+}
+
+static void rf_uv_cmd_alloc(uv_handle_t *h, size_t suggested, uv_buf_t *buf) {
+    (void)h;
+    size_t want = suggested < 8192u ? suggested : 8192u;
+    if (want == 0) want = 4096u;
+    char *mem = (char *)malloc(want);
+    *buf = uv_buf_init(mem, mem ? (unsigned int)want : 0u);
+}
+
+static void rf_uv_cmd_handle_read(
+    uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf, bool is_stdout
+) {
+    rf_uv_cmd_ctx *ctx = (rf_uv_cmd_ctx *)stream->data;
+    if (nread > 0 && !ctx->timed_out && !ctx->limit_hit) {
+        rf_buf *dst = is_stdout ? &ctx->stdout_buf : &ctx->stderr_buf;
+        uint64_t cap = is_stdout ? ctx->max_stdout : ctx->max_stderr;
+        bool *trunc = is_stdout ? &ctx->stdout_truncated : &ctx->stderr_truncated;
+        if (!*trunc) {
+            size_t avail = (dst->len <= (size_t)cap) ? ((size_t)cap - dst->len) : 0u;
+            if ((size_t)nread > avail) {
+                if (ctx->truncate_output) {
+                    if (avail > 0) rf_buf_append(dst, buf->base, avail);
+                    *trunc = true;
+                } else {
+                    ctx->limit_hit = true;
+                    ctx->limit_stream = is_stdout ? "stdout" : "stderr";
+                    rf_uv_cmd_terminate(ctx);
+                }
+            } else {
+                rf_buf_append(dst, buf->base, (size_t)nread);
+            }
+        }
+    }
+    if (buf && buf->base) free(buf->base);
+
+    if (nread < 0) {
+        uv_read_stop(stream);
+        if (is_stdout) ctx->stdout_closed = true;
+        else ctx->stderr_closed = true;
+        rf_uv_close_if_open((uv_handle_t *)stream);
+        rf_uv_cmd_maybe_stop_timer(ctx);
+    }
+}
+
+static void rf_uv_cmd_on_stdout(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
+    rf_uv_cmd_handle_read(stream, nread, buf, true);
+}
+
+static void rf_uv_cmd_on_stderr(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
+    rf_uv_cmd_handle_read(stream, nread, buf, false);
+}
+
+static void rf_uv_cmd_on_stdin_written(uv_write_t *req, int status) {
+    (void)status;
+    rf_uv_cmd_ctx *ctx = (rf_uv_cmd_ctx *)req->data;
+    rf_uv_close_if_open((uv_handle_t *)&ctx->stdin_pipe);
+}
+
+static void rf_uv_cmd_on_timeout(uv_timer_t *t) {
+    rf_uv_cmd_ctx *ctx = (rf_uv_cmd_ctx *)t->data;
+    ctx->timed_out = true;
+    rf_uv_cmd_terminate(ctx);
+}
+
+static void rf_uv_cmd_on_exit(uv_process_t *p, int64_t exit_status, int term_signal) {
+    rf_uv_cmd_ctx *ctx = (rf_uv_cmd_ctx *)p->data;
+    ctx->exited = true;
+    ctx->exit_code = exit_status;
+    ctx->term_signal = term_signal;
+    rf_uv_close_if_open((uv_handle_t *)p);
+    rf_uv_close_if_open((uv_handle_t *)&ctx->stdin_pipe);
+    rf_uv_cmd_maybe_stop_timer(ctx);
+}
+
+static char *rf_op_cmd_run(const rf_json *req) {
+    char *err = NULL;
+    const char *program = NULL, *cwd = NULL, *cwd_root = NULL, *encoding = NULL;
+    size_t prog_len = 0;
+    bool inherit_env = false, search_path = false, truncate_output = false;
+    uint64_t timeout_ms = 0, max_stdout = 0, max_stderr = 0;
+
+    if (!rf_req_cstr(req, "program", &program, &prog_len, &err)) return err;
+    if (prog_len == 0) return rf_err_fmt("invalid_argument", "program must be non-empty");
+    if (!rf_opt_cstr(req, "cwd", NULL, &cwd, NULL, &err)) return err;
+    if (!rf_opt_cstr(req, "cwd_root", NULL, &cwd_root, NULL, &err)) return err;
+    if (!rf_opt_bool(req, "inherit_env", false, &inherit_env, &err)) return err;
+    if (!rf_opt_bool(req, "search_path", false, &search_path, &err)) return err;
+    if (!rf_opt_bool(req, "truncate_output", false, &truncate_output, &err)) return err;
+    if (!rf_opt_cstr(req, "encoding", "utf8", &encoding, NULL, &err)) return err;
+    if (!rf_opt_u64(req, "timeout_ms", RF_CMD_DEFAULT_TIMEOUT_MS, 1, RF_CMD_MAX_TIMEOUT_MS, &timeout_ms, &err)) return err;
+    if (!rf_opt_u64(req, "max_stdout_bytes", RF_CMD_DEFAULT_MAX_OUT_BYTES, 0, RF_CMD_MAX_OUT_BYTES, &max_stdout, &err)) return err;
+    if (!rf_opt_u64(req, "max_stderr_bytes", RF_CMD_DEFAULT_MAX_OUT_BYTES, 0, RF_CMD_MAX_OUT_BYTES, &max_stderr, &err)) return err;
+
+    bool out_b64 = false;
+    if (strcmp(encoding, "base64") == 0) out_b64 = true;
+    else if (strcmp(encoding, "utf8") != 0) {
+        return rf_err_fmt("invalid_argument", "encoding must be 'utf8' or 'base64'");
+    }
+#ifdef _WIN32
+    bool has_path_sep = (strchr(program, '/') != NULL || strchr(program, '\\') != NULL || strchr(program, ':') != NULL);
+#else
+    bool has_path_sep = (strchr(program, '/') != NULL);
+#endif
+    if (!search_path && !has_path_sep) {
+        return rf_err_fmt("invalid_argument", "program must be an explicit path unless search_path: true");
+    }
+
+    const rf_json *args_node = rf_jobj_get(req, "args");
+    size_t argc = 0;
+    if (args_node && args_node->type != RF_J_NULL) {
+        if (args_node->type != RF_J_ARRAY) return rf_err_fmt("invalid_argument", "args must be an array of strings");
+        argc = args_node->u.arr.len;
+        if (argc > RF_CMD_MAX_ARGS) {
+            return rf_err_fmt("limit_exceeded", "args count exceeds maximum %u", RF_CMD_MAX_ARGS);
+        }
+    }
+    char **argv = (char **)calloc(argc + 2, sizeof(char *));
+    if (!argv) return NULL;
+    argv[0] = (char *)program;
+    for (size_t i = 0; i < argc; i++) {
+        const rf_json *a = args_node->u.arr.items[i];
+        if (a->type != RF_J_STRING || rf_jstr_has_nul(a)) {
+            free(argv);
+            return rf_err_fmt("invalid_argument", "each arg must be a string without NUL bytes");
+        }
+        argv[i + 1] = a->u.s.ptr;
+    }
+    argv[argc + 1] = NULL;
+
+    uint8_t *stdin_data = NULL;
+    size_t stdin_len = 0;
+    if (!rf_extract_bytes_payload(req, "stdin", "stdin_base64", false, RF_CMD_MAX_STDIN_BYTES,
+                                  &stdin_data, &stdin_len, NULL, &err)) {
+        free(argv);
+        return err;
+    }
+
+    /* Resolve optional cwd (either rooted or direct existing dir) */
+    char *resolved_cwd = NULL;
+    if (cwd_root && cwd_root[0] != '\0') {
+#ifdef _WIN32
+        rf_win_rooted_path rp;
+        if (!rf_win_parse_rooted_path(cwd_root, cwd ? cwd : "", true, &rp, &err)) {
+            free(argv); free(stdin_data);
+            return err;
+        }
+        wchar_t *dir_w = NULL;
+        if (rp.is_root_itself) {
+            size_t n = wcslen(rp.wcanon_root);
+            dir_w = (wchar_t *)malloc((n + 1) * sizeof(wchar_t));
+            if (dir_w) memcpy(dir_w, rp.wcanon_root, (n + 1) * sizeof(wchar_t));
+        } else {
+            wchar_t *p = rf_win_walk_parent(&rp, false, &err);
+            if (p) {
+                dir_w = rf_win_join_wide(p, rp.leaf);
+                free(p);
+                if (dir_w) {
+                    DWORD attr = GetFileAttributesW(dir_w);
+                    if (attr == INVALID_FILE_ATTRIBUTES) {
+                        DWORD e = GetLastError();
+                        free(dir_w); dir_w = NULL;
+                        err = rf_err_win32("open rooted cwd", e);
+                    } else if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+                        free(dir_w); dir_w = NULL;
+                        err = rf_err_fmt("path_escape", "symlinks are forbidden in rooted cwd");
+                    } else if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                        free(dir_w); dir_w = NULL;
+                        err = rf_err_fmt("invalid_argument", "rooted cwd is not a directory");
+                    }
+                }
+            }
+        }
+        rf_win_rooted_path_free(&rp);
+        if (!dir_w) {
+            free(argv); free(stdin_data);
+            return err;
+        }
+        resolved_cwd = rf_wide_to_utf8(dir_w);
+        free(dir_w);
+        if (!resolved_cwd) { free(argv); free(stdin_data); return NULL; }
+#else
+        rf_rooted_path rp;
+        if (!rf_parse_rooted_path(cwd_root, cwd ? cwd : "", true, &rp, &err)) {
+            free(argv); free(stdin_data);
+            return err;
+        }
+        int cfd = -1;
+        if (rp.is_root_itself) {
+            cfd = open(rp.canon_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (cfd < 0) err = rf_err_errno("open cwd_root", errno);
+        } else {
+            int pfd = rf_open_rooted_parent(&rp, false, &err);
+            if (pfd >= 0) {
+                cfd = openat(pfd, rp.leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (cfd < 0) err = rf_err_errno("open rooted cwd", errno);
+                close(pfd);
+            }
+        }
+        if (cfd < 0) {
+            rf_rooted_path_free(&rp);
+            free(argv); free(stdin_data);
+            return err;
+        }
+        close(cfd);
+        char cbuf[PATH_MAX];
+        if (rp.is_root_itself) snprintf(cbuf, sizeof(cbuf), "%s", rp.canon_root);
+        else snprintf(cbuf, sizeof(cbuf), "%s/%s", rp.canon_root, rp.norm_rel);
+        rf_rooted_path_free(&rp);
+        resolved_cwd = rf_strdup(cbuf);
+        if (!resolved_cwd) { free(argv); free(stdin_data); return NULL; }
+#endif
+    } else if (cwd && cwd[0] != '\0') {
+#ifdef _WIN32
+        wchar_t *wcwd = rf_utf8_to_wide(cwd);
+        if (!wcwd) { free(argv); free(stdin_data); return rf_err_fmt("utf8_error", "cwd is not valid UTF-8"); }
+        DWORD attr = GetFileAttributesW(wcwd);
+        DWORD e = GetLastError();
+        free(wcwd);
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            free(argv); free(stdin_data);
+            return rf_err_win32("open cwd", e);
+        }
+        if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            free(argv); free(stdin_data);
+            return rf_err_fmt("invalid_argument", "cwd is not a directory");
+        }
+        resolved_cwd = rf_strdup(cwd);
+        if (!resolved_cwd) { free(argv); free(stdin_data); return NULL; }
+#else
+        struct stat cst;
+        if (stat(cwd, &cst) != 0) {
+            int e = errno;
+            free(argv); free(stdin_data);
+            return rf_err_errno("open cwd", e);
+        }
+        if (!S_ISDIR(cst.st_mode)) {
+            free(argv); free(stdin_data);
+            return rf_err_fmt("invalid_argument", "cwd is not a directory");
+        }
+        resolved_cwd = rf_strdup(cwd);
+        if (!resolved_cwd) { free(argv); free(stdin_data); return NULL; }
+#endif
+    }
+
+    /* Build envp */
+    char **envp = NULL;
+    size_t env_count = 0, env_cap = 0;
+    if (inherit_env) {
+#ifdef _WIN32
+        LPWCH block = GetEnvironmentStringsW();
+        if (block) {
+            for (const wchar_t *p = block; *p != L'\0'; p += wcslen(p) + 1) {
+                if (p[0] == L'=') continue;
+                char *entry = rf_wide_to_utf8(p);
+                if (!entry) { FreeEnvironmentStringsW(block); err = NULL; goto fail_uv_env; }
+                if (env_count + 1 >= env_cap) {
+                    size_t ncap = env_cap == 0 ? 32 : env_cap * 2;
+                    char **ne = (char **)realloc(envp, (ncap + 1) * sizeof(char *));
+                    if (!ne) { free(entry); FreeEnvironmentStringsW(block); err = NULL; goto fail_uv_env; }
+                    envp = ne; env_cap = ncap;
+                }
+                envp[env_count++] = entry;
+            }
+            FreeEnvironmentStringsW(block);
+        }
+#else
+        if (RF_ENVIRON) {
+            for (char **e = RF_ENVIRON; *e; e++) {
+                if (env_count + 1 >= env_cap) {
+                    size_t ncap = env_cap == 0 ? 32 : env_cap * 2;
+                    char **ne = (char **)realloc(envp, (ncap + 1) * sizeof(char *));
+                    if (!ne) { err = NULL; goto fail_uv_env; }
+                    envp = ne; env_cap = ncap;
+                }
+                envp[env_count] = rf_strdup(*e);
+                if (!envp[env_count]) { err = NULL; goto fail_uv_env; }
+                env_count++;
+            }
+        }
+#endif
+    }
+    const rf_json *env_node = rf_jobj_get(req, "env");
+    if (env_node && env_node->type != RF_J_NULL) {
+        if (env_node->type != RF_J_ARRAY) {
+            err = rf_err_fmt("invalid_argument", "env must be an array of {name, value}");
+            goto fail_uv_env;
+        }
+        if (env_node->u.arr.len > RF_CMD_MAX_ENV) {
+            err = rf_err_fmt("limit_exceeded", "env count exceeds maximum %u", RF_CMD_MAX_ENV);
+            goto fail_uv_env;
+        }
+        for (size_t i = 0; i < env_node->u.arr.len; i++) {
+            const rf_json *item = env_node->u.arr.items[i];
+            if (item->type != RF_J_OBJECT) {
+                err = rf_err_fmt("invalid_argument", "each env item must be an object {name, value}");
+                goto fail_uv_env;
+            }
+            const char *ek = NULL, *ev = NULL;
+            size_t ek_len = 0, ev_len = 0;
+            if (!rf_req_cstr(item, "name", &ek, &ek_len, &err) ||
+                !rf_req_cstr(item, "value", &ev, &ev_len, &err)) {
+                goto fail_uv_env;
+            }
+            if (ek_len == 0 || memchr(ek, '=', ek_len) != NULL) {
+                err = rf_err_fmt("invalid_argument", "invalid environment variable name");
+                goto fail_uv_env;
+            }
+            char *entry = (char *)malloc(ek_len + 1 + ev_len + 1);
+            if (!entry) { err = NULL; goto fail_uv_env; }
+            memcpy(entry, ek, ek_len);
+            entry[ek_len] = '=';
+            memcpy(entry + ek_len + 1, ev, ev_len + 1);
+
+            bool replaced = false;
+            for (size_t j = 0; j < env_count; j++) {
+#ifdef _WIN32
+                bool match = (rf_strncasecmp(envp[j], ek, ek_len) == 0 && envp[j][ek_len] == '=');
+#else
+                bool match = (strncmp(envp[j], ek, ek_len) == 0 && envp[j][ek_len] == '=');
+#endif
+                if (match) {
+                    free(envp[j]);
+                    envp[j] = entry;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                if (env_count + 1 >= env_cap) {
+                    size_t ncap = env_cap == 0 ? 16 : env_cap * 2;
+                    char **ne = (char **)realloc(envp, (ncap + 1) * sizeof(char *));
+                    if (!ne) { free(entry); err = NULL; goto fail_uv_env; }
+                    envp = ne; env_cap = ncap;
+                }
+                envp[env_count++] = entry;
+            }
+        }
+    }
+    if (!envp) {
+        envp = (char **)calloc(1, sizeof(char *));
+        if (!envp) { err = NULL; goto fail_uv_env; }
+    } else {
+        envp[env_count] = NULL;
+    }
+
+    rf_uv_cmd_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    rf_buf_init_bounded(&ctx.stdout_buf, (size_t)max_stdout);
+    rf_buf_init_bounded(&ctx.stderr_buf, (size_t)max_stderr);
+    ctx.max_stdout = max_stdout;
+    ctx.max_stderr = max_stderr;
+    ctx.truncate_output = truncate_output;
+    ctx.exit_code = -1;
+
+    int rc = uv_loop_init(&ctx.loop);
+    if (rc != 0) {
+        err = rf_err_fmt("io_error", "uv_loop_init failed: %s", uv_strerror(rc));
+        rf_buf_free(&ctx.stdout_buf);
+        rf_buf_free(&ctx.stderr_buf);
+        goto fail_uv_env;
+    }
+
+    uv_pipe_init(&ctx.loop, &ctx.stdin_pipe, 0);
+    uv_pipe_init(&ctx.loop, &ctx.stdout_pipe, 0);
+    uv_pipe_init(&ctx.loop, &ctx.stderr_pipe, 0);
+    uv_timer_init(&ctx.loop, &ctx.timer);
+    ctx.stdin_pipe.data = &ctx;
+    ctx.stdout_pipe.data = &ctx;
+    ctx.stderr_pipe.data = &ctx;
+    ctx.timer.data = &ctx;
+    ctx.proc.data = &ctx;
+    ctx.write_req.data = &ctx;
+
+    uv_stdio_container_t stdio[3];
+    stdio[0].flags = (uv_stdio_flags)(UV_CREATE_PIPE | UV_READABLE_PIPE);
+    stdio[0].data.stream = (uv_stream_t *)&ctx.stdin_pipe;
+    stdio[1].flags = (uv_stdio_flags)(UV_CREATE_PIPE | UV_WRITABLE_PIPE);
+    stdio[1].data.stream = (uv_stream_t *)&ctx.stdout_pipe;
+    stdio[2].flags = (uv_stdio_flags)(UV_CREATE_PIPE | UV_WRITABLE_PIPE);
+    stdio[2].data.stream = (uv_stream_t *)&ctx.stderr_pipe;
+
+    uv_process_options_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.exit_cb = rf_uv_cmd_on_exit;
+    opts.file = program;
+    opts.args = argv;
+    opts.env = envp;
+    opts.cwd = resolved_cwd;
+    opts.stdio_count = 3;
+    opts.stdio = stdio;
+    opts.flags = UV_PROCESS_WINDOWS_HIDE;
+
+    int64_t start_ns = rf_monotonic_ns();
+    int spawn_rc = uv_spawn(&ctx.loop, &ctx.proc, &opts);
+
+    /* Free spawn-only buffers immediately after uv_spawn returns */
+    for (size_t i = 0; i < env_count; i++) free(envp[i]);
+    free(envp); envp = NULL; env_count = 0;
+    free(argv); argv = NULL;
+    free(resolved_cwd); resolved_cwd = NULL;
+
+    if (spawn_rc != 0) {
+        /* uv_spawn registers proc on loop before failing: walk+close every handle */
+        uv_walk(&ctx.loop, rf_uv_walk_close, NULL);
+        uv_run(&ctx.loop, UV_RUN_DEFAULT);
+        uv_loop_close(&ctx.loop);
+        free(stdin_data);
+        rf_buf_free(&ctx.stdout_buf);
+        rf_buf_free(&ctx.stderr_buf);
+        const char *code = "io_error";
+        if (spawn_rc == UV_ENOENT) code = "not_found";
+        else if (spawn_rc == UV_EACCES || spawn_rc == UV_EPERM) code = "permission_denied";
+        return rf_err_fmt(code, "spawn process: %s", uv_strerror(spawn_rc));
+    }
+
+    uv_timer_start(&ctx.timer, rf_uv_cmd_on_timeout, timeout_ms, 0);
+    if (uv_read_start((uv_stream_t *)&ctx.stdout_pipe, rf_uv_cmd_alloc, rf_uv_cmd_on_stdout) != 0) {
+        ctx.stdout_closed = true;
+        rf_uv_close_if_open((uv_handle_t *)&ctx.stdout_pipe);
+    }
+    if (uv_read_start((uv_stream_t *)&ctx.stderr_pipe, rf_uv_cmd_alloc, rf_uv_cmd_on_stderr) != 0) {
+        ctx.stderr_closed = true;
+        rf_uv_close_if_open((uv_handle_t *)&ctx.stderr_pipe);
+    }
+
+    if (stdin_len > 0) {
+        uv_buf_t wbuf = uv_buf_init((char *)stdin_data, (unsigned int)stdin_len);
+        if (uv_write(&ctx.write_req, (uv_stream_t *)&ctx.stdin_pipe, &wbuf, 1, rf_uv_cmd_on_stdin_written) != 0) {
+            rf_uv_close_if_open((uv_handle_t *)&ctx.stdin_pipe);
+        }
+    } else {
+        rf_uv_close_if_open((uv_handle_t *)&ctx.stdin_pipe);
+    }
+
+    uv_run(&ctx.loop, UV_RUN_DEFAULT);
+
+    /* Guarantee deterministic process/pipe/timer lifetime teardown before uv_loop_close */
+    uv_walk(&ctx.loop, rf_uv_walk_close, NULL);
+    uv_run(&ctx.loop, UV_RUN_DEFAULT);
+    uv_loop_close(&ctx.loop);
+    free(stdin_data);
+
+    int64_t duration_ms = (rf_monotonic_ns() - start_ns) / 1000000LL;
+    if (duration_ms < 0) duration_ms = 0;
+
+    if (ctx.timed_out) {
+        rf_buf_free(&ctx.stdout_buf);
+        rf_buf_free(&ctx.stderr_buf);
+        return rf_err_fmt("timeout", "command exceeded %" PRIu64 "ms deadline", timeout_ms);
+    }
+    if (ctx.limit_hit) {
+        rf_buf_free(&ctx.stdout_buf);
+        rf_buf_free(&ctx.stderr_buf);
+        return rf_err_fmt("limit_exceeded", "command %s exceeded maximum bytes", ctx.limit_stream);
+    }
+    if (ctx.stdout_buf.oom || ctx.stderr_buf.oom) {
+        rf_buf_free(&ctx.stdout_buf);
+        rf_buf_free(&ctx.stderr_buf);
+        return NULL;
+    }
+    if (!out_b64) {
+        if (!rf_utf8_valid((const uint8_t *)ctx.stdout_buf.data, ctx.stdout_buf.len) ||
+            !rf_utf8_valid((const uint8_t *)ctx.stderr_buf.data, ctx.stderr_buf.len)) {
+            rf_buf_free(&ctx.stdout_buf);
+            rf_buf_free(&ctx.stderr_buf);
+            return rf_err_fmt("utf8_error", "command output is not valid UTF-8; use encoding='base64'");
+        }
+    }
+
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_putc(&out, '{');
+    bool first = true;
+    rf_jw_key(&out, "exit_code", &first); rf_jw_i64(&out, ctx.term_signal > 0 ? -1 : ctx.exit_code);
+    rf_jw_key(&out, "signal", &first);
+    if (ctx.term_signal > 0) rf_jw_i64(&out, ctx.term_signal);
+    else rf_buf_puts(&out, "null");
+    rf_jw_key(&out, "stdout", &first);
+    if (out_b64) rf_jw_cstr(&out, "");
+    else rf_jw_str(&out, ctx.stdout_buf.data ? ctx.stdout_buf.data : "", ctx.stdout_buf.len);
+    rf_jw_key(&out, "stderr", &first);
+    if (out_b64) rf_jw_cstr(&out, "");
+    else rf_jw_str(&out, ctx.stderr_buf.data ? ctx.stderr_buf.data : "", ctx.stderr_buf.len);
+    rf_jw_key(&out, "stdout_base64", &first);
+    if (out_b64) {
+        rf_buf_putc(&out, '"');
+        rf_base64_encode_buf((const uint8_t *)ctx.stdout_buf.data, ctx.stdout_buf.len, &out);
+        rf_buf_putc(&out, '"');
+    } else {
+        rf_buf_puts(&out, "null");
+    }
+    rf_jw_key(&out, "stderr_base64", &first);
+    if (out_b64) {
+        rf_buf_putc(&out, '"');
+        rf_base64_encode_buf((const uint8_t *)ctx.stderr_buf.data, ctx.stderr_buf.len, &out);
+        rf_buf_putc(&out, '"');
+    } else {
+        rf_buf_puts(&out, "null");
+    }
+    rf_jw_key(&out, "stdout_truncated", &first); rf_jw_bool(&out, ctx.stdout_truncated);
+    rf_jw_key(&out, "stderr_truncated", &first); rf_jw_bool(&out, ctx.stderr_truncated);
+    rf_jw_key(&out, "duration_ms", &first); rf_jw_u64(&out, (uint64_t)duration_ms);
+    rf_buf_putc(&out, '}');
+
+    rf_buf_free(&ctx.stdout_buf);
+    rf_buf_free(&ctx.stderr_buf);
+    return rf_ok_from_buf(&out);
+
+fail_uv_env:
+    for (size_t i = 0; i < env_count; i++) free(envp[i]);
+    free(envp);
+    free(resolved_cwd);
+    free(argv);
+    free(stdin_data);
+    return err;
+}
+
+#else /* POSIX posix_spawn + process-group isolation */
 
 static bool rf_make_pipe_cloexec(int fds[2]) {
     if (pipe(fds) != 0) return false;
@@ -3876,7 +6040,7 @@ static char *rf_op_cmd_run(const rf_json *req) {
                 if (!ne) { err = NULL; goto fail_env; }
                 envp = ne; env_cap = ncap;
             }
-            envp[env_count] = strdup(*e);
+            envp[env_count] = rf_strdup(*e);
             if (!envp[env_count]) { err = NULL; goto fail_env; }
             env_count++;
         }
@@ -4297,35 +6461,105 @@ fail_env:
     free(stdin_data);
     return err;
 }
+#endif /* _WIN32 || RF_EFFECTS_USE_UV_CMD */
 
 /* =========================================================================
  * Domain 5: Bounded TCP Client (one-shot exchange + bounded handle table)
  * ========================================================================= */
 
+#ifdef _WIN32
+typedef SOCKET rf_sock_t;
+#define RF_INVALID_SOCK INVALID_SOCKET
+#define rf_sock_valid(s) ((s) != INVALID_SOCKET)
+#define rf_sock_close(s) closesocket(s)
+#define rf_sock_shutdown_wr(s) shutdown((s), SD_SEND)
+#define rf_poll_fd WSAPOLLFD
+#define rf_poll(fds, n, ms) WSAPoll((fds), (ULONG)(n), (ms))
+
+static INIT_ONCE rf_wsa_once = INIT_ONCE_STATIC_INIT;
+static int rf_wsa_rc = 0;
+static BOOL CALLBACK rf_wsa_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    WSADATA wsa;
+    rf_wsa_rc = WSAStartup(MAKEWORD(2, 2), &wsa);
+    return TRUE;
+}
+static bool rf_tcp_platform_init(char **err) {
+    InitOnceExecuteOnce(&rf_wsa_once, rf_wsa_init_cb, NULL, NULL);
+    if (rf_wsa_rc != 0) {
+        *err = rf_err_fmt("network_error", "WSAStartup failed (%d)", rf_wsa_rc);
+        return false;
+    }
+    return true;
+}
+
+static SRWLOCK rf_tcp_mu = SRWLOCK_INIT;
+static void rf_tcp_lock(void) { AcquireSRWLockExclusive(&rf_tcp_mu); }
+static void rf_tcp_unlock(void) { ReleaseSRWLockExclusive(&rf_tcp_mu); }
+
+static int rf_sock_last_err(void) { return WSAGetLastError(); }
+static bool rf_sock_is_inprogress(int e) { return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS; }
+static bool rf_sock_is_wouldblock(int e) { return e == WSAEWOULDBLOCK || e == WSAEINTR; }
+static bool rf_sock_is_eintr(int e) { return e == WSAEINTR; }
+static char *rf_tcp_err_code(const char *ctx, int code) {
+    char msg[256];
+    DWORD n = FormatMessageA(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, (DWORD)code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+        msg, (DWORD)sizeof(msg), NULL
+    );
+    while (n > 0 && (msg[n - 1] == '\r' || msg[n - 1] == '\n' || msg[n - 1] == ' ')) msg[--n] = '\0';
+    if (n == 0) snprintf(msg, sizeof(msg), "winsock error %d", code);
+    return rf_err_fmt("network_error", "%s: %s", ctx, msg);
+}
+#else
+typedef int rf_sock_t;
+#define RF_INVALID_SOCK (-1)
+#define rf_sock_valid(s) ((s) >= 0)
+#define rf_sock_close(s) close(s)
+#define rf_sock_shutdown_wr(s) shutdown((s), SHUT_WR)
+#define rf_poll_fd struct pollfd
+#define rf_poll(fds, n, ms) poll((fds), (nfds_t)(n), (ms))
+
+static bool rf_tcp_platform_init(char **err) { (void)err; return true; }
+
+static pthread_mutex_t rf_tcp_mu = PTHREAD_MUTEX_INITIALIZER;
+static void rf_tcp_lock(void) { pthread_mutex_lock(&rf_tcp_mu); }
+static void rf_tcp_unlock(void) { pthread_mutex_unlock(&rf_tcp_mu); }
+
+static int rf_sock_last_err(void) { return errno; }
+static bool rf_sock_is_inprogress(int e) { return e == EINPROGRESS; }
+static bool rf_sock_is_wouldblock(int e) { return e == EINTR || e == EAGAIN || e == EWOULDBLOCK; }
+static bool rf_sock_is_eintr(int e) { return e == EINTR; }
+static char *rf_tcp_err_code(const char *ctx, int code) {
+    return rf_err_fmt("network_error", "%s: %s", ctx, strerror(code));
+}
+#endif
+
 typedef struct {
-    int fd;
+    rf_sock_t fd;
     uint64_t handle;
     bool active;
     bool busy;
     bool closing;
 } rf_tcp_slot;
 
-static pthread_mutex_t rf_tcp_mu = PTHREAD_MUTEX_INITIALIZER;
 static rf_tcp_slot rf_tcp_slots[RF_TCP_MAX_CONNECTIONS];
 static uint64_t rf_tcp_gen = 1;
 
-static int rf_tcp_connect_fd(
+static rf_sock_t rf_tcp_connect_fd(
     const char *host, uint16_t port, uint64_t connect_ms,
     char peer_out[128], char **err
 ) {
+    if (!rf_tcp_platform_init(err)) return RF_INVALID_SOCK;
     if (!host || host[0] == '\0' || strlen(host) > 255) {
         *err = rf_err_fmt("invalid_argument", "invalid TCP host");
-        return -1;
+        return RF_INVALID_SOCK;
     }
     for (const char *p = host; *p; p++) {
         if ((unsigned char)*p <= 0x20 || (unsigned char)*p == 0x7F) {
             *err = rf_err_fmt("invalid_argument", "host contains whitespace or control characters");
-            return -1;
+            return RF_INVALID_SOCK;
         }
     }
 
@@ -4341,13 +6575,21 @@ static int rf_tcp_connect_fd(
     struct addrinfo *res = NULL;
     int gai = getaddrinfo(host, port_str, &hints, &res);
     if (gai != 0) {
+#ifdef _WIN32
+        *err = rf_err_fmt("network_error", "DNS resolution failed (%d)", gai);
+#else
         *err = rf_err_fmt("network_error", "DNS resolution failed: %s", gai_strerror(gai));
-        return -1;
+#endif
+        return RF_INVALID_SOCK;
     }
 
     int64_t deadline_ns = rf_monotonic_ns() + (int64_t)connect_ms * 1000000LL;
-    int connected_fd = -1;
-    int last_errno = ECONNREFUSED;
+    rf_sock_t connected_fd = RF_INVALID_SOCK;
+#ifdef _WIN32
+    int last_err = WSAECONNREFUSED;
+#else
+    int last_err = ECONNREFUSED;
+#endif
     bool timed_out = false;
 
     for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
@@ -4356,55 +6598,72 @@ static int rf_tcp_connect_fd(
             timed_out = true;
             break;
         }
-        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) {
-            last_errno = errno;
+        rf_sock_t fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (!rf_sock_valid(fd)) {
+            last_err = rf_sock_last_err();
             continue;
         }
+#ifdef _WIN32
+        { u_long nb = 1; ioctlsocket(fd, FIONBIO, &nb); }
+        { int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one)); }
+#else
         rf_set_cloexec(fd);
         rf_set_nonblock(fd);
 #if defined(SO_NOSIGPIPE)
         { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)); }
 #endif
         { int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)); }
+#endif
 
+#ifdef _WIN32
+        int rc = connect(fd, ai->ai_addr, (int)ai->ai_addrlen);
+#else
         int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+#endif
         if (rc == 0) {
             connected_fd = fd;
-        } else if (errno == EINPROGRESS) {
-            for (;;) {
-                rem_ns = deadline_ns - rf_monotonic_ns();
-                if (rem_ns <= 0) {
-                    timed_out = true;
-                    break;
-                }
-                int wait_ms = (int)(rem_ns / 1000000LL);
-                if (wait_ms <= 0) wait_ms = 1;
-                struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-                int pr = poll(&pfd, 1, wait_ms);
-                if (pr < 0) {
-                    if (errno == EINTR) continue;
-                    last_errno = errno;
-                    break;
-                }
-                if (pr == 0) {
-                    timed_out = true;
-                    break;
-                }
-                int so_err = 0;
-                socklen_t slen = sizeof(so_err);
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
-                    connected_fd = fd;
-                } else {
-                    last_errno = so_err ? so_err : ECONNREFUSED;
-                }
-                break;
-            }
         } else {
-            last_errno = errno;
+            int ce = rf_sock_last_err();
+            if (rf_sock_is_inprogress(ce)) {
+                for (;;) {
+                    rem_ns = deadline_ns - rf_monotonic_ns();
+                    if (rem_ns <= 0) {
+                        timed_out = true;
+                        break;
+                    }
+                    int wait_ms = (int)(rem_ns / 1000000LL);
+                    if (wait_ms <= 0) wait_ms = 1;
+                    rf_poll_fd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+                    int pr = rf_poll(&pfd, 1, wait_ms);
+                    if (pr < 0) {
+                        int pe = rf_sock_last_err();
+                        if (rf_sock_is_eintr(pe)) continue;
+                        last_err = pe;
+                        break;
+                    }
+                    if (pr == 0) {
+                        timed_out = true;
+                        break;
+                    }
+                    int so_err = 0;
+                    socklen_t slen = (socklen_t)sizeof(so_err);
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) == 0 && so_err == 0) {
+                        connected_fd = fd;
+                    } else {
+#ifdef _WIN32
+                        last_err = so_err ? so_err : WSAECONNREFUSED;
+#else
+                        last_err = so_err ? so_err : ECONNREFUSED;
+#endif
+                    }
+                    break;
+                }
+            } else {
+                last_err = ce;
+            }
         }
 
-        if (connected_fd >= 0) {
+        if (rf_sock_valid(connected_fd)) {
             if (peer_out) {
                 char ipbuf[INET6_ADDRSTRLEN] = {0};
                 if (ai->ai_family == AF_INET) {
@@ -4421,21 +6680,21 @@ static int rf_tcp_connect_fd(
             }
             break;
         }
-        close(fd);
+        rf_sock_close(fd);
     }
 
     freeaddrinfo(res);
-    if (connected_fd < 0) {
+    if (!rf_sock_valid(connected_fd)) {
         if (timed_out) {
             *err = rf_err_fmt("timeout", "TCP connect exceeded %" PRIu64 "ms deadline", connect_ms);
         } else {
-            *err = rf_err_fmt("network_error", "TCP connect failed: %s", strerror(last_errno));
+            *err = rf_tcp_err_code("TCP connect failed", last_err);
         }
     }
     return connected_fd;
 }
 
-static bool rf_tcp_send_bounded(int fd, const uint8_t *data, size_t len, int64_t deadline_ns, char **err) {
+static bool rf_tcp_send_bounded(rf_sock_t fd, const uint8_t *data, size_t len, int64_t deadline_ns, char **err) {
     size_t off = 0;
     int send_flags = 0;
 #ifdef MSG_NOSIGNAL
@@ -4449,23 +6708,31 @@ static bool rf_tcp_send_bounded(int fd, const uint8_t *data, size_t len, int64_t
         }
         int wait_ms = (int)(rem_ns / 1000000LL);
         if (wait_ms <= 0) wait_ms = 1;
-        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-        int pr = poll(&pfd, 1, wait_ms);
+        rf_poll_fd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        int pr = rf_poll(&pfd, 1, wait_ms);
         if (pr < 0) {
-            if (errno == EINTR) continue;
-            *err = rf_err_fmt("network_error", "TCP poll write failed: %s", strerror(errno));
+            int pe = rf_sock_last_err();
+            if (rf_sock_is_eintr(pe)) continue;
+            *err = rf_tcp_err_code("TCP poll write failed", pe);
             return false;
         }
         if (pr == 0) {
             *err = rf_err_fmt("timeout", "TCP write timed out");
             return false;
         }
-        ssize_t w = send(fd, data + off, len - off, send_flags);
+        size_t chunk = len - off;
+        if (chunk > 65536u) chunk = 65536u;
+#ifdef _WIN32
+        int w = send(fd, (const char *)(data + off), (int)chunk, send_flags);
+#else
+        ssize_t w = send(fd, data + off, chunk, send_flags);
+#endif
         if (w > 0) {
             off += (size_t)w;
         } else if (w < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            *err = rf_err_fmt("network_error", "TCP send failed: %s", strerror(errno));
+            int se = rf_sock_last_err();
+            if (rf_sock_is_wouldblock(se)) continue;
+            *err = rf_tcp_err_code("TCP send failed", se);
             return false;
         }
     }
@@ -4473,7 +6740,7 @@ static bool rf_tcp_send_bounded(int fd, const uint8_t *data, size_t len, int64_t
 }
 
 static bool rf_tcp_recv_bounded(
-    int fd, rf_buf *out, size_t max_bytes, int64_t deadline_ns,
+    rf_sock_t fd, rf_buf *out, size_t max_bytes, int64_t deadline_ns,
     bool read_until_eof, const char *delimiter, size_t del_len,
     bool *eof_out, char **err
 ) {
@@ -4488,11 +6755,12 @@ static bool rf_tcp_recv_bounded(
         }
         int wait_ms = (int)(rem_ns / 1000000LL);
         if (wait_ms <= 0) wait_ms = 1;
-        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int pr = poll(&pfd, 1, wait_ms);
+        rf_poll_fd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = rf_poll(&pfd, 1, wait_ms);
         if (pr < 0) {
-            if (errno == EINTR) continue;
-            *err = rf_err_fmt("network_error", "TCP poll read failed: %s", strerror(errno));
+            int pe = rf_sock_last_err();
+            if (rf_sock_is_eintr(pe)) continue;
+            *err = rf_tcp_err_code("TCP poll read failed", pe);
             return false;
         }
         if (pr == 0) {
@@ -4501,17 +6769,21 @@ static bool rf_tcp_recv_bounded(
         }
 
         if (delimiter && del_len > 0) {
-            /* Use MSG_PEEK so we never consume bytes beyond the delimiter */
             size_t avail = max_bytes - out->len;
             if (avail == 0) {
                 *err = rf_err_fmt("limit_exceeded", "TCP read reached max_bytes (%zu) before delimiter", max_bytes);
                 return false;
             }
             size_t to_peek = avail < sizeof(tmp) ? avail : sizeof(tmp);
+#ifdef _WIN32
+            int r = recv(fd, (char *)tmp, (int)to_peek, MSG_PEEK);
+#else
             ssize_t r = recv(fd, tmp, to_peek, MSG_PEEK);
+#endif
             if (r < 0) {
-                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                *err = rf_err_fmt("network_error", "TCP recv failed: %s", strerror(errno));
+                int re = rf_sock_last_err();
+                if (rf_sock_is_wouldblock(re)) continue;
+                *err = rf_tcp_err_code("TCP recv failed", re);
                 return false;
             }
             if (r == 0) {
@@ -4519,7 +6791,6 @@ static bool rf_tcp_recv_bounded(
                 return true;
             }
 
-            /* Search delimiter across boundary of existing tail + peeked bytes */
             size_t tail_len = out->len < (del_len - 1) ? out->len : (del_len - 1);
             size_t comb_len = tail_len + (size_t)r;
             uint8_t comb[4096 + 256];
@@ -4535,12 +6806,15 @@ static bool rf_tcp_recv_bounded(
                     found = true;
                 }
             }
-            /* Actually consume exact 'consume' bytes */
             size_t got = 0;
             while (got < consume) {
+#ifdef _WIN32
+                int cr = recv(fd, (char *)(tmp + got), (int)(consume - got), 0);
+#else
                 ssize_t cr = recv(fd, tmp + got, consume - got, 0);
+#endif
                 if (cr <= 0) {
-                    if (cr < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+                    if (cr < 0 && rf_sock_is_wouldblock(rf_sock_last_err())) continue;
                     break;
                 }
                 got += (size_t)cr;
@@ -4557,17 +6831,21 @@ static bool rf_tcp_recv_bounded(
             continue;
         }
 
-        /* Non-delimiter read */
         size_t space = (max_bytes > out->len) ? (max_bytes - out->len) : 0;
         size_t to_read = read_until_eof ? sizeof(tmp) : (space < sizeof(tmp) ? space : sizeof(tmp));
         if (to_read == 0) {
             if (!read_until_eof) return true;
-            to_read = 1; /* Probe for overflow vs clean EOF */
+            to_read = 1;
         }
+#ifdef _WIN32
+        int r = recv(fd, (char *)tmp, (int)to_read, 0);
+#else
         ssize_t r = recv(fd, tmp, to_read, 0);
+#endif
         if (r < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            *err = rf_err_fmt("network_error", "TCP recv failed: %s", strerror(errno));
+            int re = rf_sock_last_err();
+            if (rf_sock_is_wouldblock(re)) continue;
+            *err = rf_tcp_err_code("TCP recv failed", re);
             return false;
         }
         if (r == 0) {
@@ -4620,21 +6898,21 @@ static char *rf_op_tcp_exchange(const rf_json *req) {
     }
 
     int64_t start_ns = rf_monotonic_ns();
-    int fd = rf_tcp_connect_fd(host, (uint16_t)port, connect_ms, NULL, &err);
-    if (fd < 0) {
+    rf_sock_t fd = rf_tcp_connect_fd(host, (uint16_t)port, connect_ms, NULL, &err);
+    if (!rf_sock_valid(fd)) {
         free(send_data);
         return err;
     }
 
     int64_t io_deadline = rf_monotonic_ns() + (int64_t)timeout_ms * 1000000LL;
     if (send_len > 0 && !rf_tcp_send_bounded(fd, send_data, send_len, io_deadline, &err)) {
-        close(fd);
+        rf_sock_close(fd);
         free(send_data);
         return err;
     }
     free(send_data);
     if (shutdown_write) {
-        shutdown(fd, SHUT_WR);
+        rf_sock_shutdown_wr(fd);
     }
 
     rf_buf recv_buf;
@@ -4645,7 +6923,7 @@ static char *rf_op_tcp_exchange(const rf_json *req) {
         ok = rf_tcp_recv_bounded(fd, &recv_buf, (size_t)max_read, io_deadline,
                                  read_until_eof, delimiter, del_len, &eof, &err);
     }
-    close(fd);
+    rf_sock_close(fd);
     if (!ok) {
         rf_buf_free(&recv_buf);
         return err;
@@ -4691,23 +6969,22 @@ static char *rf_op_tcp_connect(const rf_json *req) {
     if (!rf_req_u64(req, "port", 1, 65535, &port, &err)) return err;
     if (!rf_opt_u64(req, "connect_timeout_ms", RF_TCP_DEFAULT_CONNECT_MS, 1, RF_TCP_MAX_CONNECT_MS, &connect_ms, &err)) return err;
 
-    /* Check table capacity before opening a socket */
-    pthread_mutex_lock(&rf_tcp_mu);
+    rf_tcp_lock();
     bool has_free = false;
     for (size_t i = 0; i < RF_TCP_MAX_CONNECTIONS; i++) {
         if (!rf_tcp_slots[i].active) { has_free = true; break; }
     }
-    pthread_mutex_unlock(&rf_tcp_mu);
+    rf_tcp_unlock();
     if (!has_free) {
         return rf_err_fmt("limit_exceeded", "maximum open TCP connections (%u) reached", RF_TCP_MAX_CONNECTIONS);
     }
 
     char peer[128] = {0};
-    int fd = rf_tcp_connect_fd(host, (uint16_t)port, connect_ms, peer, &err);
-    if (fd < 0) return err;
+    rf_sock_t fd = rf_tcp_connect_fd(host, (uint16_t)port, connect_ms, peer, &err);
+    if (!rf_sock_valid(fd)) return err;
 
     uint64_t handle = 0;
-    pthread_mutex_lock(&rf_tcp_mu);
+    rf_tcp_lock();
     for (size_t i = 0; i < RF_TCP_MAX_CONNECTIONS; i++) {
         if (!rf_tcp_slots[i].active) {
             uint64_t gen = rf_tcp_gen++;
@@ -4721,10 +6998,10 @@ static char *rf_op_tcp_connect(const rf_json *req) {
             break;
         }
     }
-    pthread_mutex_unlock(&rf_tcp_mu);
+    rf_tcp_unlock();
 
     if (handle == 0) {
-        close(fd);
+        rf_sock_close(fd);
         return rf_err_fmt("limit_exceeded", "maximum open TCP connections (%u) reached", RF_TCP_MAX_CONNECTIONS);
     }
 
@@ -4738,45 +7015,45 @@ static char *rf_op_tcp_connect(const rf_json *req) {
     return rf_ok_from_buf(&out);
 }
 
-static int rf_tcp_acquire(uint64_t handle, size_t *slot_idx_out, char **err) {
+static rf_sock_t rf_tcp_acquire(uint64_t handle, size_t *slot_idx_out, char **err) {
     size_t idx = (size_t)(handle & 0xFFFFu);
     if (handle == 0 || idx >= RF_TCP_MAX_CONNECTIONS) {
         *err = rf_err_fmt("not_found", "unknown TCP handle");
-        return -1;
+        return RF_INVALID_SOCK;
     }
-    pthread_mutex_lock(&rf_tcp_mu);
+    rf_tcp_lock();
     rf_tcp_slot *s = &rf_tcp_slots[idx];
     if (!s->active || s->handle != handle || s->closing) {
-        pthread_mutex_unlock(&rf_tcp_mu);
+        rf_tcp_unlock();
         *err = rf_err_fmt("not_found", "TCP handle is closed or invalid");
-        return -1;
+        return RF_INVALID_SOCK;
     }
     if (s->busy) {
-        pthread_mutex_unlock(&rf_tcp_mu);
+        rf_tcp_unlock();
         *err = rf_err_fmt("io_error", "TCP handle is busy in another concurrent operation");
-        return -1;
+        return RF_INVALID_SOCK;
     }
     s->busy = true;
-    int fd = s->fd;
-    pthread_mutex_unlock(&rf_tcp_mu);
+    rf_sock_t fd = s->fd;
+    rf_tcp_unlock();
     *slot_idx_out = idx;
     return fd;
 }
 
 static void rf_tcp_release(size_t idx) {
-    int to_close = -1;
-    pthread_mutex_lock(&rf_tcp_mu);
+    rf_sock_t to_close = RF_INVALID_SOCK;
+    rf_tcp_lock();
     rf_tcp_slot *s = &rf_tcp_slots[idx];
     s->busy = false;
     if (s->closing) {
         to_close = s->fd;
-        s->fd = -1;
+        s->fd = RF_INVALID_SOCK;
         s->handle = 0;
         s->active = false;
         s->closing = false;
     }
-    pthread_mutex_unlock(&rf_tcp_mu);
-    if (to_close >= 0) close(to_close);
+    rf_tcp_unlock();
+    if (rf_sock_valid(to_close)) rf_sock_close(to_close);
 }
 
 static char *rf_op_tcp_write(const rf_json *req) {
@@ -4795,8 +7072,8 @@ static char *rf_op_tcp_write(const rf_json *req) {
     }
 
     size_t idx = 0;
-    int fd = rf_tcp_acquire(handle, &idx, &err);
-    if (fd < 0) {
+    rf_sock_t fd = rf_tcp_acquire(handle, &idx, &err);
+    if (!rf_sock_valid(fd)) {
         free(data);
         return err;
     }
@@ -4804,7 +7081,7 @@ static char *rf_op_tcp_write(const rf_json *req) {
     int64_t deadline = rf_monotonic_ns() + (int64_t)timeout_ms * 1000000LL;
     bool ok = (len == 0) ? true : rf_tcp_send_bounded(fd, data, len, deadline, &err);
     if (ok && shutdown_write) {
-        shutdown(fd, SHUT_WR);
+        rf_sock_shutdown_wr(fd);
     }
     rf_tcp_release(idx);
     free(data);
@@ -4841,8 +7118,8 @@ static char *rf_op_tcp_read(const rf_json *req) {
     }
 
     size_t idx = 0;
-    int fd = rf_tcp_acquire(handle, &idx, &err);
-    if (fd < 0) return err;
+    rf_sock_t fd = rf_tcp_acquire(handle, &idx, &err);
+    if (!rf_sock_valid(fd)) return err;
 
     int64_t deadline = rf_monotonic_ns() + (int64_t)timeout_ms * 1000000LL;
     rf_buf recv_buf;
@@ -4892,24 +7169,24 @@ static char *rf_op_tcp_close(const rf_json *req) {
     if (idx >= RF_TCP_MAX_CONNECTIONS) {
         return rf_err_fmt("not_found", "unknown TCP handle");
     }
-    int to_close = -1;
-    pthread_mutex_lock(&rf_tcp_mu);
+    rf_sock_t to_close = RF_INVALID_SOCK;
+    rf_tcp_lock();
     rf_tcp_slot *s = &rf_tcp_slots[idx];
     if (!s->active || s->handle != handle) {
-        pthread_mutex_unlock(&rf_tcp_mu);
+        rf_tcp_unlock();
         return rf_err_fmt("not_found", "TCP handle is already closed or invalid");
     }
     if (s->busy) {
         s->closing = true;
     } else {
         to_close = s->fd;
-        s->fd = -1;
+        s->fd = RF_INVALID_SOCK;
         s->handle = 0;
         s->active = false;
         s->closing = false;
     }
-    pthread_mutex_unlock(&rf_tcp_mu);
-    if (to_close >= 0) close(to_close);
+    rf_tcp_unlock();
+    if (rf_sock_valid(to_close)) rf_sock_close(to_close);
 
     rf_buf out;
     rf_buf_init_unbounded(&out);
@@ -4938,6 +7215,40 @@ static char *rf_op_env_get(const rf_json *req) {
     if (nlen == 0 || nlen > 256 || memchr(name, '=', nlen) != NULL) {
         return rf_err_fmt("invalid_argument", "invalid environment variable name");
     }
+#ifdef _WIN32
+    wchar_t *wname = rf_utf8_to_wide(name);
+    if (!wname) return rf_err_fmt("utf8_error", "environment variable name is not valid UTF-8");
+    DWORD need = GetEnvironmentVariableW(wname, NULL, 0);
+    bool found = false;
+    char *val_owned = NULL;
+    if (need > 0) {
+        wchar_t *wval = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+        if (!wval) { free(wname); return NULL; }
+        DWORD got = GetEnvironmentVariableW(wname, wval, need);
+        if (got > 0 && got < need) {
+            val_owned = rf_wide_to_utf8(wval);
+            if (!val_owned) { free(wval); free(wname); return NULL; }
+            found = true;
+        }
+        free(wval);
+    } else if (GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+        /* Exists with empty string value */
+        val_owned = rf_strdup("");
+        if (!val_owned) { free(wname); return NULL; }
+        found = true;
+    }
+    free(wname);
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_putc(&out, '{');
+    bool first = true;
+    rf_jw_key(&out, "name", &first); rf_jw_cstr(&out, name);
+    rf_jw_key(&out, "found", &first); rf_jw_bool(&out, found);
+    rf_jw_key(&out, "value", &first); rf_jw_cstr(&out, found ? val_owned : NULL);
+    rf_buf_putc(&out, '}');
+    free(val_owned);
+    return rf_ok_from_buf(&out);
+#else
     const char *val = getenv(name);
     if (val && !rf_utf8_valid((const uint8_t *)val, strlen(val))) {
         return rf_err_fmt("utf8_error", "environment variable value is not valid UTF-8");
@@ -4951,6 +7262,7 @@ static char *rf_op_env_get(const rf_json *req) {
     rf_jw_key(&out, "value", &first); rf_jw_cstr(&out, val);
     rf_buf_putc(&out, '}');
     return rf_ok_from_buf(&out);
+#endif
 }
 
 static char *rf_op_env_list(const rf_json *req) {
@@ -4965,6 +7277,40 @@ static char *rf_op_env_list(const rf_json *req) {
     size_t count = 0, cap = 0;
     bool overflow = false, oom = false;
 
+#ifdef _WIN32
+    LPWCH block = GetEnvironmentStringsW();
+    if (block) {
+        for (const wchar_t *p = block; *p != L'\0'; p += wcslen(p) + 1) {
+            if (p[0] == L'=') continue;
+            char *entry = rf_wide_to_utf8(p);
+            if (!entry) { oom = true; break; }
+            const char *eq = strchr(entry, '=');
+            if (!eq) { free(entry); continue; }
+            size_t kl = (size_t)(eq - entry);
+            const char *val = eq + 1;
+            size_t vl = strlen(val);
+            if (plen > 0 && (kl < plen || memcmp(entry, prefix, plen) != 0)) { free(entry); continue; }
+            if (count >= max_entries) { free(entry); overflow = true; break; }
+            if (count == cap) {
+                size_t ncap = cap == 0 ? 16 : cap * 2;
+                rf_env_item *ni = (rf_env_item *)realloc(items, ncap * sizeof(rf_env_item));
+                if (!ni) { free(entry); oom = true; break; }
+                items = ni; cap = ncap;
+            }
+            items[count].name = (char *)malloc(kl + 1);
+            items[count].value = (char *)malloc(vl + 1);
+            if (!items[count].name || !items[count].value) {
+                free(items[count].name); free(items[count].value); free(entry);
+                oom = true; break;
+            }
+            memcpy(items[count].name, entry, kl); items[count].name[kl] = '\0';
+            memcpy(items[count].value, val, vl + 1);
+            free(entry);
+            count++;
+        }
+        FreeEnvironmentStringsW(block);
+    }
+#else
     if (RF_ENVIRON) {
         for (char **e = RF_ENVIRON; *e; e++) {
             const char *eq = strchr(*e, '=');
@@ -4995,6 +7341,7 @@ static char *rf_op_env_list(const rf_json *req) {
             count++;
         }
     }
+#endif
 
     if (oom || overflow) {
         for (size_t i = 0; i < count; i++) { free(items[i].name); free(items[i].value); }
@@ -5028,6 +7375,20 @@ static char *rf_op_env_list(const rf_json *req) {
  * ========================================================================= */
 
 static char *rf_op_path_cwd(void) {
+#ifdef _WIN32
+    wchar_t wbuf[PATH_MAX];
+    DWORD n = GetCurrentDirectoryW((DWORD)PATH_MAX, wbuf);
+    if (n == 0 || n >= PATH_MAX) return rf_err_win32("GetCurrentDirectoryW", GetLastError());
+    char *u8 = rf_wide_to_utf8(wbuf);
+    if (!u8) return NULL;
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_puts(&out, "{\"path\":");
+    rf_jw_cstr(&out, u8);
+    rf_buf_putc(&out, '}');
+    free(u8);
+    return rf_ok_from_buf(&out);
+#else
     char buf[PATH_MAX];
     if (!getcwd(buf, sizeof(buf))) return rf_err_errno("getcwd", errno);
     if (!rf_utf8_valid((const uint8_t *)buf, strlen(buf))) {
@@ -5039,9 +7400,29 @@ static char *rf_op_path_cwd(void) {
     rf_jw_cstr(&out, buf);
     rf_buf_putc(&out, '}');
     return rf_ok_from_buf(&out);
+#endif
 }
 
 static char *rf_op_path_temp_dir(void) {
+#ifdef _WIN32
+    wchar_t wbuf[PATH_MAX];
+    DWORD n = GetTempPathW((DWORD)PATH_MAX, wbuf);
+    if (n == 0 || n >= PATH_MAX) return rf_err_win32("GetTempPathW", GetLastError());
+    wchar_t lbuf[PATH_MAX];
+    DWORD ln = GetLongPathNameW(wbuf, lbuf, (DWORD)PATH_MAX);
+    wchar_t *use = (ln > 0 && ln < PATH_MAX) ? lbuf : wbuf;
+    size_t ulen = wcslen(use);
+    while (ulen > 3 && (use[ulen - 1] == L'\\' || use[ulen - 1] == L'/')) use[--ulen] = L'\0';
+    char *u8 = rf_wide_to_utf8(use);
+    if (!u8) return NULL;
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_puts(&out, "{\"path\":");
+    rf_jw_cstr(&out, u8);
+    rf_buf_putc(&out, '}');
+    free(u8);
+    return rf_ok_from_buf(&out);
+#else
     const char *cand = getenv("TMPDIR");
     struct stat st;
     if (!cand || cand[0] == '\0' || stat(cand, &st) != 0 || !S_ISDIR(st.st_mode)) {
@@ -5055,6 +7436,7 @@ static char *rf_op_path_temp_dir(void) {
     rf_jw_cstr(&out, res);
     rf_buf_putc(&out, '}');
     return rf_ok_from_buf(&out);
+#endif
 }
 
 static char *rf_op_path_resolve_rooted(const rf_json *req) {
@@ -5063,6 +7445,89 @@ static char *rf_op_path_resolve_rooted(const rf_json *req) {
     if (!rf_req_cstr(req, "root", &root, NULL, &err)) return err;
     if (!rf_opt_cstr(req, "path", "", &path, NULL, &err)) return err;
 
+#ifdef _WIN32
+    rf_win_rooted_path rp;
+    if (!rf_win_parse_rooted_path(root, path, true, &rp, &err)) return err;
+
+    bool exists = false;
+    if (rp.is_root_itself) {
+        exists = true;
+    } else {
+        size_t rlen = wcslen(rp.wcanon_root);
+        wchar_t *cur = (wchar_t *)malloc((rlen + 1) * sizeof(wchar_t));
+        if (!cur) { rf_win_rooted_path_free(&rp); return NULL; }
+        memcpy(cur, rp.wcanon_root, (rlen + 1) * sizeof(wchar_t));
+        bool prefix_missing = false;
+        for (size_t i = 0; i < rp.dir_count; i++) {
+            wchar_t *next = rf_win_join_wide(cur, rp.dirs[i]);
+            free(cur);
+            if (!next) { rf_win_rooted_path_free(&rp); return NULL; }
+            cur = next;
+            DWORD attr = GetFileAttributesW(cur);
+            if (attr == INVALID_FILE_ATTRIBUTES) {
+                DWORD e = GetLastError();
+                if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
+                    prefix_missing = true;
+                    break;
+                }
+                free(cur); rf_win_rooted_path_free(&rp);
+                return rf_err_win32("stat prefix", e);
+            }
+            if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+                free(cur); rf_win_rooted_path_free(&rp);
+                return rf_err_fmt("path_escape", "symlink in rooted path is forbidden");
+            }
+            if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                free(cur); rf_win_rooted_path_free(&rp);
+                return rf_err_fmt("invalid_argument", "intermediate path component is not a directory");
+            }
+        }
+        if (!prefix_missing) {
+            wchar_t *leaf_w = rf_win_join_wide(cur, rp.leaf);
+            if (!leaf_w) { free(cur); rf_win_rooted_path_free(&rp); return NULL; }
+            DWORD attr = GetFileAttributesW(leaf_w);
+            DWORD e = GetLastError();
+            free(leaf_w);
+            if (attr != INVALID_FILE_ATTRIBUTES) {
+                if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+                    free(cur); rf_win_rooted_path_free(&rp);
+                    return rf_err_fmt("path_escape", "symlink leaf in rooted path is forbidden");
+                }
+                exists = true;
+            } else if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) {
+                free(cur); rf_win_rooted_path_free(&rp);
+                return rf_err_win32("stat leaf", e);
+            }
+        }
+        free(cur);
+    }
+
+    char resolved[PATH_MAX];
+    if (rp.is_root_itself) {
+        snprintf(resolved, sizeof(resolved), "%s", rp.canon_root);
+    } else {
+        int n = snprintf(resolved, sizeof(resolved), "%s\\%s", rp.canon_root, rp.norm_rel);
+        if (n < 0 || (size_t)n >= sizeof(resolved)) {
+            rf_win_rooted_path_free(&rp);
+            return rf_err_fmt("invalid_argument", "resolved path exceeds PATH_MAX");
+        }
+        for (size_t i = strlen(rp.canon_root); resolved[i]; i++) {
+            if (resolved[i] == '/') resolved[i] = '\\';
+        }
+    }
+
+    rf_buf out;
+    rf_buf_init_unbounded(&out);
+    rf_buf_putc(&out, '{');
+    bool first = true;
+    rf_jw_key(&out, "root", &first); rf_jw_cstr(&out, rp.canon_root);
+    rf_jw_key(&out, "relative", &first); rf_jw_cstr(&out, rp.norm_rel);
+    rf_jw_key(&out, "resolved", &first); rf_jw_cstr(&out, resolved);
+    rf_jw_key(&out, "exists", &first); rf_jw_bool(&out, exists);
+    rf_buf_putc(&out, '}');
+    rf_win_rooted_path_free(&rp);
+    return rf_ok_from_buf(&out);
+#else
     rf_rooted_path rp;
     if (!rf_parse_rooted_path(root, path, true, &rp, &err)) return err;
 
@@ -5152,6 +7617,7 @@ static char *rf_op_path_resolve_rooted(const rf_json *req) {
     rf_buf_putc(&out, '}');
     rf_rooted_path_free(&rp);
     return rf_ok_from_buf(&out);
+#endif /* _WIN32 */
 }
 
 static char *rf_op_path_join(const rf_json *req) {
@@ -5160,7 +7626,9 @@ static char *rf_op_path_join(const rf_json *req) {
     size_t blen = 0;
     if (!rf_req_cstr(req, "base", &base, &blen, &err)) return err;
     if (blen == 0 || blen >= PATH_MAX) return rf_err_fmt("invalid_argument", "base path is empty or too long");
+#ifndef _WIN32
     if (strchr(base, '\\') != NULL) return rf_err_fmt("path_escape", "backslashes are not permitted in paths");
+#endif
 
     const rf_json *segs = rf_jobj_get(req, "segments");
     if (!segs || segs->type != RF_J_ARRAY) {
@@ -5172,7 +7640,13 @@ static char *rf_op_path_join(const rf_json *req) {
 
     rf_buf joined;
     rf_buf_init_bounded(&joined, PATH_MAX - 1);
+#ifdef _WIN32
+    while (blen > 3 && (base[blen - 1] == '/' || base[blen - 1] == '\\')) blen--;
+    char sep = (strchr(base, '\\') != NULL) ? '\\' : '/';
+#else
     while (blen > 1 && base[blen - 1] == '/') blen--;
+    char sep = '/';
+#endif
     rf_buf_append(&joined, base, blen);
 
     for (size_t i = 0; i < segs->u.arr.len; i++) {
@@ -5190,6 +7664,12 @@ static char *rf_op_path_join(const rf_json *req) {
             rf_buf_free(&joined);
             return rf_err_fmt("path_escape", "backslashes are not permitted in path segments");
         }
+#ifdef _WIN32
+        if (strchr(seg, ':') != NULL) {
+            rf_buf_free(&joined);
+            return rf_err_fmt("path_escape", "colons are not permitted in path segments");
+        }
+#endif
         const char *p = seg;
         while (*p) {
             while (*p == '/') p++;
@@ -5202,7 +7682,8 @@ static char *rf_op_path_join(const rf_json *req) {
                 rf_buf_free(&joined);
                 return rf_err_fmt("path_escape", "parent traversal ('..') is forbidden in path.join");
             }
-            if (!(joined.len == 1 && joined.data[0] == '/')) rf_buf_putc(&joined, '/');
+            bool ends_with_sep = (joined.len > 0 && (joined.data[joined.len - 1] == '/' || joined.data[joined.len - 1] == '\\'));
+            if (!ends_with_sep) rf_buf_putc(&joined, sep);
             rf_buf_append(&joined, st, sl);
             if (joined.overflow || joined.oom) {
                 rf_buf_free(&joined);
@@ -5323,6 +7804,17 @@ static char *rf_op_path_inspect(const rf_json *req) {
  * ========================================================================= */
 
 static char *rf_op_time_now(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t epoch_diff = 116444736000000000ULL; /* 1601 -> 1970 in 100ns ticks */
+    int64_t unix_ns = (ticks >= epoch_diff) ? (int64_t)((ticks - epoch_diff) * 100ULL) : 0;
+    int64_t unix_sec = unix_ns / 1000000000LL;
+    int64_t unix_ms = unix_ns / 1000000LL;
+    int64_t mono_ns = rf_monotonic_ns();
+    int64_t mono_ms = mono_ns / 1000000LL;
+#else
     struct timespec rt, mono;
     if (clock_gettime(CLOCK_REALTIME, &rt) != 0) return rf_err_errno("clock_gettime(REALTIME)", errno);
     if (clock_gettime(CLOCK_MONOTONIC, &mono) != 0) return rf_err_errno("clock_gettime(MONOTONIC)", errno);
@@ -5332,6 +7824,7 @@ static char *rf_op_time_now(void) {
     int64_t unix_ns = unix_sec * 1000000000LL + (int64_t)rt.tv_nsec;
     int64_t mono_ns = (int64_t)mono.tv_sec * 1000000000LL + (int64_t)mono.tv_nsec;
     int64_t mono_ms = mono_ns / 1000000LL;
+#endif
 
     rf_buf out;
     rf_buf_init_unbounded(&out);
@@ -5353,6 +7846,9 @@ static char *rf_op_time_sleep(const rf_json *req) {
 
     int64_t start_ns = rf_monotonic_ns();
     if (duration_ms > 0) {
+#ifdef _WIN32
+        Sleep((DWORD)duration_ms);
+#else
         struct timespec ts;
         ts.tv_sec = (time_t)(duration_ms / 1000ULL);
         ts.tv_nsec = (long)((duration_ms % 1000ULL) * 1000000ULL);
@@ -5364,6 +7860,7 @@ static char *rf_op_time_sleep(const rf_json *req) {
             }
             return rf_err_errno("nanosleep", errno);
         }
+#endif
     }
     int64_t elapsed_ms = (rf_monotonic_ns() - start_ns) / 1000000LL;
     if (elapsed_ms < 0) elapsed_ms = 0;
@@ -5395,6 +7892,22 @@ char *rf_effect(const char *operation, const char *json) {
     char *reply = NULL;
     if (strcmp(operation, "http.request") == 0) {
         reply = rf_op_http_request(req);
+    } else if (strcmp(operation, "multipart.parse") == 0) {
+        reply = rf_op_multipart_parse(req);
+    } else if (strcmp(operation, "env.get") == 0) {
+        reply = rf_op_env_get(req);
+    } else if (strcmp(operation, "path.cwd") == 0) {
+        reply = rf_op_path_cwd();
+    } else if (strcmp(operation, "path.temp_dir") == 0) {
+        reply = rf_op_path_temp_dir();
+    } else if (strcmp(operation, "path.join") == 0) {
+        reply = rf_op_path_join(req);
+    } else if (strcmp(operation, "path.inspect") == 0) {
+        reply = rf_op_path_inspect(req);
+    } else if (strcmp(operation, "time.now") == 0) {
+        reply = rf_op_time_now();
+    } else if (strcmp(operation, "time.sleep") == 0) {
+        reply = rf_op_time_sleep(req);
     } else if (strcmp(operation, "fs.read") == 0) {
         reply = rf_op_fs_read(req);
     } else if (strcmp(operation, "fs.write") == 0) {
@@ -5415,8 +7928,6 @@ char *rf_effect(const char *operation, const char *json) {
         reply = rf_op_fs_cleanup_uploads(req);
     } else if (strcmp(operation, "fs.range_download") == 0) {
         reply = rf_op_fs_range_download(req);
-    } else if (strcmp(operation, "multipart.parse") == 0) {
-        reply = rf_op_multipart_parse(req);
     } else if (strcmp(operation, "cmd.run") == 0) {
         reply = rf_op_cmd_run(req);
     } else if (strcmp(operation, "tcp.exchange") == 0) {
@@ -5429,24 +7940,10 @@ char *rf_effect(const char *operation, const char *json) {
         reply = rf_op_tcp_read(req);
     } else if (strcmp(operation, "tcp.close") == 0) {
         reply = rf_op_tcp_close(req);
-    } else if (strcmp(operation, "env.get") == 0) {
-        reply = rf_op_env_get(req);
     } else if (strcmp(operation, "env.list") == 0) {
         reply = rf_op_env_list(req);
-    } else if (strcmp(operation, "path.cwd") == 0) {
-        reply = rf_op_path_cwd();
-    } else if (strcmp(operation, "path.temp_dir") == 0) {
-        reply = rf_op_path_temp_dir();
     } else if (strcmp(operation, "path.resolve_rooted") == 0) {
         reply = rf_op_path_resolve_rooted(req);
-    } else if (strcmp(operation, "path.join") == 0) {
-        reply = rf_op_path_join(req);
-    } else if (strcmp(operation, "path.inspect") == 0) {
-        reply = rf_op_path_inspect(req);
-    } else if (strcmp(operation, "time.now") == 0) {
-        reply = rf_op_time_now();
-    } else if (strcmp(operation, "time.sleep") == 0) {
-        reply = rf_op_time_sleep(req);
     } else {
         reply = rf_err_fmt("unsupported_operation", "unknown effect operation '%s'", operation);
     }

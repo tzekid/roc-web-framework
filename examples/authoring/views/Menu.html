@@ -1,0 +1,22 @@
+{{%
+import ../Fmt
+import Routes
+Dish : { id : U64, name : Str, price : U32, spicy : Bool }
+## Context record for the daily menu page.
+Ctx : { title : Str, notice : Html, dishes : List(Dish) }
+%}}
+{{> _Head}}
+<main>
+<h1>{{ title }}</h1>
+<div class="notice">{{ notice }}</div>
+<p>{{ Fmt.plural(dishes.len(), "dish", "dishes") }} on today's menu.</p>
+<ul>
+{{#dishes |dish|}}
+  {{$Row}}<li id="dish-{{ dish.id.to_str() }}"><a href="{{ Routes.dish_show_path(dish) }}">{{ dish.name }}</a>{{?dish.spicy}} <em>(spicy)</em>{{/dish.spicy}} — {{> _Price}}</li>{{/Row}}
+{{/dishes}}
+</ul>
+{{^dishes}}
+<p>The kitchen is closed.</p>
+{{/dishes}}
+</main>
+{{> _Foot}}

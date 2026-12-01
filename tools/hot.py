@@ -1,5 +1,6 @@
 """Rebuild Roc modules without restarting the development HTTP listener."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import signal
@@ -44,7 +45,17 @@ def serve(root, app, server, target, generate, sdk):
         directory=Path(directory)
         manifest=directory/"current"
         snapshot=fingerprint(app.parent)
-        env={**os.environ,"ROC_WEB_ADDRESS":"127.0.0.1","ROC_WEB_DEV_MANIFEST":str(manifest)}
+        info=directory/"status.json"
+        def report(revision, error=None):
+            catalogs={}
+            for f in (app.parent/"generated").glob("*.json"):
+                if f.stat().st_size<=65536:
+                    catalogs[f.stem]=json.loads(f.read_text())
+            new=directory/"new-status"
+            new.write_text(json.dumps({"generation":revision,"error":error,"catalogs":catalogs}),encoding="utf-8")
+            new.replace(info)
+        report(0)
+        env={**os.environ,"ROC_WEB_ADDRESS":"127.0.0.1","ROC_WEB_DEV_MANIFEST":str(manifest),"ROC_WEB_DEV_INFO":str(info)}
         proc=subprocess.Popen([server],env=env)
         running=True
         def stop(*_):
@@ -67,11 +78,13 @@ def serve(root, app, server, target, generate, sdk):
                     generate()
                     module(app,dest,target,sdk)
                 except (subprocess.CalledProcessError,OSError) as exc:
+                    report(revision,str(exc))
                     print(f"Build failed, previous generation still serves: {exc}",file=sys.stderr,flush=True)
                     continue
                 staged=directory/"next"
                 staged.write_text(f"{abi}\n{dest}\n",encoding="utf-8")
                 staged.replace(manifest)
+                report(revision)
                 print(f"Reload ready: {revision}",flush=True)
                 snapshot=fingerprint(app.parent)
         finally:

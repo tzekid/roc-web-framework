@@ -1,0 +1,49 @@
+name: Static Linux packages
+on: [workflow_dispatch, push]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x64musl
+            options: ''
+          - runner: ubuntu-24.04
+            target: x64v1musl
+            options: '--baseline'
+          - runner: ubuntu-24.04-arm
+            target: arm64musl
+            options: ''
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and execute on musl
+        env:
+          RF_TARGET_OPTIONS: ${{ matrix.options }}
+        run: |
+          docker run --rm -e RF_TARGET_OPTIONS -v "$PWD:/src" -w /src alpine:3.22 sh -ec '
+            apk add --no-cache build-base cmake perl linux-headers curl pkgconf python3 binutils
+            python3 tools/toolchain.py /tmp/compilers > /tmp/paths
+            while IFS= read -r dir; do export PATH="$dir:$PATH"; done < /tmp/paths
+            python3 web build examples/hello/main.roc --static $RF_TARGET_OPTIONS -o .build/hello-static
+            if readelf -l .build/hello-static | grep -q INTERP; then exit 1; fi
+            if readelf -d .build/hello-static | grep -q NEEDED; then exit 1; fi
+            python3 tests/http_app.py .build/hello-static
+          '
+      - name: Execute on the baseline CPU model
+        if: matrix.target == 'x64v1musl'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y qemu-user
+          cat > .build/qemu-hello <<'SH'
+          #!/bin/sh
+          exec qemu-x86_64 -cpu qemu64 "$(dirname "$0")/hello-static"
+          SH
+          chmod +x .build/qemu-hello
+          python3 tests/http_app.py .build/qemu-hello
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hello-${{ matrix.target }}
+          path: .build/hello-static

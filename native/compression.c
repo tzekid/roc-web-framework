@@ -136,6 +136,7 @@ static void memory_close(void *p) {
 }
 typedef struct {
   rf_producer *inner;
+  rf_producer *wrapper;
   coding alg;
   z_stream gzip;
   BrotliEncoderState *br;
@@ -170,6 +171,10 @@ static rf_pull_result compressed_pull(void *ctx, uint8_t *out, size_t cap,
       size_t n = 0;
       rf_pull_result result = c->inner->pull(c->inner->context, c->input,
                                              sizeof(c->input), &n, wait);
+      if (result == RF_WAIT_REVISION) {
+        c->wrapper->wake_epoch = c->inner->wake_epoch;
+        return result;
+      }
       if (result == RF_WAIT || result == RF_ERROR)
         return result;
       if (result == RF_DATA && (n == 0 || n > sizeof(c->input)))
@@ -269,6 +274,7 @@ static int encode(rf_response *r, coding alg) {
   }
   *p = (rf_producer){c, -1, compressed_pull, finish_encoder};
   r->producer = p;
+  c->wrapper = p;
   return 1;
 fail:
   finish_encoder(c);

@@ -785,11 +785,12 @@ pub const RocEnv = struct {
     roc_io: RocIo,
 };
 
-/// Element type for __AnonStruct_f191bd32515026dd
-pub const __AnonStruct_f191bd32515026dd = if (@sizeOf(usize) == 4) extern struct {
+/// Element type for __AnonStruct_595acbf10ce8975b
+pub const __AnonStruct_595acbf10ce8975b = if (@sizeOf(usize) == 4) extern struct {
     @"wait_millis": u64,
     @"item": RocListWith(u8, false),
     @"source": RocErasedCallable,
+    @"on_revision": bool,
     /// Recursively decrement Roc-owned fields.
     pub fn decref(self: @This(), roc_host: *RocHost) void {
         const value = self;
@@ -807,6 +808,7 @@ pub const __AnonStruct_f191bd32515026dd = if (@sizeOf(usize) == 4) extern struct
     @"wait_millis": u64,
     @"item": RocListWith(u8, false),
     @"source": RocErasedCallable,
+    @"on_revision": bool,
     /// Recursively decrement Roc-owned fields.
     pub fn decref(self: @This(), roc_host: *RocHost) void {
         const value = self;
@@ -824,19 +826,20 @@ pub const __AnonStruct_f191bd32515026dd = if (@sizeOf(usize) == 4) extern struct
 
 comptime {
     if (@sizeOf(usize) == 8) {
-        if (@sizeOf(__AnonStruct_f191bd32515026dd) != 40) @compileError("__AnonStruct_f191bd32515026dd size mismatch");
-        if (@alignOf(__AnonStruct_f191bd32515026dd) != 8) @compileError("__AnonStruct_f191bd32515026dd alignment mismatch");
+        if (@sizeOf(__AnonStruct_595acbf10ce8975b) != 48) @compileError("__AnonStruct_595acbf10ce8975b size mismatch");
+        if (@alignOf(__AnonStruct_595acbf10ce8975b) != 8) @compileError("__AnonStruct_595acbf10ce8975b alignment mismatch");
     }
     if (@sizeOf(usize) == 4) {
-        if (@sizeOf(__AnonStruct_f191bd32515026dd) != 24) @compileError("__AnonStruct_f191bd32515026dd size mismatch");
-        if (@alignOf(__AnonStruct_f191bd32515026dd) != 8) @compileError("__AnonStruct_f191bd32515026dd alignment mismatch");
+        if (@sizeOf(__AnonStruct_595acbf10ce8975b) != 32) @compileError("__AnonStruct_595acbf10ce8975b size mismatch");
+        if (@alignOf(__AnonStruct_595acbf10ce8975b) != 8) @compileError("__AnonStruct_595acbf10ce8975b alignment mismatch");
     }
 }
 
-/// Element type for __AnonStruct_fe0b1f6ac1e65458
-pub const __AnonStruct_fe0b1f6ac1e65458 = if (@sizeOf(usize) == 4) extern struct {
+/// Element type for __AnonStruct_b6d6207b145a3b52
+pub const __AnonStruct_b6d6207b145a3b52 = if (@sizeOf(usize) == 4) extern struct {
     @"wait_millis": u64,
     @"source": RocErasedCallable,
+    @"on_revision": bool,
     /// Recursively decrement Roc-owned fields.
     pub fn decref(self: @This(), roc_host: *RocHost) void {
         const value = self;
@@ -851,6 +854,7 @@ pub const __AnonStruct_fe0b1f6ac1e65458 = if (@sizeOf(usize) == 4) extern struct
 } else extern struct {
     @"wait_millis": u64,
     @"source": RocErasedCallable,
+    @"on_revision": bool,
     /// Recursively decrement Roc-owned fields.
     pub fn decref(self: @This(), roc_host: *RocHost) void {
         const value = self;
@@ -866,12 +870,12 @@ pub const __AnonStruct_fe0b1f6ac1e65458 = if (@sizeOf(usize) == 4) extern struct
 
 comptime {
     if (@sizeOf(usize) == 8) {
-        if (@sizeOf(__AnonStruct_fe0b1f6ac1e65458) != 16) @compileError("__AnonStruct_fe0b1f6ac1e65458 size mismatch");
-        if (@alignOf(__AnonStruct_fe0b1f6ac1e65458) != 8) @compileError("__AnonStruct_fe0b1f6ac1e65458 alignment mismatch");
+        if (@sizeOf(__AnonStruct_b6d6207b145a3b52) != 24) @compileError("__AnonStruct_b6d6207b145a3b52 size mismatch");
+        if (@alignOf(__AnonStruct_b6d6207b145a3b52) != 8) @compileError("__AnonStruct_b6d6207b145a3b52 alignment mismatch");
     }
     if (@sizeOf(usize) == 4) {
-        if (@sizeOf(__AnonStruct_fe0b1f6ac1e65458) != 16) @compileError("__AnonStruct_fe0b1f6ac1e65458 size mismatch");
-        if (@alignOf(__AnonStruct_fe0b1f6ac1e65458) != 8) @compileError("__AnonStruct_fe0b1f6ac1e65458 alignment mismatch");
+        if (@sizeOf(__AnonStruct_b6d6207b145a3b52) != 16) @compileError("__AnonStruct_b6d6207b145a3b52 size mismatch");
+        if (@alignOf(__AnonStruct_b6d6207b145a3b52) != 8) @compileError("__AnonStruct_b6d6207b145a3b52 alignment mismatch");
     }
 }
 
@@ -1037,26 +1041,26 @@ pub const SseStepToHostTag = enum(u8) {
 
 /// Payload union for Sse.StepToHost.
 pub const SseStepToHostPayload = extern union {
-        @"emit_to_host": __AnonStruct_f191bd32515026dd,
+        @"emit_to_host": __AnonStruct_595acbf10ce8975b,
         @"end_to_host": [0]u8,
         @"error_to_host": RocStr,
-        @"wait_to_host": __AnonStruct_fe0b1f6ac1e65458,
+        @"wait_to_host": __AnonStruct_b6d6207b145a3b52,
 };
 
 /// Tag union: Sse.StepToHost
 pub const SseStepToHost = if (@sizeOf(usize) == 4) extern struct {
-    payload: [24]u8 align(8),
+    payload: [32]u8 align(8),
     tag: SseStepToHostTag,
-    pub fn payload_emit_to_host(self: *const @This()) __AnonStruct_f191bd32515026dd {
-        const ptr: *const __AnonStruct_f191bd32515026dd = @ptrCast(@alignCast(&self.payload));
+    pub fn payload_emit_to_host(self: *const @This()) __AnonStruct_595acbf10ce8975b {
+        const ptr: *const __AnonStruct_595acbf10ce8975b = @ptrCast(@alignCast(&self.payload));
         return ptr.*;
     }
     pub fn payload_error_to_host(self: *const @This()) RocStr {
         const ptr: *const RocStr = @ptrCast(@alignCast(&self.payload));
         return ptr.*;
     }
-    pub fn payload_wait_to_host(self: *const @This()) __AnonStruct_fe0b1f6ac1e65458 {
-        const ptr: *const __AnonStruct_fe0b1f6ac1e65458 = @ptrCast(@alignCast(&self.payload));
+    pub fn payload_wait_to_host(self: *const @This()) __AnonStruct_b6d6207b145a3b52 {
+        const ptr: *const __AnonStruct_b6d6207b145a3b52 = @ptrCast(@alignCast(&self.payload));
         return ptr.*;
     }
     /// Recursively decrement Roc-owned payloads.
@@ -1071,13 +1075,13 @@ pub const SseStepToHost = if (@sizeOf(usize) == 4) extern struct {
 } else extern struct {
     payload: SseStepToHostPayload,
     tag: SseStepToHostTag,
-    pub fn payload_emit_to_host(self: *const @This()) __AnonStruct_f191bd32515026dd {
+    pub fn payload_emit_to_host(self: *const @This()) __AnonStruct_595acbf10ce8975b {
         return self.payload.@"emit_to_host";
     }
     pub fn payload_error_to_host(self: *const @This()) RocStr {
         return self.payload.@"error_to_host";
     }
-    pub fn payload_wait_to_host(self: *const @This()) __AnonStruct_fe0b1f6ac1e65458 {
+    pub fn payload_wait_to_host(self: *const @This()) __AnonStruct_b6d6207b145a3b52 {
         return self.payload.@"wait_to_host";
     }
     /// Recursively decrement Roc-owned payloads.
@@ -1093,14 +1097,14 @@ pub const SseStepToHost = if (@sizeOf(usize) == 4) extern struct {
 
 comptime {
     if (@sizeOf(usize) == 8) {
-        if (@sizeOf(SseStepToHost) != 48) @compileError("SseStepToHost size mismatch");
+        if (@sizeOf(SseStepToHost) != 56) @compileError("SseStepToHost size mismatch");
         if (@alignOf(SseStepToHost) != 8) @compileError("SseStepToHost alignment mismatch");
-        if (@offsetOf(SseStepToHost, "tag") != 40) @compileError("SseStepToHost tag offset mismatch");
+        if (@offsetOf(SseStepToHost, "tag") != 48) @compileError("SseStepToHost tag offset mismatch");
     }
     if (@sizeOf(usize) == 4) {
-        if (@sizeOf(SseStepToHost) != 32) @compileError("SseStepToHost size mismatch");
+        if (@sizeOf(SseStepToHost) != 40) @compileError("SseStepToHost size mismatch");
         if (@alignOf(SseStepToHost) != 8) @compileError("SseStepToHost alignment mismatch");
-        if (@offsetOf(SseStepToHost, "tag") != 24) @compileError("SseStepToHost tag offset mismatch");
+        if (@offsetOf(SseStepToHost, "tag") != 32) @compileError("SseStepToHost tag offset mismatch");
     }
 }
 
@@ -1205,6 +1209,14 @@ pub const HostPerformArgs = extern struct {
     arg1: RocStr,
 };
 
+/// Arguments for Host.schema!
+/// Roc signature: Str, Str => Str
+/// Refcounted fields are owned by the hosted function.
+pub const HostSchemaArgs = extern struct {
+    arg0: RocStr,
+    arg1: RocStr,
+};
+
 /// Arguments for Host.stream!
 /// Roc signature: Sse.Source => {}
 /// Refcounted fields are owned by the hosted function.
@@ -1221,8 +1233,8 @@ pub const HostUnhexArgs = extern struct {
 
 // Platform Type Aliases
 
-pub const SseStepToHostEmitToHost = __AnonStruct_f191bd32515026dd;
-pub const SseStepToHostWaitToHost = __AnonStruct_fe0b1f6ac1e65458;
+pub const SseStepToHostEmitToHost = __AnonStruct_595acbf10ce8975b;
+pub const SseStepToHostWaitToHost = __AnonStruct_b6d6207b145a3b52;
 pub const Respond_for_hostArg0 = __AnonStruct_a34e63d3c78e2f5f;
 pub const Respond_for_hostArg0Headers = __AnonStruct_82a96c5d55d63488;
 pub const Respond_for_host = __AnonStruct_a14cd3b7d5755441;
@@ -1266,14 +1278,14 @@ pub const SseStepToHostRelease = struct {
     }
 };
 
-pub const __AnonStruct_f191bd32515026ddRelease = struct {
-    pub fn release(value: __AnonStruct_f191bd32515026dd, roc_host: *RocHost) void {
+pub const __AnonStruct_595acbf10ce8975bRelease = struct {
+    pub fn release(value: __AnonStruct_595acbf10ce8975b, roc_host: *RocHost) void {
         value.decref(roc_host);
     }
 };
 
-pub const __AnonStruct_fe0b1f6ac1e65458Release = struct {
-    pub fn release(value: __AnonStruct_fe0b1f6ac1e65458, roc_host: *RocHost) void {
+pub const __AnonStruct_b6d6207b145a3b52Release = struct {
+    pub fn release(value: __AnonStruct_b6d6207b145a3b52, roc_host: *RocHost) void {
         value.decref(roc_host);
     }
 };
@@ -1320,9 +1332,9 @@ fn rocReleasePolicy(comptime T: type) type {
     if (T == RocStr) return RocStrRelease;
     if (T == RocErasedCallable) return RocErasedCallableRelease;
     if (T == SseStepToHost) return SseStepToHostRelease;
-    if (T == __AnonStruct_f191bd32515026dd) return __AnonStruct_f191bd32515026ddRelease;
+    if (T == __AnonStruct_595acbf10ce8975b) return __AnonStruct_595acbf10ce8975bRelease;
     if (T == RocListWith(u8, false)) return RocListSpineRelease(RocListWith(u8, false));
-    if (T == __AnonStruct_fe0b1f6ac1e65458) return __AnonStruct_fe0b1f6ac1e65458Release;
+    if (T == __AnonStruct_b6d6207b145a3b52) return __AnonStruct_b6d6207b145a3b52Release;
     if (T == __AnonStruct_a14cd3b7d5755441) return __AnonStruct_a14cd3b7d5755441Release;
     if (T == RocList(__AnonStruct_82a96c5d55d63488)) return RocListRelease(RocList(__AnonStruct_82a96c5d55d63488), __AnonStruct_82a96c5d55d63488Release);
     if (T == __AnonStruct_82a96c5d55d63488) return __AnonStruct_82a96c5d55d63488Release;
@@ -1391,6 +1403,15 @@ pub extern fn rf_roc_log(arg0: RocStr) callconv(.c) void;
 ///     arg1.decref(roc_host);
 /// The result is owned by Roc: return exactly one owned reference.
 pub extern fn rf_roc_perform(arg0: RocStr, arg1: RocStr) callconv(.c) RocStr;
+
+/// Hosted symbol for Host.schema!
+/// Roc signature: Str, Str => Str
+/// Owned arguments. Release each exactly once before returning, unless it is
+/// moved into storage or into the result:
+///     arg0.decref(roc_host);
+///     arg1.decref(roc_host);
+/// The result is owned by Roc: return exactly one owned reference.
+pub extern fn rf_roc_schema(arg0: RocStr, arg1: RocStr) callconv(.c) RocStr;
 
 /// Hosted symbol for Host.stream!
 /// Roc signature: Sse.Source => {}
