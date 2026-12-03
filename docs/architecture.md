@@ -1,6 +1,6 @@
 # How zal serves a page
 
-A zal application exports three Roc functions. `init!` creates its context, `respond!` handles a request, and `shutdown!` closes the context. The [hello app](../examples/hello/main.roc) has all three in one file.
+A zal application exports a context type and a program record with three functions. `init!` creates its context, `respond!` handles a request, and `shutdown!` closes the context. The [hello app](../examples/hello/main.roc) has all three in one file.
 
 ```mermaid
 flowchart LR
@@ -31,7 +31,7 @@ The [qualification report](qualification.md) gives hardware, workload and run ID
 
 ## Open the slides
 
-With a checkout, open `docs/architecture.html` in your browser. To keep just the presentation, save it with this command and open the resulting file. The pictures and navigation travel with it.
+Read the [ten-slide PDF](zal-slides.pdf) directly on GitHub. For presenter controls and the full design record, open `docs/architecture.html` in your browser. Choose **Present**, then **Print** to export just the slides. To keep just the presentation, save it with this command and open the resulting file. The pictures and navigation travel with it.
 
 ```sh
 curl -fL https://raw.githubusercontent.com/tzekid/zal/master/docs/architecture.html -o zal-architecture.html

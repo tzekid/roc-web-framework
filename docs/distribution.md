@@ -14,9 +14,41 @@ curl -fL "https://github.com/tzekid/zal/releases/download/v0.1.0/$archive" -o "$
   ./zal run my-app/main.roc --sdk .build/sdk
 ```
 
-Open <http://127.0.0.1:8080/> for `Hello from Roc!`. For Linux, Intel macOS and Windows, choose your archive and its adjacent `.sha256` file from the [release](https://github.com/tzekid/zal/releases/tag/v0.1.0). Save both in the same directory. Run `./zal sdk install` with that archive and destination, omitting the Apple Silicon digest above so the installer reads the adjacent checksum. On Windows choose the x64 zip archive and invoke `python zal` from an x64 Visual Studio Native Tools prompt.
+Open <http://127.0.0.1:8080/> for `Hello from Roc!`.
 
 The v0.1.0 SDK includes the Roc platform from that release. Use the source build for later additions such as `Url.query_param_from_target`. To pin the CLI to the same release, follow the [checkout-free recipe](#use-the-v010-cli-without-a-git-checkout).
+
+### Choose a target
+
+| SDK target | Use on | Release qualification |
+| --- | --- | --- |
+| `arm64mac` | Apple Silicon macOS | Native macOS build and installed-app run |
+| `x64mac` | Intel macOS | Native Intel macOS build and installed-app run |
+| `x64musl` | x86-64 Linux, static musl | Static linkage and installed-app run |
+| `x64v1musl` | Baseline x86-64 Linux, static musl | Installed app and masked-CPU Linux VM |
+| `arm64musl` | ARM64 Linux, static musl | Native ARM64 build and installed-app run |
+| `x64glibc` | x86-64 Linux, glibc 2.39+ | Native Linux build and installed-app run |
+| `arm64glibc` | ARM64 Linux, glibc 2.39+ | Native ARM64 build and installed-app run |
+| `x64win` | 64-bit Windows | Native MSVC link and installed-app run |
+
+Download the archive for your machine and its adjacent `.sha256` file from the [release](https://github.com/tzekid/zal/releases/tag/v0.1.0). Save both in the checkout. The installer reads the checksum from the file next to the archive.
+
+For example, on x86-64 Linux, use the baseline static SDK:
+
+```sh
+./zal sdk install roc-web-sdk-0.1.0-x64v1musl.tar.gz --dest .build/sdk
+./zal new hello --sdk .build/sdk
+./zal run hello/main.roc --sdk .build/sdk
+```
+
+For Intel macOS, substitute the `x64mac` archive. On Windows, run these commands from an x64 Visual Studio Native Tools prompt:
+
+```bat
+python zal sdk install roc-web-sdk-0.1.0-x64win.zip --dest .build/sdk
+python zal new hello --sdk .build/sdk
+python zal build hello/main.roc --sdk .build/sdk -o hello-server.exe
+.\hello-server.exe
+```
 
 ## Components
 
@@ -89,17 +121,6 @@ Packagers and installers both enforce strict hygiene and reject any bundle conta
 ---
 
 ## Target Matrix & Qualification Rules
-
-| SDK target | Use on | Release qualification |
-| --- | --- | --- |
-| `arm64mac` | Apple Silicon macOS | Native macOS build and installed-app run |
-| `x64mac` | Intel macOS | Native Intel macOS build and installed-app run |
-| `x64musl` | x86-64 Linux, static musl | Static linkage and installed-app run |
-| `x64v1musl` | Baseline x86-64 Linux, static musl | Installed app and masked-CPU Linux VM |
-| `arm64musl` | ARM64 Linux, static musl | Native ARM64 build and installed-app run |
-| `x64glibc` | x86-64 Linux, glibc 2.39+ | Native Linux build and installed-app run |
-| `arm64glibc` | ARM64 Linux, glibc 2.39+ | Native ARM64 build and installed-app run |
-| `x64win` | 64-bit Windows | Native MSVC link and installed-app run |
 
 Every object file (`roc-host`, `native/objects/*`) and **every object member inside every static archive** (`native/libs/*`) is inspected in pure Python:
 - Must match the target's exact binary format (`macho64`, `elf64`, or `coff`) and CPU architecture (`arm64` or `x86_64`).

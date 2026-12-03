@@ -1,6 +1,6 @@
 # Roadmap
 
-Three proposals came out of building the Origami course against a released SDK. They are ordered by the work they would save on a new app. None requires a change to the Roc request handler.
+Three proposals came out of building the Origami course against a released SDK. They are ordered by the work they would save on a new app.
 
 ## 1. Tell the developer which SDK the app will use
 

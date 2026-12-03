@@ -2,7 +2,7 @@
 
 zal is a web framework for [Roc](https://www.roc-lang.org/). Write a handler in Roc and ship one native executable. The Zig host handles HTTP and SQLite. A handler can return plain text, HTML, or an event stream.
 
-[Run your first app](#run-your-first-app) · [Examples](#built-with-zal) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md)
+[Run your first app](#run-your-first-app) · [Examples](#built-with-zal) · [Slides](docs/zal-slides.pdf) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md)
 
 ```roc
 respond! = |request, greeting| Ok(
@@ -18,20 +18,42 @@ This is the handler in the [starter app](examples/hello/main.roc). The host pass
 
 ## Run your first app
 
-For a first app, the [prebuilt SDK](docs/distribution.md#start-with-the-released-sdk) skips the native library build. It includes the v0.1.0 platform.
-
-To use the current platform, [install the pinned compilers](docs/running.md#install-the-compilers) (Roc 0.1.0 and Zig 0.17.1). You also need Python 3.12 or later, Git, curl, CMake 3.22 or later, Perl, a C/C++ toolchain and Make (NMake on Windows).
+Clone zal and enter the checkout.
 
 ```sh
 git clone https://github.com/tzekid/zal.git
 cd zal
-./zal new hello
-./zal run hello/main.roc
 ```
 
-Open <http://127.0.0.1:8080/>. You should see `Hello from Roc!`. The first source build downloads and compiles the locked native dependencies. On Windows, run `python zal` in an x64 Visual Studio Native Tools prompt in place of `./zal`.
+The CLI needs Python 3.12 or later, Roc 0.1.0 and Zig 0.17.1. [Install the pinned compilers](docs/running.md#install-the-compilers) if you need them.
 
-For live reload during source development, run `./zal dev hello/main.roc`. To build the executable for deployment, run `./zal build hello/main.roc -o hello-server`. The current checkout provides the `zal` command. The published v0.1.0 source uses `web`, which also works in this checkout. The [release guide](docs/distribution.md#use-the-v010-cli-without-a-git-checkout) pairs that CLI with its SDK and verifies both downloads.
+**With a prebuilt SDK.** On Apple Silicon with the Xcode command-line tools, these commands download the v0.1.0 SDK, verify its digest and start the app. For Linux, Intel macOS or Windows, [choose your target](docs/distribution.md#choose-a-target). On Windows, use `python zal` in an x64 Visual Studio Native Tools prompt.
+
+```sh
+archive=roc-web-sdk-0.1.0-arm64mac.tar.gz
+curl -fL "https://github.com/tzekid/zal/releases/download/v0.1.0/$archive" -o "$archive" &&
+  ./zal sdk install "$archive" --sha256 7dbedf62d6e262799e901a285cbb591ad81e28ff0de72a760b73a70e5b5ca7c0 --dest .build/sdk &&
+  ./zal new hello --sdk .build/sdk &&
+  ./zal run hello/main.roc --sdk .build/sdk
+```
+
+Open <http://127.0.0.1:8080/>. The response is `Hello from Roc!`. To keep the executable, run `./zal build hello/main.roc --sdk .build/sdk -o hello-server`.
+
+<details>
+<summary>Build the current platform from source</summary>
+
+Use this path for newer platform functions or live reload. Install Git, curl, CMake 3.22 or later, Perl, a C/C++ toolchain and Make (NMake on Windows). From the checkout, run:
+
+```sh
+./zal new source-app
+./zal run source-app/main.roc
+```
+
+The first build downloads and compiles the locked native libraries. For live reload, run `./zal dev source-app/main.roc`.
+
+</details>
+
+The current checkout provides `zal`. The original v0.1.0 CLI was called `web`, and that command still works. [Build with the pinned v0.1.0 CLI](docs/distribution.md#use-the-v010-cli-without-a-git-checkout).
 
 ## Built with zal
 
