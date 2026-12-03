@@ -14,6 +14,8 @@ gh release download v0.1.0 -p '*-arm64mac.tar.gz*' -D .build/downloads
 ROC_WEB_PORT=8080 ./my-server
 ```
 
+For builds without a Git checkout, [pin the v0.1.0 CLI alongside the SDK](docs/distribution.md#use-the-v010-cli-without-a-git-checkout).
+
 To [build a static Linux executable on macOS or Linux](docs/distribution.md#build-a-linux-executable-from-macos-or-linux), install the deployment target's musl SDK and pass its directory to `./web build --sdk`. The [distribution guide](docs/distribution.md) lists all eight SDK targets and required toolchains. The [offline presentation](docs/architecture.html) contains the architecture decisions, implementation plan and release measurements.
 
 ## Build the native host from source

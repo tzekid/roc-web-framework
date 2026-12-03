@@ -95,6 +95,34 @@ Every object file (`roc-host`, `native/objects/*`) and **every object member ins
 
 ## CLI Reference
 
+### Use the v0.1.0 CLI without a Git checkout
+
+The release commit's source archive includes `web` and its route and view generators. In a fresh directory, download the pinned commit and verify the uncompressed tar before extracting it. This SHA-256 matches `git archive` of the release commit with GitHub's directory prefix.
+
+```sh
+cli_rev=0a42e22202cb426728f8c4f8b3fbc1bcdb11cf05
+cli_sha256=808b64a1a7bf5667984cd4d11bfdcefa4d08420e8816df4f53ad60201fa58daa
+curl -fL "https://codeload.github.com/tzekid/roc-web-framework/tar.gz/$cli_rev" -o framework.tar.gz &&
+  gzip -dc framework.tar.gz > framework.tar &&
+  printf '%s  framework.tar\n' "$cli_sha256" | shasum -a 256 -c - &&
+  tar -xf framework.tar
+```
+
+On Linux, `sha256sum -c -` can replace `shasum -a 256 -c -`. Save the verified archive alongside the SDK for offline builds.
+
+On Apple Silicon, install Roc 0.1.0, Zig 0.17.1, Python 3.12 or newer and the Xcode command-line tools. Download the [arm64mac SDK archive](https://github.com/tzekid/roc-web-framework/releases/download/v0.1.0/roc-web-sdk-0.1.0-arm64mac.tar.gz) into the same directory. The installer checks the SDK against its own release digest.
+
+```sh
+web="$PWD/roc-web-framework-$cli_rev/web"
+sdk_sha256=7dbedf62d6e262799e901a285cbb591ad81e28ff0de72a760b73a70e5b5ca7c0
+"$web" sdk install roc-web-sdk-0.1.0-arm64mac.tar.gz --sha256 "$sdk_sha256" --dest sdk &&
+  "$web" new my-app --sdk sdk &&
+  "$web" check my-app/main.roc &&
+  "$web" build my-app/main.roc --sdk sdk -o server
+```
+
+These v0.1.0 commands build for the host machine. The Linux cross-build and `web check --sdk` instructions below require the newer framework CLI. For a platform helper added after v0.1.0, use an SDK built from a revision that includes it.
+
 ### Packaging (`tools/package_sdk.py`)
 
 ```bash
