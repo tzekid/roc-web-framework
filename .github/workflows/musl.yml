@@ -35,7 +35,7 @@ jobs:
             apk add --no-cache build-base cmake perl linux-headers curl pkgconf python3 binutils
             python3 tools/toolchain.py /tmp/compilers > /tmp/paths
             while IFS= read -r dir; do export PATH="$dir:$PATH"; done < /tmp/paths
-            python3 web build examples/hello/main.roc --static $RF_TARGET_OPTIONS -o .build/hello-static
+            python3 zal build examples/hello/main.roc --static $RF_TARGET_OPTIONS -o .build/hello-static
             if readelf -l .build/hello-static | grep -q INTERP; then exit 1; fi
             if readelf -d .build/hello-static | grep -q NEEDED; then exit 1; fi
             python3 tests/http_app.py .build/hello-static

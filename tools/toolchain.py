@@ -17,6 +17,7 @@ def install(cache):
     cpu = {"arm64":"arm64", "aarch64":"arm64", "x86_64":"x64", "amd64":"x64"}[platform.machine().lower()]
     key = cpu + {"Windows":"win","Linux":"linux","Darwin":"mac"}[platform.system()]
     specs = json.loads((ROOT / "vendor/toolchains.json").read_text())[key]
+    cache = cache.resolve()
     cache.mkdir(parents=True, exist_ok=True)
     for name, (url, digest) in specs.items():
         dest = cache / digest

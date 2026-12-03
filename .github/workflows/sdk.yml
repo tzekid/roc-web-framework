@@ -79,8 +79,8 @@ jobs:
         if: matrix.target == 'x64v1musl'
         shell: bash
         run: |
-          python web sdk install "$RUNNER_TEMP"/sdk-dist/*.tar.gz --target x64v1musl --dest "$RUNNER_TEMP/baseline-sdk"
-          python web build examples/hello/main.roc --sdk "$RUNNER_TEMP/baseline-sdk" -o .build/hello-static
+          python zal sdk install "$RUNNER_TEMP"/sdk-dist/*.tar.gz --target x64v1musl --dest "$RUNNER_TEMP/baseline-sdk"
+          python zal build examples/hello/main.roc --sdk "$RUNNER_TEMP/baseline-sdk" -o .build/hello-static
           tests/baseline/guest.sh
 
       - name: Stage SDK archive and checksum as CI artifact

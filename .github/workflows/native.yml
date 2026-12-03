@@ -26,7 +26,7 @@ jobs:
       - name: Install pinned compilers
         run: python tools/toolchain.py "${{ runner.temp }}/roc-web-tools"
       - name: Build application with locked sources
-        run: python web build examples/approvals/main.roc -o ".build/approvals${{ runner.os == 'Windows' && '.exe' || '' }}"
+        run: python zal build examples/approvals/main.roc -o ".build/approvals${{ runner.os == 'Windows' && '.exe' || '' }}"
       - name: Exercise the compiled application
         run: python tests/approvals.py ".build/approvals${{ runner.os == 'Windows' && '.exe' || '' }}"
       - name: Exercise multiplexed HTTP/2 and TLS from an independent client

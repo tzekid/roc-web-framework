@@ -37,7 +37,7 @@ def main(args):
     def app(name, source):
         exe = build / (name + (".exe" if os.name == "nt" else ""))
         command(
-            "build " + name, sys.executable, "web", "build", source, "-o", exe, *options
+            "build " + name, sys.executable, "zal", "build", source, "-o", exe, *options
         )
         return exe
 

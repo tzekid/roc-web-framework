@@ -407,6 +407,23 @@ class HygieneAndQualificationUnitTests(unittest.TestCase):
         self.assertFalse(sdk_lib.host_can_execute_target(foreign))
 
 
+class CliEntrypointTests(unittest.TestCase):
+    def test_public_and_legacy_launchers(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            project = pathlib.Path(name)
+            for launcher in ("zal", "web"):
+                prefix = [sys.executable, str(ROOT / launcher)]
+                with self.subTest(launcher=launcher):
+                    help_result = run_cmd(prefix + ["--help"], cwd=project)
+                    self.assertEqual(help_result.returncode, 0, help_result.stderr)
+                    self.assertIn(f"usage: {launcher} ", help_result.stdout)
+                    self.assertIn("with zal", help_result.stdout)
+                    app = project / launcher
+                    new = run_cmd(prefix + ["new", str(app)], cwd=project)
+                    self.assertEqual(new.returncode, 0, new.stderr)
+                    self.assertTrue((app / "main.roc").is_file())
+
+
 class MuslConsumerTests(unittest.TestCase):
     def test_foreign_target_refusals(self) -> None:
         app = ROOT / "examples/hello/main.roc"

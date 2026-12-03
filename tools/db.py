@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Build-time checked SQLite migration ledger, upgrade rehearsal, and typed Roc 0.1.0
-SQL code generator for the Roc web framework.
+SQL code generator for zal.
 
 Zero third-party dependencies — Python standard library + native sqlite3 only.
 """
