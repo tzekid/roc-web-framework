@@ -794,16 +794,32 @@ serialize = |url, include_fragment| {
 
 first_query_value : Str, Str -> Try(Str, [NotFound])
 first_query_value = |query, name| {
-	if query.is_empty() {
-		return Err(NotFound)
+	bytes = query.to_utf8()
+	length = bytes.len()
+	var $at = 0
+	while $at < length {
+		key_start = $at
+		while $at < length and get_or_zero(bytes, $at) != '=' and get_or_zero(bytes, $at) != '&' {
+			$at = $at + 1
+		}
+		key_end = $at
+		if $at < length and get_or_zero(bytes, $at) == '=' {
+			$at = $at + 1
+		}
+		value_start = $at
+		while $at < length and get_or_zero(bytes, $at) != '&' {
+			$at = $at + 1
+		}
+		if $at > key_start {
+			key = Str.from_utf8_lossy(bytes.sublist({ start: key_start, len: key_end - key_start }))
+			if form_decode(key) == name {
+				value = Str.from_utf8_lossy(bytes.sublist({ start: value_start, len: $at - value_start }))
+				return Ok(form_decode(value))
+			}
+		}
+		$at = $at + 1
 	}
-	{ before: field, after: rest } = query.split_first("&").ok_or({ before: query, after: "" })
-	{ before: key, after: value } = field.split_first("=").ok_or({ before: field, after: "" })
-	if !field.is_empty() and form_decode(key) == name {
-		Ok(form_decode(value))
-	} else {
-		first_query_value(rest, name)
-	}
+	Err(NotFound)
 }
 
 percent_encode : Str -> Str

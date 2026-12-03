@@ -266,8 +266,9 @@ The generated module has zero external dependencies and exposes:
 
 ### Reading query fields
 
-Import `pf.Url` to read a field from `request.target`. For example, a guide
-page can link back to the step that opened it.
+Import `pf.Url` to read a field from `request.target`. The published v0.1.0
+SDK predates this helper. Use the current source platform or an SDK built
+from it. For example, a guide page can link back to the step that opened it.
 
 ```roc
 link = Routes.href_with_query(Guide, [{ key: "from", value: "cup.4" }])
@@ -276,6 +277,7 @@ origin = Url.query_param_from_target(request.target, "from").ok_or("")
 
 `Url.query_param_from_target` returns `Ok(value)` for the first matching name and
 `Err(NotFound)` for an absent name. Both `?from` and `?from=` give `Ok("")`.
+The example uses `.ok_or("")` because the guide treats missing and empty alike.
 Names and values use form decoding. A raw `+` means a space, `%2B` means a plus,
 malformed percent escapes stay literal, and invalid UTF-8 becomes `�`. The lookup
 ignores empty fields between ampersands and stops at a literal `#`.

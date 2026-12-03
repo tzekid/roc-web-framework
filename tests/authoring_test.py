@@ -526,8 +526,10 @@ class RoutesToolTests(unittest.TestCase):
             self.assertEqual(payload["module"], "AppRoutes")
 
             # Verify runtime matching, specificity, inverse links, percent-coding, 404 & 405
+            shutil.copyfile(ROOT / "platform" / "Url.roc", p / "Url.roc")
             (p / "CheckRoutes.roc").write_text(
                 r'''import AppRoutes
+import Url
 
 expect AppRoutes.match_request("GET", "/") == Matched(Root)
 expect AppRoutes.match_request("GET", "/dishes/new") == Matched(DishNew)
@@ -554,6 +556,11 @@ r_wc = DocsFiles({ rest: "sub dir/file.txt" })
 expect AppRoutes.match_request(AppRoutes.method_of(r_wc), AppRoutes.href(r_wc)) == Matched(r_wc)
 expect AppRoutes.dish_show_path({ id: 99, extra: "ok" }) == "/dishes/99"
 expect AppRoutes.href_with_query(Root, [{ key: "q", value: "a b&c" }]) == "/?q=a%20b%26c"
+expect {
+	target = AppRoutes.href_with_query(DishShow({ id: 2 }), [{ key: "return to", value: "/café?q=a+b&n=1#top" }])
+	AppRoutes.match_request("GET", target) == Matched(DishShow({ id: 2 })) and
+		Url.query_param_from_target(target, "return to") == Ok("/café?q=a+b&n=1#top")
+}
 expect AppRoutes.allow_header(["GET", "PUT"]) == "GET, PUT"
 expect AppRoutes.method_not_allowed_headers(["GET", "PUT"]) == [
 	{ name: "allow", value: "GET, PUT" },
