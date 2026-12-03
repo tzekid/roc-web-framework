@@ -1,6 +1,6 @@
 # ![zal](docs/assets/zal.svg)
 
-zal is a web framework for [Roc](https://www.roc-lang.org/). Write a handler in Roc and ship one native executable. The Zig host handles HTTP and SQLite. A handler can return plain text, HTML, or an event stream.
+zal is a web framework for [Roc](https://www.roc-lang.org/). Its build turns route definitions and HTML templates into Roc modules. A Zig host runs your handlers, with C libraries for HTTP and SQLite. You deploy one native executable.
 
 [Run your first app](#run-your-first-app) · [Examples](#built-with-zal) · [Slides](docs/zal-slides.pdf) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md)
 
