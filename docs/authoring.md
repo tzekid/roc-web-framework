@@ -264,6 +264,22 @@ The generated module has zero external dependencies and exposes:
 | `method_not_allowed_headers` | `List(Str) -> List({ name : Str, value : Str })` | Standard `allow` + `content-type` headers for `Web.reply(405, Routes.method_not_allowed_headers(allowed), Str.to_utf8("Method not allowed"))`. |
 | `encode_segment` / `decode_segment` | `Str -> Str` / `Str -> Try(Str, [BadEncoding])` | RFC 3986 path segment percent-coding helpers. |
 
+### Reading query fields
+
+Import `pf.Url` to read a field from `request.target`. For example, a guide
+page can link back to the step that opened it.
+
+```roc
+link = Routes.href_with_query(Guide, [{ key: "from", value: "cup.4" }])
+origin = Url.query_param_from_target(request.target, "from").ok_or("")
+```
+
+`Url.query_param_from_target` returns `Ok(value)` for the first matching name and
+`Err(NotFound)` for an absent name. Both `?from` and `?from=` give `Ok("")`.
+Names and values use form decoding. A raw `+` means a space, `%2B` means a plus,
+malformed percent escapes stay literal, and invalid UTF-8 becomes `�`. The lookup
+ignores empty fields between ampersands and stops at a literal `#`.
+
 ### CLI Interface (`tools/routes.py`)
 
 ```bash

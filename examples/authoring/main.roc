@@ -1,6 +1,7 @@
 app [Context, program] { pf: platform "../../platform/main.roc" }
 
 import pf.Html
+import pf.Url
 import pf.Web
 import generated/About
 import generated/DishDetail
@@ -126,6 +127,11 @@ header_of = |resp, name|
 	}
 
 # End-to-end pure handler expectations
+expect {
+	target = Routes.href_with_query(DishShow({ id: 2 }), [{ key: "return to", value: "/café?q=a+b&n=1#top" }])
+	Routes.match_request("GET", target) == Matched(DishShow({ id: 2 })) and
+		Url.query_param_from_target(target, "return to") == Ok("/café?q=a+b&n=1#top")
+}
 expect status_of(route_response("GET", "/", sample_context)) == 200
 expect Str.contains(body_str(route_response("GET", "/", sample_context)), "<h1>Daily Kitchen &lt;Specials&gt;</h1>") == Bool.True
 expect Str.contains(body_str(route_response("GET", "/", sample_context)), "<strong>Fresh today &amp; local</strong>") == Bool.True

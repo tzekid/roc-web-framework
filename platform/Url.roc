@@ -227,6 +227,21 @@ Url :: {
 				)
 		}
 
+	## Look up the first form-decoded field named `name` in a request target.
+	## Pass an origin-form target such as "/guide?from=cup.4". Ignore fragments
+	## and empty fields between ampersands. A bare name or "name=" returns Ok("").
+	## Plus means space, malformed percent escapes stay literal, and invalid
+	## UTF-8 bytes decode to the replacement character.
+	query_param_from_target : Str, Str -> Try(Str, [NotFound])
+	query_param_from_target = |target, name| {
+		before_fragment = match target.split_first("#") {
+			Ok({ before, .. }) => before
+			Err(_) => target
+		}
+		{ after, .. } = before_fragment.split_first("?")?
+		first_query_value(after, name)
+	}
+
 	## Replace or remove the query.
 	##
 	## Some("") produces a present empty query. The supplied query may contain
@@ -777,6 +792,20 @@ serialize = |url, include_fragment| {
 
 # Percent encoding and application/x-www-form-urlencoded query handling.
 
+first_query_value : Str, Str -> Try(Str, [NotFound])
+first_query_value = |query, name| {
+	if query.is_empty() {
+		return Err(NotFound)
+	}
+	{ before: field, after: rest } = query.split_first("&").ok_or({ before: query, after: "" })
+	{ before: key, after: value } = field.split_first("=").ok_or({ before: field, after: "" })
+	if !field.is_empty() and form_decode(key) == name {
+		Ok(form_decode(value))
+	} else {
+		first_query_value(rest, name)
+	}
+}
+
 percent_encode : Str -> Str
 percent_encode = |input|
 	Str.from_utf8_lossy(
@@ -808,7 +837,12 @@ form_encode = |input|
 	)
 
 form_decode : Str -> Str
-form_decode = |input| Str.from_utf8_lossy(form_decode_help(Str.to_utf8(input), 0, []))
+form_decode = |input|
+	if input.contains("%") or input.contains("+") {
+		Str.from_utf8_lossy(form_decode_help(Str.to_utf8(input), 0, []))
+	} else {
+		input
+	}
 
 form_decode_help : List(U8), U64, List(U8) -> List(U8)
 form_decode_help = |bytes, index, out| {
@@ -1324,6 +1358,23 @@ expect
 		Ok(url) => Url.query_pairs(url) == []
 		Err(_) => False
 	}
+
+## An absent field, a bare field, and an explicitly empty field.
+expect Url.query_param_from_target("/guide", "from") == Err(NotFound)
+expect Url.query_param_from_target("/guide?", "") == Err(NotFound)
+expect Url.query_param_from_target("/guide?from_here=x&&", "from") == Err(NotFound)
+expect Url.query_param_from_target("/guide?from&from=later", "from") == Ok("")
+expect Url.query_param_from_target("/guide?from=", "from") == Ok("")
+expect Url.query_param_from_target("/guide?&&=named&", "") == Ok("named")
+
+## Decode after splitting. Only the first matching field, before the fragment, counts.
+expect Url.query_param_from_target("/guide?fr%6Fm=cup%2E4&from=cup.1#fold", "from") == Ok("cup.4")
+expect Url.query_param_from_target("/guide?a%26b=x%26y=z?%23#heading", "a&b") == Ok("x&y=z?#")
+expect Url.query_param_from_target("/guide?a=b&a%3Db=c", "a=b") == Ok("c")
+expect Url.query_param_from_target("/guide#fold?from=cup.4", "from") == Err(NotFound)
+expect Url.query_param_from_target("/guide?a+b=%C3%A9+%2B", "a b") == Ok("é +")
+expect Url.query_param_from_target("/guide?x=%zz%2%41%", "x") == Ok("%zz%2A%")
+expect Url.query_param_from_target("/guide?x=%FF", "x") == Ok("�")
 
 ## Appending path segments preserves the existing query and fragment.
 expect
