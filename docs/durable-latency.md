@@ -2,7 +2,7 @@
 
 ## Final matched results
 
-The shipping runtime at `48fe7ef` completed all 32 candidate attempts across the two workloads. Both binaries used SQLite WAL with synchronous set to FULL. Each number below is a per-run p99. Medians summarize complete attempts. [All 64 final receipts](../bench/results/durable-tail-final.json) · [Linux run and raw traces](https://github.com/tzekid/roc-web-framework/actions/runs/46764072605)
+The shipping runtime at `48fe7ef` completed all 32 candidate attempts across the two workloads. Both binaries used SQLite WAL with synchronous set to FULL. Each number below is a per-run p99. Medians summarize complete attempts. [All 64 final receipts](../bench/results/durable-tail-final.json) · [Linux run and raw traces](https://github.com/tzekid/zal/actions/runs/46764072605)
 
 - **Approval requests, 25 ms target.** The candidate passed 16/16, with a median of 1.66 ms and a range of 1.57 to 13.50 ms. v0.1.0 passed 12/16. Its complete trials had a 1.64 ms median. Four other attempts returned 708 HTTP errors between them. On the 12 pairs that both binaries completed, the median difference was just 0.003 ms. Under load the improvement was finishing the requests and keeping reads moving. Candidate read p99 stayed at or below 1.52 ms in all 16 runs. Write-only p99 reached 238.65 ms on the slowest run.
 - **Analytics delivery, 50 ms target.** The candidate passed 14/16 with a median of 37.52 ms and a range of 25.30 to 82.94 ms. v0.1.0 passed 5/16 with a 51.38 ms median and a range of 30.19 to 110.05 ms. Delivery was faster in 15 of 16 pairs, with a 13.93 ms median paired reduction. Every candidate run stored all 150,000 logical rows and delivered 1.8 million revision receipts to 2,000 subscribers with no errors, missing revisions, or duplicates. The four candidate comparisons without a sync tracer passed 3/4 for delivery and 4/4 for approvals.
@@ -18,7 +18,7 @@ At 500 requests/s, overall approval p99 moved from 1.61 to 70.45 ms on a repeat 
 
 A subsequent comparison caught the same pattern on a busy Linux VM. In two v0.1.0 trials the writer spent 8.54 of 8.71 seconds and 3.80 of 3.96 seconds inside WAL sync calls. The longest sync took 686 ms. In each trial all 16 slowest HTTP requests overlapped at least 25 ms of writer sync time. This establishes a mechanism for the original tail. The physical cause inside the hosted storage system is unknown. SQLite allows readers to continue on a committed WAL snapshot while the writer syncs. The application worker pool prevented those reads from starting. [Pilot measurements](../bench/results/durable-tail-pilot.json) · [SQLite WAL concurrency and syncs](https://www.sqlite.org/wal.html#performance_considerations)
 
-Analytics delivery recorded 51.97 ms p99 on the first release run and 30.73 ms on the repeat. Its clock starts when the application gets its durable command result. In the slower run, the server dispatched 1.62 million producer pulls and recorded more than 520,000 immediate revision wakes. Many pulls returned to the same stream just to register its next wait. Even a shared cache hit crossed the host boundary with JSON for each subscriber. With 2,000 subscribers those operations took time after a write was already durable. The first fix reduced median pulls per emitted update frame from 1.62 to 1.01. Delivery improved in all 11 pilot pairs in which both binaries completed the workload. [Original receipts](../bench/results/v0.1.0-linux.json) · [Pilot run](https://github.com/tzekid/roc-web-framework/actions/runs/46754984789)
+Analytics delivery recorded 51.97 ms p99 on the first release run and 30.73 ms on the repeat. Its clock starts when the application gets its durable command result. In the slower run, the server dispatched 1.62 million producer pulls and recorded more than 520,000 immediate revision wakes. Many pulls returned to the same stream just to register its next wait. Even a shared cache hit crossed the host boundary with JSON for each subscriber. With 2,000 subscribers those operations took time after a write was already durable. The first fix reduced median pulls per emitted update frame from 1.62 to 1.01. Delivery improved in all 11 pilot pairs in which both binaries completed the workload. [Original receipts](../bench/results/v0.1.0-linux.json) · [Pilot run](https://github.com/tzekid/zal/actions/runs/46754984789)
 
 ## Holding disk speed constant
 
@@ -39,7 +39,7 @@ Build the macOS observer with `cc -O2 -dynamiclib bench/tails/slow_wal_macos.c -
 
 ## What the second comparison uncovered
 
-The first version with shared commits and typed feed hits completed all 16 approval runs. Thirteen met 25 ms. The release completed 12 and met the target in 11. Analytics delivery met 50 ms in 15 of 16 candidate attempts, compared with 3 of 16 release attempts. All 13 pairs in which both binaries finished favored the candidate for delivery, with a median paired reduction of 24.63 ms. Median server CPU per emitted update frame fell from 33.44 to 13.56 microseconds across complete runs. [All 64 attempts](../bench/results/durable-tail-grouped.json) · [Hosted run](https://github.com/tzekid/roc-web-framework/actions/runs/46761857788)
+The first version with shared commits and typed feed hits completed all 16 approval runs. Thirteen met 25 ms. The release completed 12 and met the target in 11. Analytics delivery met 50 ms in 15 of 16 candidate attempts, compared with 3 of 16 release attempts. All 13 pairs in which both binaries finished favored the candidate for delivery, with a median paired reduction of 24.63 ms. Median server CPU per emitted update frame fell from 33.44 to 13.56 microseconds across complete runs. [All 64 attempts](../bench/results/durable-tail-grouped.json) · [Hosted run](https://github.com/tzekid/zal/actions/runs/46761857788)
 
 The failed candidate analytics run had a 460 ms writer WAL sync, an ingest queue high-water mark of 16 and a longest ingest wait of 436 ms. Two ingests hit the lane cap and one request hit the transport job cap. The 2,000 subscribers received all 897 accepted revisions, totaling 1,794,000 receipts. The workload required 1,800,000. The three missing writes and the 145.35 ms delivery p99 both count against that attempt. The trace also recorded a 483 ms checkpoint-thread sync in that run.
 
@@ -62,6 +62,6 @@ Run the Paired FULL durability workloads workflow on the source revision under t
 ```sh
 gh run download "$RUN_ID" --pattern 'receipts-*' --dir .build/paired-results
 python3 bench/tails/analyze.py .build/paired-results --pairs 4 \
-  --run "https://github.com/tzekid/roc-web-framework/actions/runs/$RUN_ID" \
+  --run "https://github.com/tzekid/zal/actions/runs/$RUN_ID" \
   --candidate "$CANDIDATE_SHA" --output .build/paired-results.json
 ```

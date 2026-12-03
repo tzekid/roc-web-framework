@@ -2,7 +2,7 @@
 
 `tools/db.py` checks SQL migrations and annotated named queries against a live SQLite database at build time (`EXPLAIN` + rolled-back `SAVEPOINT`) and generates a strongly typed Roc 0.1.0 module backed by `platform/Db.roc`.
 
-When an application uses `./web build`, `tools/project.py` automatically invokes `tools/db.py generate` for each query file in `db/` alongside `db/migrations/` (or `db/schema.sql`), emitting `generated/<ModuleName>.roc`.
+When an application uses `./zal build`, `tools/project.py` automatically invokes `tools/db.py generate` for each query file in `db/` alongside `db/migrations/` (or `db/schema.sql`), emitting `generated/<ModuleName>.roc`.
 
 ---
 

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="180" viewBox="0 0 900 180" role="img" aria-labelledby="title">
+  <title id="title">zal</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      .paper { fill: #171918; }
+      .ink { fill: #f6f3eb; }
+      .outline { stroke: #f6f3eb; }
+      .fold { fill: #ef785d; }
+    }
+  </style>
+  <rect width="900" height="180" class="paper" fill="#f6f3eb"/>
+
+  <!-- Hand-drawn wordmark. The diagonal cuts share the angle of the paper folds. -->
+  <g class="ink" fill="#20211d" transform="translate(36 18)">
+    <path d="M12 43H110L103 62L51 105H94L85 127H0L7 108L59 65H3Z"/>
+    <path fill-rule="evenodd" d="M169 43H195L176 103Q174 111 183 111H188L182 127H168Q152 127 148 116Q135 130 117 130Q89 130 90 104Q90 83 105 63Q122 41 145 41Q159 41 166 53ZM146 61Q135 61 126 75Q117 88 117 100Q117 109 126 109Q138 109 147 96Q155 85 159 69Q155 61 146 61Z"/>
+    <path d="M217 10L249 1L217 101Q214 111 224 111H234L227 127H207Q180 127 189 101Z"/>
+  </g>
+
+  <!-- A rendered page, its reverse, and the face revealed by unfolding it. -->
+  <g class="outline" stroke="#20211d" stroke-width="3.5" stroke-linejoin="round">
+    <path d="M630 120L668 48L710 69L672 141Z" class="fold" fill="#bc3d26"/>
+    <path d="M672 141L710 69L849 52L811 124Z" class="paper" fill="#f6f3eb"/>
+    <path d="M509 134L547 62L668 48L630 120Z" class="paper" fill="#f6f3eb"/>
+  </g>
+  <g class="ink" fill="#20211d">
+    <path d="M553 73L635 63L630 72L548 82Z"/>
+    <path d="M542 94L632 83L630 87L540 98ZM536 105L601 97L599 101L534 109Z"/>
+    <path d="M719 80L807 69L804 74L716 85ZM712 93L814 81L811 86L709 98ZM706 106L770 98L767 103L703 111Z"/>
+  </g>
+</svg>

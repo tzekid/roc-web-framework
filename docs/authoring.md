@@ -372,9 +372,9 @@ python3 tools/dev.py run \
 
 ## 5. Root CLI & Generation-ABI Integration Contract
 
-The root `./web` CLI and in-process native generation reloader (`tools/hot.py`) can integrate authoring generation directly while `tools/dev.py` remains an authoring/diagnostics and last-good read-only build supervisor:
+The root `./zal` CLI and in-process native generation reloader (`tools/hot.py`) can integrate authoring generation directly while `tools/dev.py` remains an authoring/diagnostics and last-good read-only build supervisor:
 
-1. **Direct Python hook inside `./web build` and `tools/hot.py` (`generate()` callback)**:
+1. **Direct Python hook inside `./zal build` and `tools/hot.py` (`generate()` callback)**:
    ```python
    from pathlib import Path
    from tools import routes as routes_tool
@@ -459,7 +459,7 @@ For each opt-in template (e.g., `views/Board.html`), `tools/views.py` emits:
 
 - **No text search-and-replace**: The native bytecode VM (`native/views.c`) executes uniquely indexed `OP_LITERAL(lit_idx)` instructions directly alongside typed dynamic slots. Static markup updates can never alter or corrupt rendered user strings even when user data matches old markup literals.
 - **Preserved escaping and nesting**: `OP_SLOT_TEXT` performs UTF-8-preserving HTML escaping (`&`, `<`, `>`, `"`, `'`), while `OP_SLOT_HTML` emits already-escaped `Html` fragments or explicit `{{{ raw }}}` values without double-escaping. Loops, conditionals, record scopes, and standalone fragments execute with bounded stack depth, step count, and output byte caps.
-- **Development-only atomic sidecars**: Reading sidecars from `ROC_WEB_VIEW_DEV_DIR` is strictly gated on `-DRF_DEV_HOST` (enabled only in `./web dev`). Production binaries (`./web build` / `./web run`) ignore `ROC_WEB_VIEW_DEV_DIR` completely and always execute embedded compiled defaults.
+- **Development-only atomic sidecars**: Reading sidecars from `ROC_WEB_VIEW_DEV_DIR` is strictly gated on `-DRF_DEV_HOST` (enabled only in `./zal dev`). Production binaries (`./zal build` / `./zal run`) ignore `ROC_WEB_VIEW_DEV_DIR` completely and always execute embedded compiled defaults.
 - **Structural/contract digest & safety-context gate**: `tools/view_hot.py` hashes the view name, `Ctx` contract, imports, fragments, normalized opcode skeleton (excluding literal bytes), dynamic expressions/types, and HTML safety contexts (`html_escaped`, `attr_url`, `attr_active`, `raw_script_style`, `tag_unquoted`, `html_trusted`).
   - Compatible markup-only edits (including inside partials and standalone fragments) atomically write `<sidecar_dir>/<encoded_view>.vbc` (temp file + `fsync` + `os.replace`) with **zero Roc rebuild, same process, unchanged `init!` counter, and unchanged `Context`**.
   - Syntax, HTML-balance, or type errors write no sidecar and preserve the last good view with `file:line:col` diagnostics.

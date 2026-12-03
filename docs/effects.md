@@ -1,6 +1,6 @@
 # Bounded Platform Effects (`native/effects.c` & `platform/Effects.roc`)
 
-This document specifies the bounded platform effects library for the Roc web framework.
+This document specifies the bounded platform effects library for zal.
 
 ## Architecture & Interface
 

@@ -4,9 +4,9 @@
 
 Passkeys are **kept outside the base host** unless an application opts in:
 
-- Default builds (`./web build`) keep `-DRF_ENABLE_PASSKEYS=OFF` and do not compile or link `rf-passkeys.o` or `rf_passkeys_effect`.
+- Default builds (`./zal build`) keep `-DRF_ENABLE_PASSKEYS=OFF` and do not compile or link `rf-passkeys.o` or `rf_passkeys_effect`.
 - Calling `Passkeys` operations against a base host returns `VerifierUnavailable("unsupported_operation: build this application with --passkeys")`.
-- Opting in with `./web build --passkeys` (or `run --passkeys` / `dev --passkeys`) sets `-DRF_ENABLE_PASSKEYS=ON`, compiles `rf-passkeys.o` via `integrations/passkeys/passkeys.cmake`, and dispatches `passkeys.*` directly in-process to `rf_passkeys_effect` through `native/optional.c` with no external verifier subprocess or second server stack.
+- Opting in with `./zal build --passkeys` (or `run --passkeys` / `dev --passkeys`) sets `-DRF_ENABLE_PASSKEYS=ON`, compiles `rf-passkeys.o` via `integrations/passkeys/passkeys.cmake`, and dispatches `passkeys.*` directly in-process to `rf_passkeys_effect` through `native/optional.c` with no external verifier subprocess or second server stack.
 
 ---
 
@@ -113,7 +113,7 @@ See `integrations/passkeys/example/main.roc` and `integrations/passkeys/example/
    ```
 4. Build with `--passkeys`:
    ```sh
-   ./web build --passkeys integrations/passkeys/example/main.roc
+   ./zal build --passkeys integrations/passkeys/example/main.roc
    ```
 
 ---
@@ -123,7 +123,7 @@ See `integrations/passkeys/example/main.roc` and `integrations/passkeys/example/
 - **`CMakeLists.txt`** (`RF_ENABLE_PASSKEYS`, default `OFF`): when `ON`, includes `integrations/passkeys/passkeys.cmake`, invokes `rf_attach_passkeys(roc-web-app)`, and defines `RF_ENABLE_PASSKEYS`.
 - **`integrations/passkeys/passkeys.cmake`**: compiles `rf-passkeys.o` via `zig build-obj ... -fno-compiler-rt` (honoring `${rf_zig_target}` and avoiding duplicate `compiler_rt` symbols with `roc-host.o`), attaches it to `roc-web-app`, and exposes `integrations/passkeys/native/passkeys.h`.
 - **`native/host.zig` + `native/optional.c`**: dispatches `"passkeys.*"` to `rf_optional(op, json)`. When `RF_ENABLE_PASSKEYS` is defined, `rf_optional` calls `rf_passkeys_effect(op, json)` (`integrations/passkeys/native/passkeys.h`, returning a `malloc`-owned UTF-8 JSON envelope freed via `free()`). Otherwise `rf_passkeys_effect` is never compiled or linked and `rf_optional` returns `{"error":"unsupported_operation: build this application with --passkeys"}`.
-- **`./web` CLI**: `./web build|run|dev --passkeys <app>` forwards `-DRF_ENABLE_PASSKEYS=ON` and separates the build cache key from base builds.
+- **`./web` CLI**: `./zal build|run|dev --passkeys <app>` forwards `-DRF_ENABLE_PASSKEYS=ON` and separates the build cache key from base builds.
 
 ---
 

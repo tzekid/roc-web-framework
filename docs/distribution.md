@@ -1,6 +1,22 @@
-# Prebuilt Native Host SDK Distribution
+# Build with a prebuilt SDK
 
-Prebuilt native host SDK bundles allow Roc web applications to compile and link natively with Roc, Zig and the target system development kit installed—without rebuilding OpenSSL, SQLite, libcurl, libuv, or other C dependencies, and without requiring CMake or `pkg-config` at application build time.
+The SDK supplies the compiled native host and libraries. You need Roc 0.1.0, Zig 0.17.1, Python 3.12 or later and your platform's linker tools.
+
+## Start with the released SDK
+
+On Apple Silicon, install the Xcode command-line tools. Start from a current checkout (`git clone https://github.com/tzekid/zal.git`, then `cd zal`).
+
+```sh
+archive=roc-web-sdk-0.1.0-arm64mac.tar.gz
+curl -fL "https://github.com/tzekid/zal/releases/download/v0.1.0/$archive" -o "$archive" &&
+  ./zal sdk install "$archive" --sha256 7dbedf62d6e262799e901a285cbb591ad81e28ff0de72a760b73a70e5b5ca7c0 --dest .build/sdk &&
+  ./zal new my-app --sdk .build/sdk &&
+  ./zal run my-app/main.roc --sdk .build/sdk
+```
+
+Open <http://127.0.0.1:8080/> for `Hello from Roc!`. For Linux, Intel macOS and Windows, choose your archive and its adjacent `.sha256` file from the [release](https://github.com/tzekid/zal/releases/tag/v0.1.0). Save both in the same directory. Run `./zal sdk install` with that archive and destination, omitting the Apple Silicon digest above so the installer reads the adjacent checksum. On Windows choose the x64 zip archive and invoke `python zal` from an x64 Visual Studio Native Tools prompt.
+
+The v0.1.0 SDK includes the Roc platform from that release. Use the source build for later additions such as `Url.query_param_from_target`. To pin the CLI to the same release, follow the [checkout-free recipe](#use-the-v010-cli-without-a-git-checkout).
 
 ## Components
 
@@ -13,7 +29,7 @@ Prebuilt native host SDK bundles allow Roc web applications to compile and link 
 
 ## Bundle Layout
 
-Every SDK archive extracts into a single top-level directory `roc-web-sdk-<version>-<target>/`:
+The following abbreviated layout shows the single top-level directory in each SDK archive `roc-web-sdk-<version>-<target>/`:
 
 ```text
 roc-web-sdk-<version>-<target>/
@@ -97,23 +113,23 @@ Every object file (`roc-host`, `native/objects/*`) and **every object member ins
 
 ### Use the v0.1.0 CLI without a Git checkout
 
-The release commit's source archive includes `web` and its route and view generators. In a fresh directory, download the pinned commit and verify the uncompressed tar before extracting it. This SHA-256 matches `git archive` of the release commit with GitHub's directory prefix.
+The v0.1.0 source archive includes the release's `web` command and its route and view generators. In a fresh directory, download the pinned commit and verify the uncompressed tar before extracting it. The SHA-256 matches `git archive --prefix="zal-$cli_rev/" "$cli_rev"`.
 
 ```sh
 cli_rev=0a42e22202cb426728f8c4f8b3fbc1bcdb11cf05
-cli_sha256=808b64a1a7bf5667984cd4d11bfdcefa4d08420e8816df4f53ad60201fa58daa
-curl -fL "https://codeload.github.com/tzekid/roc-web-framework/tar.gz/$cli_rev" -o framework.tar.gz &&
-  gzip -dc framework.tar.gz > framework.tar &&
-  printf '%s  framework.tar\n' "$cli_sha256" | shasum -a 256 -c - &&
-  tar -xf framework.tar
+cli_sha256=1c0bc180b05da96f2f3602d388086a611dc0948fa835c8c9e56d63530aeed097
+curl -fL "https://codeload.github.com/tzekid/zal/tar.gz/$cli_rev" -o zal.tar.gz &&
+  gzip -dc zal.tar.gz > zal.tar &&
+  printf '%s  zal.tar\n' "$cli_sha256" | shasum -a 256 -c - &&
+  tar -xf zal.tar
 ```
 
 On Linux, `sha256sum -c -` can replace `shasum -a 256 -c -`. Save the verified archive alongside the SDK for offline builds.
 
-On Apple Silicon, install Roc 0.1.0, Zig 0.17.1, Python 3.12 or newer and the Xcode command-line tools. Download the [arm64mac SDK archive](https://github.com/tzekid/roc-web-framework/releases/download/v0.1.0/roc-web-sdk-0.1.0-arm64mac.tar.gz) into the same directory. The installer checks the SDK against its own release digest.
+On Apple Silicon, install Roc 0.1.0, Zig 0.17.1, Python 3.12 or newer and the Xcode command-line tools. Download the [arm64mac SDK archive](https://github.com/tzekid/zal/releases/download/v0.1.0/roc-web-sdk-0.1.0-arm64mac.tar.gz) into the same directory. In the same shell, install it with the pinned SDK digest and build an app.
 
 ```sh
-web="$PWD/roc-web-framework-$cli_rev/web"
+web="$PWD/zal-$cli_rev/web"
 sdk_sha256=7dbedf62d6e262799e901a285cbb591ad81e28ff0de72a760b73a70e5b5ca7c0
 "$web" sdk install roc-web-sdk-0.1.0-arm64mac.tar.gz --sha256 "$sdk_sha256" --dest sdk &&
   "$web" new my-app --sdk sdk &&
@@ -121,7 +137,7 @@ sdk_sha256=7dbedf62d6e262799e901a285cbb591ad81e28ff0de72a760b73a70e5b5ca7c0
   "$web" build my-app/main.roc --sdk sdk -o server
 ```
 
-These v0.1.0 commands build for the host machine. The Linux cross-build and `web check --sdk` instructions below require the newer framework CLI. For a platform helper added after v0.1.0, use an SDK built from a revision that includes it.
+These v0.1.0 commands build for the host machine. The Linux cross-build and `./zal check --sdk` instructions below use the current source checkout. For a platform helper added after v0.1.0, use an SDK built from a revision that includes it.
 
 ### Packaging (`tools/package_sdk.py`)
 
@@ -180,20 +196,20 @@ Exit codes: `0` on success, `1` on qualification/checksum/link/runtime failure, 
 With Roc 0.1.0, Zig 0.17.1 and Python installed, a macOS or Linux development machine (Arm64 or x86-64) can build for any of the three Linux musl SDKs. Choose the archive for the deployment CPU. Use `x64v1musl` for baseline x86-64 machines, `x64musl` for the regular x86-64 target, or `arm64musl` for Arm64. The installed manifest selects both the Roc and Zig targets.
 
 ```sh
-./web sdk install roc-web-sdk-0.1.0-x64v1musl.tar.gz --dest .build/linux-sdk --target x64v1musl
-./web check my-app/main.roc --sdk .build/linux-sdk
-./web build my-app/main.roc --sdk .build/linux-sdk -o dist/server
+./zal sdk install roc-web-sdk-0.1.0-x64v1musl.tar.gz --dest .build/linux-sdk --target x64v1musl
+./zal check my-app/main.roc --sdk .build/linux-sdk
+./zal build my-app/main.roc --sdk .build/linux-sdk -o dist/server
 ```
 
-Both project commands generate the app's routes and views and use the selected SDK's platform. The lower-level `./web sdk build` command accepts previously generated Roc source.
+Both project commands generate the app's routes and views and use the selected SDK's platform. The lower-level `./zal sdk build` command accepts previously generated Roc source.
 
-On a fresh checkout, install the SDK where the app expects it. For example, `../sdk/platform/main.roc` refers to a sibling `sdk/` directory. To check or build against a second SDK, pass its directory with `--sdk`. Roc requires the originally declared local platform file to exist when it replaces that dependency. For a new app, `./web new my-app --sdk .build/linux-sdk` writes the platform path for you.
+On a fresh checkout, install the SDK where the app expects it. For example, `../sdk/platform/main.roc` refers to a sibling `sdk/` directory. To check or build against a second SDK, pass its directory with `--sdk`. Roc requires the originally declared local platform file to exist when it replaces that dependency. For a new app, `./zal new my-app --sdk .build/linux-sdk` writes the platform path for you.
 
-Copy `dist/server` to a matching Linux machine. If the app serves files under `/assets/`, copy its public directory and set `ROC_WEB_PUBLIC` to that directory when starting the server. `web run --sdk` and `web sdk verify-install` require a locally executable target. `web dev` uses a development host built from source.
+Copy `dist/server` to a matching Linux machine. If the app serves files under `/assets/`, copy its public directory and set `ROC_WEB_PUBLIC` to that directory when starting the server. `./zal run --sdk` and `./zal sdk verify-install` require a locally executable target. `./zal dev` uses a development host built from source.
 
-## Root CLI (`./web`) Integration API
+## Root CLI (`./zal`) Integration API
 
-`tools/sdk.py` exposes a stable stdlib-only Python API so `./web` can add `--sdk <dir>` or auto-discover an installed host SDK without invoking CMake:
+`./zal` uses the stdlib-only Python API in `tools/sdk.py` to build against an installed SDK.
 
 ```python
 from pathlib import Path

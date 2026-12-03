@@ -1,6 +1,6 @@
 # Storage, Migrations, and Durable Changes
 
-This document specifies the portable SQLite storage engine, resource limits, single-statement authorizer, migration ledger/rehearsal/transform workflow, build-time checked Roc 0.1.0 SQL generator (including nested JSON records and tag unions), and `platform/Db.roc` interface for the Roc web framework.
+This document specifies the portable SQLite storage engine, resource limits, single-statement authorizer, migration ledger/rehearsal/transform workflow, build-time checked Roc 0.1.0 SQL generator (including nested JSON records and tag unions), and `platform/Db.roc` interface for zal.
 
 ## Ownership & Files
 
