@@ -39,6 +39,7 @@ import tempfile
 import time
 import zipfile
 from dataclasses import dataclass, replace
+from collections.abc import Callable
 from typing import Any
 
 MANIFEST_SCHEMA_VERSION = 1
@@ -293,7 +294,7 @@ def host_target(prefer_musl: bool = True) -> str:
 
 
 def host_can_execute_target(target_name: str) -> bool:
-    """Return True if the current host can natively link and run executables for `target_name`."""
+    """Return True if the target matches the current host OS and architecture."""
     spec = get_target_spec(target_name)
     cpu = {
         "arm64": "arm64",
@@ -888,6 +889,27 @@ def _find_macos_sdk(env: dict[str, str] | None = None) -> str | None:
     return None
 
 
+def platform_replacement_args(app: pathlib.Path, sdk_dir: pathlib.Path) -> list[str]:
+    """Point the Roc compiler at the installed SDK's platform modules."""
+    source = app.read_text(encoding="utf-8")
+    # Treat strings as single tokens so a # inside a path or URL remains literal.
+    tokens = re.finditer(r'#[^\n]*|"(?:\\.|[^"\\])*"|\w+|[^\s]', source)
+    previous = None
+    for match in tokens:
+        token = match[0]
+        if token.startswith("#"):
+            continue
+        if previous == "platform" and token.startswith('"'):
+            declared = token[1:-1]
+            break
+        previous = token
+    else:
+        raise SdkError("Cannot locate the platform dependency in the Roc app header")
+    original = declared if "://" in declared else str((app.parent / declared).resolve())
+    bundled = str((sdk_dir / "platform/main.roc").resolve())
+    return [] if original == bundled else ["--replace-dep", original, bundled]
+
+
 def build_app_with_sdk(
     app_path: pathlib.Path,
     sdk_dir: pathlib.Path,
@@ -896,8 +918,11 @@ def build_app_with_sdk(
     roc_bin: str | None = None,
     zig_bin: str | None = None,
     env: dict[str, str] | None = None,
+    *,
+    require_runnable: bool = False,
+    prepare_app: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Compile a Roc app and link it against an installed SDK using Zig as linker driver."""
+    """Compile and link for the verified SDK target, optionally requiring a local executable."""
     app = app_path.resolve()
     if not app.is_file():
         raise SdkError(f"Roc application file does not exist: `{app_path}`")
@@ -908,10 +933,17 @@ def build_app_with_sdk(
     spec = get_target_spec(target_name)
 
     if not host_can_execute_target(target_name):
-        raise SdkError(
-            f"Installed SDK target `{target_name}` ({spec.os_family}/{spec.arch}) cannot be linked natively "
-            f"on host {platform.system()}/{platform.machine()}"
-        )
+        if require_runnable:
+            raise SdkError(
+                f"Cannot run SDK target `{target_name}` on {platform.system()}/{platform.machine()}."
+            )
+        # Zig supplies the musl sysroot. Other foreign targets need host-specific link support.
+        if spec.libc != "musl" or platform.system() not in ("Darwin", "Linux"):
+            raise SdkError(
+                f"Installed SDK target `{target_name}` ({spec.os_family}/{spec.arch}) cannot be linked natively "
+                f"on host {platform.system()}/{platform.machine()}"
+            )
+        host_target()  # Require a supported build host architecture.
 
     run_env = dict(os.environ if env is None else env)
     roc = roc_bin or shutil.which("roc", path=run_env.get("PATH"))
@@ -924,6 +956,8 @@ def build_app_with_sdk(
     out = output_path.resolve()
     if out == app:
         raise SdkError("Output path would overwrite the Roc application source file")
+    if prepare_app is not None:
+        prepare_app()
     out.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix=".rf-sdk-link-", dir=str(out.parent)) as tmp_str:
@@ -931,16 +965,8 @@ def build_app_with_sdk(
         app_archive = tmp / f"app{spec.lib_ext}"
         staged_exe = tmp / f"staged_app{spec.exe_ext}"
 
-        # Always compile against the same platform source that shipped with this host.
-        # The platform keyword in the app header is followed by a quoted path or bundle URL.
-        app_source=app.read_text(encoding="utf-8")
-        header=re.search(r'\bplatform\s+"([^"\n]+)"', "\n".join(line for line in app_source.splitlines() if not line.lstrip().startswith("#")))
-        if header is None:raise SdkError("Cannot locate the platform dependency in the Roc app header")
-        declared=header.group(1)
-        original=declared if "://" in declared else str((app.parent/declared).resolve())
-        bundled=str((sdk_dir/"platform/main.roc").resolve())
-        replacements=[] if original==bundled else ["--replace-dep",original,bundled]
-        roc_cmd = [roc, "build", f"--opt={opt}", f"--target={spec.roc_target}", f"--output={app_archive}", *replacements,str(app)]
+        replacements = platform_replacement_args(app, sdk_dir)
+        roc_cmd = [roc, "build", f"--opt={opt}", f"--target={spec.roc_target}", f"--output={app_archive}", *replacements, str(app)]
         proc_roc = subprocess.run(roc_cmd, env=run_env, capture_output=True, text=True)
         if proc_roc.returncode != 0:
             detail = (proc_roc.stdout + proc_roc.stderr).strip()

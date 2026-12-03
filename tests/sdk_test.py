@@ -26,6 +26,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOLS_DIR = ROOT / "tools"
@@ -404,6 +405,77 @@ class HygieneAndQualificationUnitTests(unittest.TestCase):
     def test_refuses_linking_foreign_target_sdk_on_current_host(self) -> None:
         foreign = "x64win" if platform.system() != "Windows" else "arm64mac"
         self.assertFalse(sdk_lib.host_can_execute_target(foreign))
+
+
+class MuslConsumerTests(unittest.TestCase):
+    def test_foreign_target_refusals(self) -> None:
+        app = ROOT / "examples/hello/main.roc"
+        with tempfile.TemporaryDirectory() as name:
+            tmp = pathlib.Path(name)
+            output = tmp / "dist/server"
+            for target, runnable, message in (
+                ("x64glibc", False, "cannot be linked natively"),
+                ("x64musl", True, "Cannot run SDK target"),
+            ):
+                verified = {"manifest": {"target": target}}
+                with self.subTest(target=target), mock.patch.object(
+                    sdk_lib, "verify_sdk_dir", return_value=verified
+                ), mock.patch.object(sdk_lib, "host_can_execute_target", return_value=False):
+                    with self.assertRaisesRegex(sdk_lib.SdkError, message):
+                        sdk_lib.build_app_with_sdk(app, tmp, output, require_runnable=runnable, prepare_app=lambda: self.fail("unexpected code generation"))
+                    self.assertFalse(output.parent.exists())
+
+    @unittest.skipUnless(os.environ.get("RF_TEST_MUSL_SDK"), "set RF_TEST_MUSL_SDK to an installed Linux musl SDK")
+    def test_consumer_cli(self) -> None:
+        sdk = pathlib.Path(os.environ["RF_TEST_MUSL_SDK"]).resolve()
+        target = json.loads((sdk / "sdk-manifest.json").read_text())["target"]
+        self.assertEqual(sdk_lib.get_target_spec(target).libc, "musl")
+        with tempfile.TemporaryDirectory(prefix="roc web consumer ") as name:
+            tmp = pathlib.Path(name)
+            app = tmp / "examples/authoring"
+            shutil.copytree(ROOT / "examples/authoring", app, ignore=shutil.ignore_patterns("generated"))
+            # A different existing dependency must be replaced for both check and build.
+            platform_dir = tmp / "declared#platform"
+            platform_dir.mkdir()
+            declared = platform_dir / "main.roc"
+            declared.write_text("invalid platform source\n")
+            web = [sys.executable, str(ROOT / "web")]
+            source = app / "main.roc"
+            header = source.read_text().replace(
+                'pf: platform "../../platform/main.roc"',
+                '# example platform "unrelated.roc"\n pf: platform "../../declared#platform/main.roc"',
+            )
+            source.write_text(header)
+            alias = tmp / "linked-entry.roc"
+            alias.symlink_to(source)
+            entry = str(alias)
+            output = tmp / "server"
+            for args in (
+                ["check", entry, "--sdk", str(sdk)],
+                ["build", entry, "--sdk", str(sdk), "-o", str(output)],
+                ["sdk", "build", entry, "--sdk", str(sdk), "-o", str(output)],
+            ):
+                with self.subTest(command=args[0]):
+                    result = run_cmd(web + args, cwd=tmp)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    if "build" in args:
+                        with output.open("rb") as binary:
+                            header = binary.read(20)
+                        self.assertEqual(header[:6], b"\x7fELF\x02\x01")
+                        machine = 183 if target == "arm64musl" else 62
+                        self.assertEqual(int.from_bytes(header[18:20], "little"), machine)
+                        output.unlink()
+            self.assertTrue((app / "generated/Routes.roc").is_file())
+            self.assertTrue((app / "generated/Menu.roc").is_file())
+            self.assertEqual(declared.read_text(), "invalid platform source\n")
+            if not sdk_lib.host_can_execute_target(target):
+                shutil.rmtree(app / "generated")
+                output.write_bytes(b"existing executable")
+                result = run_cmd(web + ["run", entry, "--sdk", str(sdk), "-o", str(output)], cwd=tmp)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Cannot run SDK target", result.stderr)
+                self.assertEqual(output.read_bytes(), b"existing executable")
+                self.assertFalse((app / "generated").exists())
 
 
 if __name__ == "__main__":

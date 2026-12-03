@@ -147,6 +147,22 @@ Exit codes: `0` on success, `1` on qualification/checksum/link/runtime failure, 
 
 ---
 
+## Build a Linux executable from macOS or Linux
+
+With Roc 0.1.0, Zig 0.17.1 and Python installed, a macOS or Linux development machine (Arm64 or x86-64) can build for any of the three Linux musl SDKs. Choose the archive for the deployment CPU. Use `x64v1musl` for baseline x86-64 machines, `x64musl` for the regular x86-64 target, or `arm64musl` for Arm64. The installed manifest selects both the Roc and Zig targets.
+
+```sh
+./web sdk install roc-web-sdk-0.1.0-x64v1musl.tar.gz --dest .build/linux-sdk --target x64v1musl
+./web check my-app/main.roc --sdk .build/linux-sdk
+./web build my-app/main.roc --sdk .build/linux-sdk -o dist/server
+```
+
+Both project commands generate the app's routes and views and use the selected SDK's platform. The lower-level `./web sdk build` command accepts previously generated Roc source.
+
+On a fresh checkout, install the SDK where the app expects it. For example, `../sdk/platform/main.roc` refers to a sibling `sdk/` directory. To check or build against a second SDK, pass its directory with `--sdk`. Roc requires the originally declared local platform file to exist when it replaces that dependency. For a new app, `./web new my-app --sdk .build/linux-sdk` writes the platform path for you.
+
+Copy `dist/server` to a matching Linux machine. If the app serves files under `/assets/`, copy its public directory and set `ROC_WEB_PUBLIC` to that directory when starting the server. `web run --sdk` and `web sdk verify-install` require a locally executable target. `web dev` uses a development host built from source.
+
 ## Root CLI (`./web`) Integration API
 
 `tools/sdk.py` exposes a stable stdlib-only Python API so `./web` can add `--sdk <dir>` or auto-discover an installed host SDK without invoking CMake:
